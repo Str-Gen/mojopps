@@ -5,18 +5,61 @@ name = "mojopps"
 platforms = ['linux-64', 'linux-aarch64', 'osx-arm64']
 version = "0.1.0"
 
-[tasks]
-deps = "test -f deps/pyroquet/src/pyroquet/format/flat_writer.mojo && test -f deps/mojo-snappy/src/mojo_snappy/codec.mojo || git submodule update --init"
-build = { cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src src/main.mojo -o build/mojopps", depends-on = ["deps"] }
-build-cpu = { cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src -D CPU_ONLY=true src/main.mojo -o build/mojopps-cpu", depends-on = ["deps"] }
-reference = "cd rf-offline-processing && cargo build --release --locked -p rustiflow"
-test = { cmd = "python tests/compare.py", depends-on = ["build", "reference"] }
-test-gpu = { cmd = "python tests/compare.py --backends gpu", depends-on = ["build", "reference"] }
-test-io = { cmd = "python tests/compare_io.py", depends-on = ["build"] }
-test-io-gpu = { cmd = "python tests/compare_io.py --backends cpu gpu", depends-on = ["build"] }
+[tasks.deps]
+description = "Fetch the pinned Mojo source dependencies if missing"
+cmd = "test -f deps/pyroquet/src/pyroquet/format/flat_writer.mojo && test -f deps/mojo-snappy/src/mojo_snappy/codec.mojo || git submodule update --init"
 
-test-parquet = { cmd = "uv run --script tests/compare_parquet.py", depends-on = ["build", "reference"] }
-test-parquet-gpu = { cmd = "uv run --script tests/compare_parquet.py --backends gpu", depends-on = ["build", "reference"] }
+[tasks.build]
+description = "Build the CLI for the visible host and accelerator"
+cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src src/main.mojo -o build/mojopps"
+depends-on = ["deps"]
+
+[tasks.build-cpu]
+description = "Build the CPU-only CLI"
+cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src -D CPU_ONLY=true src/main.mojo -o build/mojopps-cpu"
+depends-on = ["deps"]
+
+[tasks.reference]
+description = "Build the bundled RustiFlow reference"
+cmd = "cd rf-offline-processing && cargo build --release --locked -p rustiflow"
+
+[tasks.test]
+description = "Compare CPU CSV output with RustiFlow"
+cmd = "python tests/compare.py"
+depends-on = ["build", "reference"]
+
+[tasks.test-gpu]
+description = "Compare GPU CSV output with RustiFlow"
+cmd = "python tests/compare.py --backends gpu"
+depends-on = ["build", "reference"]
+
+[tasks.test-io]
+description = "Check file boundaries and truncation on CPU"
+cmd = "python tests/compare_io.py"
+depends-on = ["build"]
+
+[tasks.test-io-gpu]
+description = "Check CPU and GPU windows, framing, memory limits and spills"
+cmd = "python tests/compare_io.py --backends cpu gpu"
+depends-on = ["build"]
+
+[tasks.test-parquet]
+description = "Compare CPU Parquet output with RustiFlow and three readers"
+cmd = "uv run --script tests/compare_parquet.py"
+depends-on = ["build", "reference"]
+
+[tasks.test-parquet-gpu]
+description = "Compare GPU Parquet output with RustiFlow and three readers"
+cmd = "uv run --script tests/compare_parquet.py --backends gpu"
+depends-on = ["build", "reference"]
+
+[tasks.check]
+description = "Run all CPU checks"
+depends-on = ["test", "test-io", "test-parquet"]
+
+[tasks.check-gpu]
+description = "Run all accelerator checks"
+depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu"]
 
 [dependencies]
 max = ">=26.8.0,<26.9"
