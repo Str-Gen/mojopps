@@ -103,3 +103,48 @@ JSON
     python bench/report.py "build/$name.jsonl"
 done
 ```
+
+## Paired H200 writer control
+
+The [same 64-worker host](../machine.md) ran `841ef8a` and `9713b60`
+in rotated order with 24 MiB pread windows, 120000 MiB per device and
+peer exchange on the pair. Every sorted CSV SHA-256 matched the earlier
+one- and two-device results. Use the same input paths, output sink and
+variants as above, with the following overrides. The key bound is per
+device. All files were in private tmpfs.
+
+| Input | Records | Keys on one / two | Tile MiB | Length | Trials per variant |
+|---|---:|---:|---:|---|---:|
+| Original | 117,440,512 | 262144 / 160000 | 12288 | captured | 7 |
+| Mixed | 100,000,000 | 1000000 / 550000 | 1536 | wire | 7 |
+| [Large balanced](streaming.md) | 4,294,967,313 | 2097152 / 1100000 | 12288 | wire | 5 |
+
+Enter `gpus: 2` and `gpu_exchange: "peer"` in the additional JSON
+variants. The large case uses the [same command and generator as the tile
+experiment](streaming.md#matched-follow-up-at-larger-tile-sizes).
+One warmup preceded each set of measured runs. Wall times include device
+initialization. Pipeline rates use the median internal timer. All
+records decoded, with zero host packets throughout.
+
+| Input | GPUs | Writer | Wall s ± SD | Publish s | Wall Mpps | Pipeline Mpps |
+|---|---:|---|---:|---:|---:|---:|
+| Original | 1 | Original | 1.4839 ± 0.0470 | 0.1019 | 79.14 | 189.96 |
+| Original | 1 | Pairs | 1.5259 ± 0.1170 | 0.0975 | 76.96 | 189.43 |
+| Original | 2 | Original | 1.7603 ± 0.0714 | 0.1380 | 66.72 | 216.69 |
+| Original | 2 | Pairs | 1.8376 ± 0.1161 | 0.1239 | 63.91 | 208.46 |
+| Mixed | 1 | Original | 1.5553 ± 0.0614 | 0.2242 | 64.30 | 148.62 |
+| Mixed | 1 | Pairs | 1.6081 ± 0.1188 | 0.1841 | 62.19 | 152.73 |
+| Mixed | 2 | Original | 1.8684 ± 0.0837 | 0.2733 | 53.52 | 161.78 |
+| Mixed | 2 | Pairs | 1.8695 ± 0.1242 | 0.2557 | 53.49 | 164.76 |
+| Large | 1 | Original | 15.2939 ± 0.1132 | 0.5127 | 280.83 | 300.34 |
+| Large | 1 | Pairs | 15.0629 ± 0.1856 | 0.3813 | 285.14 | 305.17 |
+| Large | 2 | Original | 9.3775 ± 0.2953 | 0.5966 | 458.01 | 529.73 |
+| Large | 2 | Pairs | 9.2555 ± 0.2807 | 0.4533 | 464.04 | 551.67 |
+
+Publication fell by 24% on the large two-device run. Total elapsed time
+fell by only 1.3%, smaller than the observed run-to-run SD. Even on this
+large input the writer is a small portion of the total. The shorter
+H200 runs do not establish a wall-time gain. The strongest evidence for
+keeping the writer is the million-key consumer test and lower publication
+times. For the large input the new code reaches 81.4% strong scaling on
+wall time and 90.4% using the pipeline timer.
