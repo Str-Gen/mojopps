@@ -80,10 +80,10 @@ def measure(args, backend, workers):
     for key in ("seconds", "frame_s", "decode_s", "Mpps"):
         row[key] = float(row[key])
     # Historical binaries do not emit the per-device counters.
-    for key in ("gpu0_packets", "gpu1_packets", "gpu_compacted", "host_packets", "peer_bytes", "staged_exchange_bytes"):
+    for key in ("gpu0_packets", "gpu1_packets", "gpu_compacted", "gpu0_decoded", "gpu1_decoded", "split_records", "host_packets", "peer_bytes", "staged_exchange_bytes"):
         if key in row:
             row[key] = int(row[key])
-    for key in ("exchange_s", "group_s", "publish_s"):
+    for key in ("exchange_s", "group_s", "publish_s", "clocks_s"):
         if key in row:
             row[key] = float(row[key])
     for line in stderr.splitlines():
@@ -93,6 +93,17 @@ def measure(args, backend, workers):
             fields = line.split()[1:]
             row["stages"] = dict(zip(fields[::2], map(float, fields[1::2]), strict=True))
     return {**resources, **row}
+
+
+def check_split(row):
+    """Reject silent replay on the single reader or an idle accelerator."""
+    a, b = row.get("gpu0_decoded", 0), row.get("gpu1_decoded", 0)
+    if (
+        row.get("split_records", 0) != row["records"]
+        or min(a, b) <= 0
+        or a + b + row["host_decoded"] != row["records"]
+    ):
+        raise RuntimeError(f"Unverified parallel decode: {a} + {b} of {row['records']}")
 
 
 def bench(args):
@@ -138,6 +149,8 @@ def bench(args):
                     a, b = sample.get("gpu0_packets", 0), sample.get("gpu1_packets", 0)
                     if min(a, b) <= 0 or a + b != sample["packets"]:
                         raise RuntimeError(f"Unverified two-device reduction: {a} + {b}")
+                    if args.gpu_routing == "split":
+                        check_split(sample)
             if i:
                 runs[backend].append(sample)
     print(
@@ -199,7 +212,7 @@ if __name__ == "__main__":
     cli.add_argument("--batch", type=int)
     cli.add_argument("--window-mib", type=int)
     cli.add_argument("--gpus", type=int, choices=[1, 2])
-    cli.add_argument("--gpu-routing", choices=["mirror", "compact"])
+    cli.add_argument("--gpu-routing", choices=["mirror", "compact", "split"])
     cli.add_argument("--gpu-exchange", choices=["auto", "peer", "staged"])
     cli.add_argument("--profile", action="store_true", help="Fence and time individual GPU stages")
     cli.add_argument("--gpu-partitions", type=int)

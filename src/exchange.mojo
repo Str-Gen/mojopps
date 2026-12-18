@@ -52,18 +52,65 @@ struct Partner(Movable):
             self.ctx.enqueue_copy_no_cross_stream_sync(dst, src)
             self.ctx.synchronize()
         else:
-            # Bound host staging independently of the size of the capture.
-            # Waiting for the consumer before refill also covers the tail.
-            var width = min(len(src), 32 << 20)
-            var stage = first.enqueue_create_host_buffer[.uint8](width)
-            for offset in range(0, len(src), width):
-                var n = min(len(src) - offset, width)
-                var window = stage.create_sub_buffer[.uint8](0, n)
-                first.enqueue_copy(
-                    window, src.create_sub_buffer[.uint8](offset, n)
-                )
-                first.synchronize()
-                self.ctx.enqueue_copy(
-                    dst.create_sub_buffer[.uint8](offset, n), window
-                )
-                self.ctx.synchronize()
+            stage_copy(first, self.ctx, src, dst)
+
+
+def stage_copy(
+    sender: DeviceContext[], receiver: DeviceContext[], src: Buffer, dst: Buffer
+) raises:
+    if len(src) != len(dst):
+        raise Error("Staging buffers must have identical lengths")
+    if not len(src):
+        return
+    # Bound host staging independently of the size of the capture.
+    # Waiting for the consumer before refill also covers the tail.
+    var width = min(len(src), 32 << 20)
+    var stage = sender.enqueue_create_host_buffer[.uint8](width)
+    for offset in range(0, len(src), width):
+        var n = min(len(src) - offset, width)
+        var window = stage.create_sub_buffer[.uint8](0, n)
+        sender.enqueue_copy(window, src.create_sub_buffer[.uint8](offset, n))
+        sender.synchronize()
+        receiver.enqueue_copy(dst.create_sub_buffer[.uint8](offset, n), window)
+        receiver.synchronize()
+
+
+def exchange(
+    first: DeviceContext[],
+    partner: Partner,
+    out0: Buffer,
+    out1: Buffer,
+    tmp0: Buffer,
+    tmp1: Buffer,
+    offset0: Int,
+    n0: Int,
+    offset1: Int,
+    n1: Int,
+) raises:
+    """Exchange ready prefixes and fence both consumers before scratch reuse.
+
+    The first stream produces tmp0 for out1. Its peer produces tmp1 for
+    out0. Offsets and lengths are expressed in destination bytes.
+    """
+    first.synchronize()
+    partner.ctx.synchronize()
+    try:
+        if n1:
+            var dst = out1.create_sub_buffer[.uint8](offset1, n1)
+            var src = tmp0.create_sub_buffer[.uint8](0, n1)
+            if partner.peer:
+                partner.ctx.enqueue_copy_no_cross_stream_sync(dst, src)
+            else:
+                stage_copy(first, partner.ctx, src, dst)
+        if n0:
+            var dst = out0.create_sub_buffer[.uint8](offset0, n0)
+            var src = tmp1.create_sub_buffer[.uint8](0, n0)
+            if partner.peer:
+                first.enqueue_copy_no_cross_stream_sync(dst, src)
+            else:
+                stage_copy(partner.ctx, first, src, dst)
+    finally:
+        try:
+            first.synchronize()
+        finally:
+            partner.ctx.synchronize()

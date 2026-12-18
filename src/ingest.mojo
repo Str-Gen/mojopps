@@ -1,15 +1,20 @@
 """Read and validate a contiguous range before publishing any flow."""
 
+from std.math import ceildiv
 from std.sys import size_of
+from max.algorithm import parallelize
+from max.gpu import WARP_SIZE, block_idx, thread_idx, global_idx
+from max.gpu.primitives import block
 from std.time import perf_counter
 from max.gpu.host import DeviceContext
 from backend import GPU, Staging
-from capture import Frame, Reader, Tick
+from capture import Frame, Reader, Tick, MAX_SNAP, plausible
 from exchange import Buffer
 from flywheel import FileWindows
 from framing import try_window
 from packet import Packet
 from profile import Stages
+from group import Bytes
 
 
 @fieldwise_init
@@ -206,3 +211,131 @@ struct Fragment(Movable):
         self.next_scan = reader.next_scan
         self.truncated = reader.truncated
         return True
+
+
+comptime _CLOCK_WIDTH = 4 * WARP_SIZE
+
+
+def _maxima(
+    data: Bytes, maxima: MutPointer[Int64, MutUntrackedOrigin], n: UInt32
+):
+    """Include the timestamps of records whose packet decoder returned kind 0.
+    """
+    var i = global_idx.x
+    var ts = Int64.min
+    if i < Int(n):
+        ts = data.unsafe_bitcast[Packet]().unsafe_offset(i)[].ts
+    var latest = block.max[block_size=_CLOCK_WIDTH, broadcast=False](ts)
+    if thread_idx.x == 0:
+        maxima.unsafe_offset(block_idx.x)[] = latest
+
+
+def resolve_clocks(
+    ctx: DeviceContext[],
+    mut chunk: Fragment,
+    var threshold: Int64,
+    interval: Int64,
+    available: Int,
+) raises -> Bool:
+    """Recover the second range's scan clock after the first range joins."""
+    var blocks = ceildiv(chunk.records, _CLOCK_WIDTH)
+    if blocks * size_of[Int64]() > available:
+        return False
+    var maxima = ctx.enqueue_create_buffer[.int64](blocks)
+    ctx.enqueue_function[_maxima](
+        chunk.packets,
+        maxima,
+        UInt32(chunk.records),
+        grid_dim=blocks,
+        block_dim=_CLOCK_WIDTH,
+    )
+    var host = List[Int64](unsafe_uninit_length=blocks)
+    ctx.enqueue_copy(host.unsafe_ptr(), maxima)
+    ctx.synchronize()
+    # Scan only blocks that can cross the current threshold. Revisit
+    # their timestamps in capture order because they can go backwards.
+    var batch = List[Packet](unsafe_uninit_length=_CLOCK_WIDTH)
+    comptime stride = size_of[Packet]()
+    debug_assert(not len(chunk.ticks))
+    for i in range(blocks):
+        if host[i] < threshold:
+            continue
+        var base = i * _CLOCK_WIDTH
+        var count = min(_CLOCK_WIDTH, chunk.records - base)
+        var part = chunk.packets.create_sub_buffer[.uint8](
+            base * stride, count * stride
+        )
+        ctx.enqueue_copy(batch.unsafe_ptr().unsafe_bitcast[UInt8](), part)
+        ctx.synchronize()
+        for k in range(count):
+            if batch[k].ts >= threshold:
+                chunk.ticks.append(Tick(base + k, batch[k].ts))
+                threshold = batch[k].ts + interval
+    chunk.next_scan = threshold
+    return True
+
+
+def _candidate(mut file: FileWindows, mark: Int) raises -> Int:
+    file.select(mark)
+    var data = file.view(mark)
+    for i in range(min(len(data), MAX_SNAP + 16)):
+        if plausible(data.unsafe_ptr(), i, len(data)):
+            return mark + i
+    return -1
+
+
+def read_pair(
+    gpu: GPU,
+    plan: ReadPlan,
+    mut first: FileWindows,
+    mut second: FileWindows,
+    mark: Int,
+    mut left: Fragment,
+    mut right: Fragment,
+) raises -> Bool:
+    """Read two ranges on independent streams, without publishing any rows.
+
+    The first range stops after the record spanning the window-aligned
+    mark. A possible restart for the second must agree *exactly* with
+    that position. Any ambiguity lets the ordinary checked reader retry.
+    """
+    if first.size != second.size or not plan.scan or not mark:
+        return False
+    var start = _candidate(second, mark)
+    if start < 0:
+        return False
+    var a = Pointer(to=left)
+    var b = Pointer(to=right)
+    var input0 = Pointer(to=first)
+    var input1 = Pointer(to=second)
+    var other = GPU(gpu.partner.value().ctx)
+    var flags = List[Int](length=2, fill=0)
+    var done = flags.unsafe_ptr()
+    var end = second.size
+
+    def load(i: Int) {imm}:
+        # SAFETY: each worker borrows its own descriptor and fragment.
+        # Neither the pointers nor either context escape the join.
+        try:
+            if i:
+                done.unsafe_offset(i)[] = Int(
+                    b[].read(other, input1[], plan, start, end)
+                )
+            else:
+                done[] = Int(a[].read(gpu, input0[], plan, 0, mark))
+        except:
+            # A speculative failure is retried on the ordinary path.
+            # That reader reports the original error and its valid prefix.
+            pass
+
+    parallelize(load, 2, 2)
+    if not flags[0] or not flags[1]:
+        return False
+    if (
+        left.truncated
+        or right.truncated
+        or left.end != start
+        or right.end != end
+    ):
+        return False
+    return left.records > 0 and right.records > 0

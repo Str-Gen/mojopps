@@ -48,7 +48,8 @@ cat > build/variants.json <<'EOF'
 {
   "single": {},
   "mirror": {"gpus": 2},
-  "compact": {"gpus": 2, "gpu_routing": "compact"}
+  "compact": {"gpus": 2, "gpu_routing": "compact"},
+  "split": {"gpus": 2, "gpu_routing": "split", "io": "pread"}
 }
 EOF
 python bench/sweep.py build/outsize.pcap build/variants.json \
@@ -59,6 +60,9 @@ Set `exe` per entry to compare different binaries. Other per-entry keys
 are `io`, `batch`, `threads`, `window_mib`, `gpu_partitions`,
 `gpu_memory_mib`, `gpus`, `gpu_routing` and `gpu_exchange`. Keep both
 devices visible in single and dual trials when comparing startup costs.
+With `--gpu-routing split`, both this sweep and `run.py --require-gpu`
+require successful parallel input on every file and a nonzero record
+count from each GPU decoder. Check `host_decoded` for any CPU share.
 
 ## Local results
 

@@ -23,8 +23,11 @@ from device import (
     workspace,
     DeviceStats,
     ReductionPlan,
+    RecordSet,
+    consume,
 )
-from ingest import Fragment, ReadPlan
+from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
+from partition import prepare, distribute
 
 comptime HELP = """mojopps [options] [pcap] FILE...
   Multiple captures share one output header and close flows at each file boundary.
@@ -36,7 +39,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --drop-contaminant-features    Use RustiFlow's clean projection
   --io auto|mmap|uring|direct|pread      File transport (default auto)
   --gpus 1|2                     Devices for resident GPU reduction (default 1)
-  --gpu-routing mirror|compact    Owner routing policy for two devices
+  --gpu-routing mirror|compact|split   Owner routing policy for two devices
   --gpu-exchange auto|peer|staged   Transfer policy for two devices
   --gpu-memory-mib N             Resident flow budget, excluding I/O and context
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
@@ -58,6 +61,7 @@ struct Options(Movable):
     var gpus: Int
     var exchange: String
     var compact: Bool
+    var split: Bool
     var partitions: Int
     var budget: Int
     var io: String
@@ -79,6 +83,7 @@ struct Options(Movable):
         self.gpus = 1
         self.exchange = "auto"
         self.compact = False
+        self.split = False
         self.partitions = 1
         self.budget = Int.max
         self.io = "auto"
@@ -127,9 +132,12 @@ struct Options(Movable):
                         if self.gpus != 1 and self.gpus != 2:
                             raise Error("Choose one or two devices")
                     case "--gpu-routing":
-                        if v != "mirror" and v != "compact":
-                            raise Error("Choose mirror or compact for routing")
-                        self.compact = v == "compact"
+                        if v != "mirror" and v != "compact" and v != "split":
+                            raise Error(
+                                "Choose mirror, compact or split for routing"
+                            )
+                        self.compact = v != "mirror"
+                        self.split = v == "split"
                     case "--gpu-exchange":
                         if v != "auto" and v != "staged" and v != "peer":
                             raise Error(
@@ -203,7 +211,7 @@ struct Options(Movable):
         if self.gpus == 2 and self.backend != "gpu":
             raise Error("--gpus 2 requires --backend gpu")
         if self.compact and self.gpus != 2:
-            raise Error("--gpu-routing compact requires --gpus 2")
+            raise Error("Split and compact routing require --gpus 2")
         if self.exchange != "auto" and self.gpus != 2:
             raise Error("--gpu-exchange requires --gpus 2")
         if self.workers < 1 or self.workers > 256:
@@ -238,6 +246,9 @@ struct Report:
     var rows: Int
     var staged: Int
     var indexed: Int
+    var split_records: Int
+    var decoded1: Int
+    var clocks_s: Float64
     var read_time: Float64
     var decode_time: Float64
     var reduced: Int
@@ -251,6 +262,9 @@ struct Report:
         self.rows = 0
         self.staged = 0
         self.indexed = 0
+        self.split_records = 0
+        self.decoded1 = 0
+        self.clocks_s = 0
         self.read_time = 0
         self.decode_time = 0
         self.reduced = 0
@@ -273,10 +287,132 @@ struct Report:
         self.rows += other.rows
         self.staged += other.staged
         self.indexed += other.indexed
+        self.split_records += other.split_records
+        self.decoded1 += other.decoded1
+        self.clocks_s += other.clocks_s
         self.read_time += other.read_time
         self.decode_time += other.decode_time
         self.reduced += other.reduced
         self.device.add(other.device)
+
+
+def parallel_capture[
+    M: Metrics
+](
+    gpu: GPU,
+    opt: Options,
+    path: String,
+    mut file: FileWindows,
+    mut output: Output,
+    mut report: Report,
+    budget: Int,
+    limit: Int,
+) raises -> Bool:
+    """Verify two speculative readers, then route and reduce in capture order.
+
+    All False returns precede publication, so the caller may replay the
+    original descriptor. The two ranges have separate scan index spaces.
+    """
+    comptime stride = size_of[Packet]()
+    ref partner = gpu.partner.value()
+    var width = opt.window << 20
+    var mark = (file.size // 2 // width) * width
+    var workers = opt.workers // 2
+    var other = FileWindows(
+        path,
+        method=opt.io,
+        window_bytes=width,
+        lookahead=MAX_SNAP + 24,
+        readers=workers,
+    )
+    other.attach(partner.ctx)
+    var inputs = ReadPlan(limit, budget, opt.batch, workers, opt.scan, False)
+    var a = Fragment(gpu.ctx, opt.profile)
+    var b = Fragment(partner.ctx, opt.profile)
+    var start = perf_counter()
+    if not read_pair(gpu, inputs, file, other, mark, a, b):
+        return False
+    var decoded = perf_counter() - start
+    start = perf_counter()
+    if not resolve_clocks(
+        partner.ctx, b, a.next_scan, opt.scan, budget - len(b.packets)
+    ):
+        return False
+    var clocks = perf_counter() - start
+    var last = b.last
+    var space0 = budget - len(a.packets)
+    var space1 = budget - len(b.packets)
+    var hint_start = report.device.stages.now()
+    var hint = size_hint(gpu.ctx, a.packets, a.records, space0)
+    hint += size_hint(partner.ctx, b.packets, b.records, space1)
+    _ = report.device.stages.lap["sketch"](hint_start)
+    start = perf_counter()
+    var local = prepare(gpu.ctx, a.packets, a.records, a.ticks, space0)
+    var remote = prepare(partner.ctx, b.packets, b.records, b.ticks, space1)
+    if not local or not remote:
+        return False
+    var routed = distribute(
+        gpu.ctx, partner, a.packets, b.packets, local.take(), remote.take()
+    )
+    if not routed:
+        return False
+    ref split = routed.value()
+    var n0 = len(split.first) // stride
+    var n1 = len(split.second) // stride
+    var n = max(n0, n1)
+    var (parts, rows) = workspace[M](
+        n,
+        hint,
+        len(split.first_ticks),
+        max(opt.partitions, 2),
+        budget - n * stride,
+        budget,
+        opt.projection.discard,
+    )
+    if not parts:
+        return False
+    report.account(a)
+    report.account(b)
+    report.read_time = 0
+    report.decode_time = decoded
+    report.split_records = report.records
+    report.decoded1 = b.records - b.staged
+    report.clocks_s = clocks
+    report.partitions = parts
+    report.device.compacted += report.records
+    report.device.exchange(split.exchanged, partner.peer, start)
+    # Retire both full inputs before allocating grouping workspace.
+    _ = a^
+    _ = b^
+    if opt.stats:
+        print(
+            "split_owners",
+            n0,
+            n1,
+            "mark",
+            mark,
+            "hash_hint",
+            hint,
+            "partitions",
+            parts,
+            file=stderr,
+        )
+    var plan = ReductionPlan(
+        report.records,
+        hint,
+        parts,
+        rows,
+        last,
+        opt.policy,
+        opt.projection,
+        opt.workers,
+    )
+    var left = RecordSet(split.first.copy(), n0, Span(split.first_ticks))
+    var right = RecordSet(split.second.copy(), n1, Span(split.second_ticks))
+    report.decoded, report.rows, report.reduced = consume[M](
+        gpu, plan, left, right, output, report.device
+    )
+    return True
 
 
 def resident[
@@ -284,6 +420,7 @@ def resident[
 ](
     gpu: GPU,
     opt: Options,
+    path: String,
     mut file: FileWindows,
     mut output: Output,
     mut report: Report,
@@ -314,6 +451,19 @@ def resident[
         )
     if limit < 1:
         return False
+    if (
+        opt.split
+        and opt.workers >= 2
+        and opt.scan
+        and file.method != "mmap"
+        and file.size >= 2 * (opt.window << 20)
+    ):
+        if parallel_capture[M](
+            gpu, opt, path, file, output, report, budget, limit
+        ):
+            return True
+        if opt.stats:
+            print("split_retry", 1, file=stderr)
     var chunk = Fragment(gpu.ctx, opt.profile)
     var inputs = ReadPlan(
         limit, budget, opt.batch, opt.workers, opt.scan, opt.io == "auto"
@@ -458,7 +608,7 @@ def open_capture[
         method=mode,
         window_bytes=opt.window << 20,
         lookahead=MAX_SNAP + 24,
-        readers=opt.workers,
+        readers=max(1, opt.workers // 2) if opt.split else opt.workers,
     )
     comptime if GPU_ENABLED and D == GPU:
         file.attach(rebind[GPU](decoder).ctx)
@@ -502,7 +652,7 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
                 M == Totals or (M == Detailed and GPU_FP64)
             ):
                 if not resident[M](
-                    rebind[GPU](decoder), opt, file, output, part
+                    rebind[GPU](decoder), opt, opt.inputs[i], file, output, part
                 ):
                     part = Report()
                     stream[M, D](opt, decoder, file, output, part)
@@ -529,6 +679,15 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             file.method,
             "transfer",
             file.transfer_kind(),
+            "split_records",
+            report.split_records,
+            "gpu0_decoded",
+            0 if opt.backend
+            == "cpu" else report.records - report.staged - report.decoded1,
+            "gpu1_decoded",
+            report.decoded1,
+            "clocks_s",
+            report.clocks_s,
             "gpu_indexed",
             report.indexed,
             "gpu_packets",

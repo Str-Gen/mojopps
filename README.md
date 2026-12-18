@@ -104,7 +104,8 @@ while the batch and partition counts report maxima.
 | --- | --- |
 | `io`, `transfer` | File transport and host/device memory path for the last input |
 | `gpu_indexed` | Records indexed through verified accelerator segment chains |
-| `host_decoded` | Records inspected by the CPU packet decoder |
+| `host_decoded`, `gpu0_decoded`, `gpu1_decoded` | Records inspected by each decoder, including rejected frames |
+| `split_records`, `clocks_s` | Records from successful parallel reads and time to reconcile their scan events |
 | `gpu_packets` | Decoded packets whose flow updates ran on the GPU |
 | `reducer` | Where flow aggregation ran, reported as `cpu`, `gpu` or `mixed` |
 | `gpu0_packets`, `gpu1_packets`, `host_packets` | Packets reduced by each device and the host |
@@ -160,7 +161,7 @@ packet store cannot fit, processing switches to windowed GPU decode and a
 streaming CPU table. CPU memory usage still depends on the active flows.
 
 **Two devices.** Use `--backend gpu --gpus 2` to distribute a resident
-capture. The first device decodes the input. Each bidirectional key
+capture. Each bidirectional key
 belongs to one hash pass and one device. Grouping and reduction run concurrently.
 Each device owns one result arena. The host drains them in turn into a
 single writer and retries an overflowing wave before committing it. The default is one GPU.
@@ -173,6 +174,18 @@ single writer and retries an overflowing wave before committing it. The default 
   last packet. With one nonempty partition or insufficient scratch it
   uses the mirror path. Check `gpu_compacted` and the transfer counters.
   Compaction reduces transfer bytes but adds passes over the packet store.
+- `--gpu-routing split` lets both devices read and decode concurrently.
+  It requires a segmentable classic pcap of at least two windows, a
+  positive scan interval, a windowed transport and at least two workers.
+  It divides the reader threads between two ranges. The first must end
+  exactly at the proposed restart. The second reconstructs expiration
+  events from the first range’s final clock, including rejected frames
+  and nonmonotone timestamps. The devices exchange the remote part of
+  each range and join them in file order. If a boundary, input or memory
+  check fails, the ordinary reader retries before any row is published.
+  Check `split_records` to distinguish a retry. Here `decode_s` includes
+  framing on both readers measured together. Individual profiling
+  counters may overlap across readers.
 
 `--gpu-exchange auto` tries peer access and falls back to bounded host
 staging. Use `peer` to require both directions or `staged` to exercise

@@ -36,6 +36,9 @@ the checked-out dependencies match the pinned commits.
   policies in `src/exchange.mojo` with the [native probes](bench/hardware.md).
   Run the differential scripts with `--backends gpu --gpus 2` on a pair.
   Add `--gpu-routing compact` for the stable split in `partition.mojo`.
+  `--gpu-routing split` also parallelizes `ingest.mojo`. Reconcile
+  clocks before projecting events onto both owners. A failed speculative
+  read must replay the original descriptor before emitting any rows.
   Run `python tests/compare_multi.py` for repeated and trailing scans,
   collisions and host spill on both peer-capable and staged paths.
 

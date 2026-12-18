@@ -121,6 +121,11 @@ struct GPU(Decoder):
     var ctx: DeviceContext[]
     var partner: Optional[Partner]
 
+    def __init__(out self, ctx: DeviceContext[]):
+        """Use an existing stream without also opening another device."""
+        self.ctx = ctx.copy()
+        self.partner = None
+
     def __init__(out self, count: Int, method: String) raises:
         self.ctx = DeviceContext()
         self.partner = None

@@ -258,7 +258,7 @@ def program(args, backend):
 
 def device_options(cli):
     cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
-    cli.add_argument("--gpu-routing", choices=["mirror", "compact"])
+    cli.add_argument("--gpu-routing", choices=["mirror", "compact", "split"])
     cli.add_argument("--gpu-exchange", choices=["auto", "peer", "staged"], default="auto")
 
 

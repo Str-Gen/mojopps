@@ -32,8 +32,8 @@ struct Packet(TrivialRegisterPassable):
     var header: UInt8
     var ttl: UInt8
 
-    def __init__(out self):
-        self = Self(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    def __init__(out self, ts: Int64 = 0):
+        self = Self(0, 0, ts, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
     def proto(self) -> UInt8:
         return self.kind & 127
@@ -78,7 +78,7 @@ def decode[
 ](data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
     var n = Int(frame.length)
     if n < 14:
-        return Packet()
+        return Packet(frame.ts)
     # SAFETY: the framer bounds each complete frame. All offsets below
     # are checked against both the frame and the declared IP length.
     var p = data.unsafe_offset(Int(frame.offset))
@@ -86,13 +86,13 @@ def decode[
     var et = word[.uint16](p, 12)
     if et != 0x0800 and et != 0x86DD and et != 0x8100:
         if n < 16:
-            return Packet()
+            return Packet(frame.ts)
         l3 = 16
         et = word[.uint16](p, 14)
     if et == 0x8100:
         l3 += 4
         if n < l3:
-            return Packet()
+            return Packet(frame.ts)
         et = word[.uint16](p, l3 - 2)
 
     var result = Packet()
@@ -103,7 +103,7 @@ def decode[
     var fragmented = False
     if et == 0x0800 and n >= l3 + 20:
         if word[.uint16](p, l3 + 6) & 0x1FFF:
-            return Packet()
+            return Packet(frame.ts)
         var ihl = Int(p.unsafe_offset(l3)[] & 15) * 4
         result.length = word[.uint16](p, l3 + 2)
         pos = l3 + max(20, ihl)
@@ -113,7 +113,7 @@ def decode[
             fragmented = (word[.uint16](p, l3 + 6) & 0x2000) != 0
         result.kind = p.unsafe_offset(l3 + 9)[]
         if result.kind > 127:
-            return Packet()
+            return Packet(frame.ts)
         result.ttl = p.unsafe_offset(l3 + 8)[]
         result.src[3] = word(p, l3 + 12)
         result.dst[3] = word(p, l3 + 16)
@@ -126,25 +126,25 @@ def decode[
             if proto == 6 or proto == 17 or proto == 58 or proto == 1:
                 break
             if end - pos < 4:
-                return Packet()
+                return Packet(frame.ts)
             var size = Int(p.unsafe_offset(pos + 1)[])
             match proto:
                 case 0 | 43 | 60 | 135 | 139 | 140:
                     size = (size + 1) * 8
                 case 44:
                     if word[.uint16](p, pos + 2) & 0xFFF8:
-                        return Packet()
+                        return Packet(frame.ts)
                     comptime if inspect:
                         fragmented |= (word[.uint16](p, pos + 2) & 1) != 0
                     size = 8
                 case 51:
                     size = (size + 2) * 4
                 case _:
-                    return Packet()
+                    return Packet(frame.ts)
             proto = p.unsafe_offset(pos)[]
             pos += size
         if proto > 127:
-            return Packet()
+            return Packet(frame.ts)
         result.kind = proto | 128
         result.ttl = p.unsafe_offset(l3 + 7)[]
         comptime if inspect:
@@ -155,17 +155,17 @@ def decode[
         result.src = byte_swap(ip.unsafe_load[width=4, alignment=1]())
         result.dst = byte_swap(ip.unsafe_load[width=4, alignment=1](4))
     else:
-        return Packet()
+        return Packet(frame.ts)
 
     var available = end - pos
     if available < 8:
-        return Packet()
+        return Packet(frame.ts)
     result.header = 8
     result.payload = UInt16(available - 8)
     match result.proto():
         case 6:
             if available < 20:
-                return Packet()
+                return Packet(frame.ts)
             result.header = (p.unsafe_offset(pos + 12)[] >> 4) * 4
             result.payload = UInt16(
                 max(0, available - max(20, Int(result.header)))
@@ -188,7 +188,7 @@ def decode[
             result.detail = word[.uint16](p, pos)
             return result
         case _:
-            return Packet()
+            return Packet(frame.ts)
     result.sport = word[.uint16](p, pos)
     result.dport = word[.uint16](p, pos + 2)
     return result

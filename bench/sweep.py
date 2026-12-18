@@ -8,7 +8,7 @@ import platform
 from pathlib import Path
 from statistics import median, stdev
 
-from run import measure
+from run import check_split, measure
 
 
 def variant(spec, args):
@@ -88,6 +88,8 @@ def main():
                 opt = options[name]
                 row = measure(opt, "gpu", opt.threads)
                 count = check(row, opt.gpus, args.allow_spill)
+                if opt.gpu_routing == "split":
+                    check_split(row)
                 expected = expected or count
                 if count != expected:
                     raise RuntimeError(f"{name} performed different work {count} vs {expected}")

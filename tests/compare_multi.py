@@ -2,6 +2,7 @@
 
 import argparse
 import random
+import struct
 import tempfile
 from pathlib import Path
 
@@ -46,6 +47,93 @@ def snapshots():
     )
 
 
+def split_input():
+    """A window-aligned split inside a record, scans and a heavy key."""
+    records = bytearray(HEADER)
+    jumps = {
+        2047: 9, 32767: 15, 32768: 31, 32769: 10, 32770: 46,
+        33023: 68, 33024: 59, 54212: 80, 65535: 140,
+    }
+    for i in range(65536):
+        reverse = bool((i // 91) % 2)
+        key = 501 + i % 91
+        t = i * 1000
+        if i in jumps:
+            t = jumps[i] * 1_000_000
+            packet = b""
+        elif not i % 7:
+            packet = frame(441, reverse, proto=17)
+        else:
+            packet = frame(
+                key, reverse, ipv6=bool(key % 2),
+                seq=(0xFFFFFF00 + (i // 182) * 13 + (17 if i % 5 == 0 else 0)) % 2**32,
+                payload=b"x" * 13,
+            )
+        records.extend(record(t, packet.ljust(112, b"\0")))
+    return records
+
+
+def counters(p):
+    fields = next(line.split() for line in p.stderr.splitlines() if line.startswith("backend "))
+    return dict(zip(fields[::2], fields[1::2], strict=True))
+
+
+def splits(args, folder):
+    fixture = folder / "split.pcap"
+    csv = folder / "split.csv"
+    flags = [
+        "-f", "rustiflow", "--expiration-check-interval", "5",
+        "--active-timeout", "18", "--idle-timeout", "4", "--early-export", "3",
+    ]
+    command = [
+        args.exe, "--backend", "gpu", "--stats", "--gpus", "2",
+        "--gpu-routing", "split", "--window-mib", "1", "--io", "pread",
+        "--threads", "4", *flags,
+    ]
+    records = split_input()
+    mark = 4 << 20
+    # The first genuine header after the mark is 24 bytes later.
+    # This alternative adds a plausible header inside the preceding payload.
+    for fake in (False, True):
+        data = records.copy()
+        if fake:
+            data[mark : mark + 24] = record(73, bytes(8))
+        fixture.write_bytes(data)
+        run([
+            args.rust, "--threads", "1", "--header", "--output", "csv",
+            "--export-path", csv, *flags, "pcap", fixture,
+        ])
+        expected = csv.read_text()
+        for parts, transport in [(2, "auto"), (8, "staged")]:
+            p = run([*command, "--gpu-partitions", str(parts), "--gpu-exchange", transport, fixture])
+            compare(expected, p.stdout, ("split", fake, parts))
+            stats = counters(p)
+            assert int(stats["split_records"]) == (0 if fake else 65536), p.stderr
+            assert int(stats["gpu0_decoded"]) == (65536 if fake else 32768), p.stderr
+            assert int(stats["gpu1_decoded"]) == (0 if fake else 32768), p.stderr
+            assert int(stats["host_packets"]) > 4096, stats
+            if transport == "staged":
+                assert int(stats["staged_exchange_bytes"]) > 0 and not int(stats["peer_bytes"])
+        if not fake:
+            low = run([*command, "--gpu-memory-mib", "1", fixture])
+            compare(expected, low.stdout, "split under memory pressure")
+            assert counters(low)["split_records"] == "0"
+    # Malformed input in either speculative reader must publish the same
+    # valid prefix exactly once. A truncated final record is a warning.
+    for offset in (mark - 104, mark + 24, mark + 24 + 129 * 128, -1):
+        data = records.copy()
+        if offset == -1:
+            data.pop()
+        else:
+            struct.pack_into("<I", data, offset + 4, 1_000_000)
+        fixture.write_bytes(data)
+        expected = run([args.exe, "--backend", "cpu", *flags, fixture], offset == -1)
+        p = run([*command, fixture], offset == -1)
+        compare(expected.stdout, p.stdout, ("split prefix", offset))
+        assert ("truncated" in p.stderr) == (offset == -1)
+    print("9 split-reader comparisons passed")
+
+
 def check(args, folder):
     fixture = folder / "test.pcap"
     csv = folder / "reference.csv"
@@ -70,8 +158,7 @@ def check(args, folder):
                     "--gpu-partitions", str(parts), "--batch", "131", *flags, fixture,
                 ])
                 compare(expected, p.stdout, (idx, parts, transport))
-                fields = next(line.split() for line in p.stderr.splitlines() if line.startswith("backend "))
-                stats = dict(zip(fields[::2], fields[1::2]))
+                stats = counters(p)
                 count = int(stats["packets"])
                 a, b, host = (int(stats[k]) for k in ("gpu0_packets", "gpu1_packets", "host_packets"))
                 assert a + b + host == count and min(a, b) > 0, stats
@@ -92,5 +179,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--exe", type=Path, default=ROOT / "build/mojopps")
     cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
+    cli.add_argument("--split-only", action="store_true")
+    args = cli.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        check(cli.parse_args(), Path(tmp))
+        if not args.split_only:
+            check(args, Path(tmp))
+        splits(args, Path(tmp))
