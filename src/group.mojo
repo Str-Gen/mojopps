@@ -21,7 +21,7 @@ def assign(
     n: UInt32,
     mask: UInt32,
     part: UInt32,
-    part_mask: UInt32,
+    partitions: UInt32,
 ):
     var i = global_idx.x
     if i >= Int(n):
@@ -36,7 +36,7 @@ def assign(
     # Select on high bits and probe on low bits. Both directions and
     # every reopening of the same key stay in exactly one partition.
     var hash = p.fingerprint()
-    if ((hash >> 24) & part_mask) != part:
+    if UInt32((UInt64(hash) * UInt64(partitions)) >> 32) != part:
         keys.unsafe_offset(i)[] = 0
         return
     var slot = hash & mask
@@ -161,7 +161,15 @@ def restore_order(
     var slot = Int(groups.unsafe_offset(i)[])
     var a = order.unsafe_offset(Int(starts.unsafe_offset(slot)[]))
     var size = Int(counts.unsafe_offset(slot)[])
-    if size <= 32:
+    if size > 32:
+        # Widely separated packets often arrive already ordered. Only a
+        # complete check permits skipping the sort, regardless of launch order.
+        var k = 1
+        while k < size and a.unsafe_offset(k - 1)[] < a.unsafe_offset(k)[]:
+            k += 1
+        if k == size:
+            return
+    else:
         for j in range(1, size):
             var x = a.unsafe_offset(j)[]
             var k = j

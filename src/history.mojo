@@ -81,19 +81,20 @@ struct History(Copyable, Ranges):
 
 @fieldwise_init
 struct Scratch(Copyable, Ranges):
-    # SAFETY: a direction gets one interval slot per packet in the group.
-    # No packet can add more than one new interval.
+    # SAFETY: both directions share one interval per packet. They grow from
+    # opposite ends. Every observation adds at most one interval in total.
     var ptr: MutPointer[Interval, MutUntrackedOrigin]
+    var step: Int
     var n: Int
 
     def count(self) -> Int:
         return self.n
 
     def at(self, i: Int) -> Interval:
-        return self.ptr.unsafe_offset(i)[]
+        return self.ptr.unsafe_offset(i * self.step)[]
 
     def set(mut self, i: Int, x: Interval):
-        self.ptr.unsafe_offset(i)[] = x
+        self.ptr.unsafe_offset(i * self.step)[] = x
 
     def replace(mut self, i: Int, stop: Int, x: Interval):
         var pos = i

@@ -170,6 +170,21 @@ def tcp():
     )
 
 
+def split_history():
+    """Fill all interval slots, from both ends, with no gaps in storage."""
+    data = bytearray(HEADER)
+    for i in range(1024):
+        for offset, reverse in enumerate((True, False)):
+            seq = (0xFFFFF800 + 4 * i) & 0xFFFFFFFF
+            data.extend(record(2 * i + offset, frame(777, reverse, seq=seq, payload=b"ab")))
+    # A second key reuses each direction's oldest slot, then fills gaps.
+    for i in range(1600):
+        for offset, reverse in enumerate((False, True)):
+            seq = i * 4 if i < 1200 else (i - 1200) * 4 + 2
+            data.extend(record(2048 + 2 * i + offset, frame(778, reverse, seq=seq, payload=b"cd")))
+    return bytes(data)
+
+
 def section(endian, off, resol, units):
     def pack(fmt, *args):
         return struct.pack(endian + fmt, *args)
@@ -337,7 +352,11 @@ def check(args, folder):
         # arena growth, overflow of the history and selective host spill.
         every_record = [*opts]
         every_record[every_record.index("--expiration-check-interval") + 1] = "0"
-        for make, opts, reducer in [(skew, every_record, "mixed"), (tcp, [], "gpu")]:
+        for make, opts, reducer in [
+            (skew, every_record, "mixed"),
+            (tcp, [], "gpu"),
+            (split_history, [], "gpu"),
+        ]:
             fixture.write_bytes(make())
             flags = ["-f", "rustiflow", *opts]
             run(

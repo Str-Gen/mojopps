@@ -88,8 +88,8 @@ def reduce_flows[
     if i >= Int(n):
         return
     # SAFETY: group, order and history segments are indexed by the
-    # exclusive offsets from allocate_runs. Each group owns two equally
-    # sized scratch ranges, sufficient even for all-forward traffic.
+    # exclusive offsets from allocate_runs. Each group owns count interval
+    # slots, sufficient even for disjoint sequences in both directions.
     var slot = Int(groups.unsafe_offset(i)[])
     var base = Int(starts.unsafe_offset(slot)[])
     var count = Int(counts.unsafe_offset(slot)[])
@@ -124,7 +124,9 @@ def reduce_flows[
             if p.proto() == 6:
                 var d = flow.session.direction(p)
                 var tmp = Scratch(
-                    intervals.unsafe_offset(2 * base + d * count), Int(sizes[d])
+                    intervals.unsafe_offset(base + d * (count - 1)),
+                    1 - 2 * d,
+                    Int(sizes[d]),
                 )
                 ref m = rebind[Detailed](flow.metrics)
                 m.dirs[d].retrans += tmp.observe(p)

@@ -128,7 +128,7 @@ struct Runs(Movable):
             UInt32(n),
             UInt32(size - 1),
             UInt32(part),
-            UInt32(partitions - 1),
+            UInt32(partitions),
             grid_dim=grid,
             block_dim=BLOCK,
         )
@@ -250,7 +250,7 @@ struct Runs(Movable):
             block_dim=BLOCK,
         )
         comptime row = size_of[Result[M]]()
-        var scratch_size = (2 * self.packets if M == Detailed else 1) * size_of[
+        var scratch_size = (self.packets if M == Detailed else 1) * size_of[
             Interval
         ]()
         var scan_size = len(ticks) * size_of[Tick]()
