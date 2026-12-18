@@ -37,6 +37,8 @@ others. Do not equate useful bytes with memory-controller traffic.
 ```sh
 build/duplex peer 33554432 24
 build/duplex ordered 33554432 24
+build/duplex put 33554432 24
+build/duplex put 1048579 1
 build/duplex staged 33554432 24
 build/duplex peer 1 1
 ```
@@ -48,7 +50,9 @@ single-word case includes host submission and both stream fences.
 
 The peer test requires bidirectional capability and successful enablement
 in MAX. The source streams are drained before the first copy. The ordered
-test uses MAX's implicit cross-stream ordering. The staged control uses
+test uses MAX's implicit cross-stream ordering. The `put` test launches a
+native kernel on each source to write aligned vectors to the peer's
+memory. The odd size exercises the partial vector. The staged control uses
 two host buffers with producer and consumer fences. Every trial checks
 the entire destination against an index-dependent pattern.
 
@@ -58,7 +62,9 @@ Sum per-link changes on each device. Include the warm-up and both direction
 tests. For the commands above each GPU sends and receives 36 GiB in peer
 mode. Concurrent traffic can obscure this signal. The staged control should
 leave the data counters unchanged. Allow for counter granularity and control
-traffic.
+traffic. For peer stores, compare actual link data with the requested
+payload. Small writes to separate sectors can amplify traffic even when
+the destination contents are correct.
 
 For independent captures use the following NVIDIA-specific **launcher**.
 It selects distinct devices through process visibility. Each process runs

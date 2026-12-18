@@ -18,6 +18,23 @@ def _pattern(
         dst.unsafe_offset(i)[] = UInt32(i) ^ seed
 
 
+def _put(
+    dst: MutPointer[UInt32, MutUntrackedOrigin],
+    src: ImmPointer[UInt32, ImmUntrackedOrigin],
+    n: UInt32,
+):
+    # SAFETY: peer access was enabled before allocation. Each worker
+    # copies a disjoint vector and checks the final partial vector.
+    var offset = global_idx.x * 4
+    if offset + 4 <= Int(n):
+        dst.unsafe_offset(offset).unsafe_store[width=4, alignment=16](
+            src.unsafe_offset(offset).unsafe_load[width=4, alignment=16]()
+        )
+    else:
+        for i in range(offset, Int(n)):
+            dst.unsafe_offset(i)[] = src.unsafe_offset(i)[]
+
+
 def _prepare(
     ctx: DeviceContext[], n: Int, seed: UInt32
 ) raises -> DeviceBuffer[DType.uint32]:
@@ -38,14 +55,19 @@ def _check(buf: DeviceBuffer[DType.uint32], seed: UInt32) raises:
 def main() raises:
     var args = argv()
     if len(args) != 4:
-        raise Error("usage: duplex peer|staged|ordered word_count copies")
+        raise Error("usage: duplex peer|staged|ordered|put word_count copies")
     var method = args[1]
     var n = Int(args[2])
     var copies = Int(args[3])
     if not (0 < n <= 1 << 29 and 0 < copies <= 100000):
         raise Error("invalid transfer dimensions")
     var staged = method == "staged"
-    if not staged and method != "peer" and method != "ordered":
+    if (
+        not staged
+        and method != "peer"
+        and method != "ordered"
+        and method != "put"
+    ):
         raise Error("unknown method")
     var a = DeviceContext(0)
     var b = DeviceContext(1)
@@ -90,6 +112,18 @@ def main() raises:
                     # Fence consumers before reusing either host buffer.
                     a.synchronize()
                     b.synchronize()
+                elif method == "put":
+                    # The source device executes the kernel and writes
+                    # directly to the peer's allocation.
+                    var blocks = ceildiv(n, _BLOCK * 4)
+                    if forward:
+                        a.enqueue_function[_put](
+                            v, x, UInt32(n), grid_dim=blocks, block_dim=_BLOCK
+                        )
+                    if backward:
+                        b.enqueue_function[_put](
+                            u, y, UInt32(n), grid_dim=blocks, block_dim=_BLOCK
+                        )
                 elif method == "peer":
                     if forward:
                         b.enqueue_copy_no_cross_stream_sync(v, x)
