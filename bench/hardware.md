@@ -48,11 +48,11 @@ trial. Columns give the policy, direction (1 forward, 2 reverse, 3 both),
 repetition, aggregate bytes, elapsed seconds and aggregate GB/s. The
 single-word case includes host submission and both stream fences.
 
-The peer test requires bidirectional capability and successful enablement
-in MAX. The source streams are drained before the first copy. The ordered
-test uses MAX's implicit cross-stream ordering. The `put` test launches a
-native kernel on each source to write aligned vectors to the peer's
-memory. The odd size exercises the partial vector. The staged control uses
+The peer test requires bidirectional capability. Both source streams
+are drained before the first copy. The ordered test uses MAX's implicit
+cross-stream ordering. Both use device buffer copies. Only `put` calls
+`enable_peer_access` before allocation. Its kernels dereference remote
+pointers to write aligned vectors to the other device's memory. The odd size exercises the partial vector. The staged control uses
 two host buffers with producer and consumer fences. Every trial checks
 the entire destination against an index-dependent pattern.
 
@@ -78,3 +78,34 @@ python bench/independent.py build/outsize.pcap --threads 16 --window-mib 32 \
 A paired run processes two copies of the input. Its throughput uses the
 combined packet count divided by wall time until both processes exit.
 Single-capture scaling uses `bench/run.py` and keeps total input fixed.
+
+### Checking the copy API
+
+MAX 26.8 with driver 580.178.04 allowed device buffer copies between
+two H200s without mapping remote allocation pools. In the 32 Miword
+test the NVLink data counters advanced by exactly 36 GiB per direction
+and device. Check each system individually. Capability and a successful
+copy do not identify the physical route.
+
+On the same host Compute Sanitizer 13.5.76 reported one CUDA API error
+in `cuMemPoolSetAccess` per call to MAX's `enable_peer_access`. The
+runtime tried to set access on a host pool. This even reproduced with
+only two contexts and one enable call, before any allocations. The
+experimental `put` kernel needs that enable step. Production exchange
+uses the copy API. The following test covered both receivers, including
+an uneven last batch, with zero reported errors or hazards.
+
+```sh
+build/traffic build/backbone.bin 131073 4096 96 interleaved sampled 42 8 >build/sanity.pcap
+for tool in memcheck initcheck synccheck racecheck; do
+  compute-sanitizer --tool "$tool" --error-exitcode 42 build/mojopps \
+    --backend gpu --gpus 2 --gpu-routing split --gpu-exchange peer \
+    --io pread --window-mib 1 --stats --length-source wire -f rustiflow \
+    --output csv --export-path /dev/null build/sanity.pcap || exit 1
+done
+```
+
+Repeat with `--gpu-exchange staged`. Verify `split_records`, both device
+packet counts and exchange bytes. Racecheck covers shared-memory hazards
+inside kernels. Check inter-stream and host ordering separately with the
+differential suite.

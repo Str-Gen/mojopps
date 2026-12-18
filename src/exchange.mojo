@@ -26,8 +26,9 @@ struct Partner(Movable):
                 if first.device().can_access_peer(
                     self.ctx.device()
                 ) and self.ctx.device().can_access_peer(first.device()):
-                    first.enable_peer_access(self.ctx)
-                    self.ctx.enable_peer_access(first)
+                    # DMA between DeviceBuffers uses the driver's copy API.
+                    # No kernel dereferences remote storage. Mapping peer pools
+                    # here also asks some runtimes to remap host memory.
                     self.peer = True
             except e:
                 if method == "peer":

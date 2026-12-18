@@ -215,9 +215,11 @@ single writer and retries an overflowing wave before committing it. The default 
   framing on both readers measured together. Individual profiling
   counters may overlap across readers.
 
-`--gpu-exchange auto` tries peer access and falls back to bounded host
-staging. Use `peer` to require both directions or `staged` to exercise
-the fallback. Two devices must be visible. Streaming and UNSW retain
+`--gpu-exchange auto` checks bidirectional peer capability, then uses
+device buffer copies or bounded host staging. Use `peer` to require
+both directions or `staged` to exercise the fallback. The byte counts
+describe the selected API. [Measure link traffic](bench/hardware.md#two-devices)
+to confirm the physical data path. Two devices must be visible. Streaming and UNSW retain
 their ordinary host reduction semantics. Use `--stats` to see the actual
 work split. Ordering kernels can overlap other work, so the timings are
 host phases, not accumulated kernel durations.

@@ -77,8 +77,10 @@ def main() raises:
             and b.device().can_access_peer(a.device())
         ):
             raise Error("bidirectional peer access unavailable")
-        a.enable_peer_access(b)
-        b.enable_peer_access(a)
+        # Only the put kernel dereferences remote pointers.
+        if method == "put":
+            a.enable_peer_access(b)
+            b.enable_peer_access(a)
     var x = _prepare(a, n, 17)
     var y = _prepare(b, n, 39)
     var u = a.enqueue_create_buffer[.uint32](n)
