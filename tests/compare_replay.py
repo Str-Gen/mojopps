@@ -1,4 +1,4 @@
-"""Check bounded host routing, complete-key spill and preflight failure."""
+"""Check bounded host and device routing, complete-key spill and preflight failure."""
 
 import argparse
 import random
@@ -50,7 +50,12 @@ def verify(args, folder):
             else:
                 assert stats["records"] == stats["host_decoded"], stats
                 assert stats["peer_bytes"] == stats["staged_exchange_bytes"] == "0", stats
-            assert int(stats["records"]) * 2 <= int(stats["route_visits"]), stats
+            active = [int(x.split()[1]) for x in p.stderr.splitlines() if x.startswith("stripe ")]
+            assert active and sorted(set(active)) == active
+            # At most 65,536 frames per case. The first pair always fits.
+            retained = args.gpu_decode == "device" and 0 in active
+            visits = len(active) + 1 - int(retained)
+            assert int(stats["route_visits"]) == int(stats["records"]) * visits, stats
             assert int(stats["gpu_packets"]) + int(stats["host_packets"]) == int(stats["packets"])
             if idx in (1, 2):
                 assert int(stats["host_packets"]) == 5201, stats
@@ -79,7 +84,8 @@ def verify(args, folder):
         stats = counters(result)
         if passes == 8:
             assert stats["gpu_packets"] == "131072", stats
-            assert stats["route_visits"] == str(9 * 131072), stats
+            visits = 8 if args.gpu_decode == "device" else 9
+            assert stats["route_visits"] == str(visits * 131072), stats
             if args.gpus == 2:
                 assert min(int(stats[k]) for k in ("gpu0_packets", "gpu1_packets")) > 0
         else:
@@ -97,6 +103,17 @@ def verify(args, folder):
     assert stats["gpu_packets"] == stats["host_packets"] == "131072", stats
     joined = run([args.exe, "--backend", "cpu", *opts, uniform, fixture])
     compare(joined.stdout, mixed.stdout, "mixed replay")
+    # An initial batch of large records underpredicts every owner's size.
+    # After rejecting the cached pair, all stripes must still be replayed
+    # against exact counts. No partial prefix may escape to the output.
+    prefix = b"".join(record(i, frame(2011, proto=17, payload=bytes(1300))) for i in range(512))
+    fixture.write_bytes(HEADER + prefix + b"".join(many) * (192 * args.gpus))
+    expected = run([args.exe, "--backend", "cpu", *opts, fixture])
+    p = run([*command, "--gpu-stripes", "2", "--batch", "512", *opts, fixture])
+    stats = counters(p)
+    assert int(stats["route_visits"]) == 3 * int(stats["records"]), stats
+    assert stats["gpu_packets"] == stats["records"], stats
+    compare(expected.stdout, p.stdout, "underestimated first stripe")
     fixture.write_bytes(HEADER + b"".join(many) + struct.pack("<IIII", 1, 1000000, 0, 0))
     ref = run([args.exe, "--backend", "cpu", *opts, fixture], False)
     p = run([*low, "--gpu-stripes", "8", fixture], False)
@@ -115,7 +132,7 @@ def verify(args, folder):
     p = run([*command, "--gpu-stripes", "2", "-f", "basic", "--output", "none", fixture])
     stats = counters(p)
     assert stats["rows"] == stats["gpu_packets"] == str(n), stats
-    print("19 bounded routing comparisons passed")
+    print("20 bounded routing comparisons passed")
 
 
 if __name__ == "__main__":

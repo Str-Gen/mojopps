@@ -15,7 +15,7 @@ from framing import try_window
 from group import Bytes, MutableBytes, Input, Output
 from packet import Packet
 from partition import scatter_records
-from replay import Census, Distributor, Owner, bucket
+from replay import Census, Distributor, Leading, Owner, bucket
 
 comptime _WIDTH = 4 * WARP_SIZE
 comptime _STRIDE = size_of[Packet]()
@@ -213,7 +213,7 @@ struct Compactor(Movable):
         b: Int,
         mut left: Owner,
         mut right: Owner,
-    ) raises:
+    ) raises -> Bool:
         ref ctx = gpu.ctx
         var blocks = ceildiv(n, _WIDTH)
         var events = len(batch.ticks)
@@ -267,7 +267,7 @@ struct Compactor(Movable):
             end += Int(self.host_sizes[w] & _MASK)
             send += Int(self.host_sizes[w] >> _SHIFT)
         if end > left.capacity or send > right.capacity - right.used:
-            raise Error("Capture changed between routing passes")
+            return False
         for t in range(events):
             var w = batch.ticks[t].index // _WIDTH
             var packed = self.host_sizes[blocks + t]
@@ -282,7 +282,7 @@ struct Compactor(Movable):
                 )
                 right.ticks.append(Tick(j, batch.ticks[t].ts))
         if end == left.used and not send:
-            return
+            return True
 
         try:
             ctx.enqueue_copy(
@@ -314,6 +314,7 @@ struct Compactor(Movable):
             log.stats.exchange(size, peer.peer, start)
         left.used = end
         right.used += send
+        return True
 
 
 def _flush(
@@ -339,15 +340,28 @@ struct DeviceRouter(Distributor):
     comptime RESERVED = 2 * _STRIDE + 96
 
     var capacity: Int
+    var limit: Int
     var workers: Int
     var scan: Int64
     var wire: Bool
 
     def __init__(
-        out self, batch: Int, workers: Int, scan: Int64, wire: Bool, budget: Int
+        out self,
+        batch: Int,
+        workers: Int,
+        scan: Int64,
+        wire: Bool,
+        budget: Int,
+        limit: Int,
     ):
         # Leave at least three quarters of the flow budget for stored keys.
         self.capacity = min(batch, max(1, budget // (4 * Self.RESERVED)))
+        self.limit = min(
+            limit,
+            max(
+                0, (budget - self.capacity * Self.RESERVED - _STRIDE) // _STRIDE
+            ),
+        )
         self.workers = workers
         self.scan = scan
         self.wire = wire
@@ -373,6 +387,9 @@ struct DeviceRouter(Distributor):
         var rows = ctx.enqueue_create_buffer[.uint32](pitch * size)
         rows.enqueue_fill(0)
         var pending = 0
+        var second = size // 2 if gpu.partner else size
+        var compact = Compactor(ctx, self.capacity, Bool(gpu.partner))
+        var first: Optional[Leading] = None
         while batch.reader.pos < file.size:
             var n = batch.read(gpu, file, log, self.scan, self.workers, True)
             if n:
@@ -393,6 +410,29 @@ struct DeviceRouter(Distributor):
                     block_dim=_WIDTH,
                 )
                 pending += n
+                # Speculate only on stripe zero. Cap the estimate by the
+                # same memory and index limits as a normal pass. If the
+                # sampled width or key mix changes, discard the prefix
+                # and let the exact histogram size a normal replay.
+                if log.records == 0 and self.limit > 0:
+                    var width = max(1, batch.reader.pos // n)
+                    var estimate = min(self.limit, file.size // width // size)
+                    var cap = min(
+                        self.limit, max(65536, estimate + estimate // 4)
+                    )
+                    var peer = (
+                        gpu.partner.value().ctx.copy() if gpu.partner else ctx.copy()
+                    )
+                    first = Leading(
+                        Owner(ctx, cap, 0, 0),
+                        Owner(peer, cap if gpu.partner else 0, 0, 0),
+                    )
+                if first:
+                    ref pair = first.value()
+                    if not compact.distribute(
+                        gpu, log, batch, n, 0, second, pair.left, pair.right
+                    ):
+                        first = None
                 log.records += n
                 log.events += len(batch.ticks)
                 log.decode_s += perf_counter() - start
@@ -402,6 +442,12 @@ struct DeviceRouter(Distributor):
         log.last = batch.reader.last
         log.truncated = batch.reader.truncated
         log.end = batch.reader.pos
+        if first:
+            ref pair = first.value()
+            pair.left.seal(log.counts[0])
+            pair.right.seal(log.counts[second] if gpu.partner else 0)
+            if pair.left.used or pair.right.used:
+                log.leading = first^
 
     def route(
         mut self,
@@ -425,7 +471,10 @@ struct DeviceRouter(Distributor):
                 raise Error("Capture changed between routing passes")
             if n:
                 var start = perf_counter()
-                compact.distribute(gpu, log, batch, n, a, b, left, right)
+                if not compact.distribute(
+                    gpu, log, batch, n, a, b, left, right
+                ):
+                    raise Error("Capture changed between routing passes")
                 log.decode_s += perf_counter() - start
             if batch.reader.truncated:
                 break

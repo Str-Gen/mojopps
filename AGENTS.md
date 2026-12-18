@@ -58,6 +58,9 @@ the checked-out dependencies match the pinned commits.
   Both implementations obey the same `Distributor` contract. The device
   path must validate capacities before scattering, flush partial counters
   before overflow and fence transfers before reusing batch scratch.
+  The leading pair retained during device counting needs exact checks
+  against the histogram. Charge its full allocation to the budget, even
+  when the valid prefix is smaller. On rejection replay from byte zero.
 
 ## Quick checks
 

@@ -14,7 +14,7 @@ from packet import Packet
 
 
 struct Owner(Movable):
-    """One exact-size device destination and one reusable upload slot."""
+    """One bounded device destination and one reusable upload slot."""
 
     var ctx: DeviceContext[]
     var data: Buffer
@@ -38,6 +38,16 @@ struct Owner(Movable):
             # One invalid record permits a uniform launch for an idle peer.
             self.data.enqueue_fill(0)
 
+    def seal(mut self, count: Int) raises:
+        """Check speculative storage before publishing the first pair."""
+        if self.used != count or self.used > self.capacity:
+            raise Error("Routing count differs from first stripe")
+        if not count and self.capacity:
+            self.data.create_sub_buffer[.uint8](
+                0, size_of[Packet]()
+            ).enqueue_fill(0)
+            self.ticks.clear()
+
     def prepare(mut self, count: Int) raises:
         if count > self.capacity - self.used:
             raise Error("Capture changed between routing passes")
@@ -58,9 +68,18 @@ struct Owner(Movable):
             self.used += count
 
 
+@fieldwise_init
+struct Leading(Movable):
+    """The first ordered owner pair, held through the workspace check."""
+
+    var left: Owner
+    var right: Owner
+
+
 struct Census(Movable):
     """Exact counts for planning and the invariants checked after each pass."""
 
+    var leading: Optional[Leading]
     var counts: List[Int]
     var records: Int
     var events: Int
@@ -75,6 +94,7 @@ struct Census(Movable):
     var stats: DeviceStats
 
     def __init__(out self, buckets: Int, profile: Bool):
+        self.leading = None
         self.counts = List[Int](length=buckets, fill=0)
         self.records = 0
         self.events = 0

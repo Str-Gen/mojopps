@@ -194,20 +194,25 @@ streaming CPU table. CPU memory usage still depends on the active flows.
 the packet store, try `--backend gpu --gpu-stripes N` (1 to 128). Each of
 one or two GPUs takes up to N complete hash ranges, one at a time. A
 counting pass finds the largest range before any output is published.
-Each nonempty round then rereads the file. A stripe retains capture order
+Further nonempty rounds reread the file. A stripe retains capture order
 and sees all expiration scans. `--gpu-partitions` can still split the
 grouping work *within* a stripe. The two options control different
 allocations.
 
 - With `--gpu-decode auto` or `host`, the CPU counts and distributes the
   packets. Auto I/O selects mmap. Both devices receive only their own
-  packets from the host.
+  packets from the host. Every nonempty round follows the count.
 - With `--gpu-decode device`, the first GPU decodes and selects records.
   Stable block ranks give each retained packet its position. The host
   computes block offsets and projects scan events. A second GPU receives
   only its compacted packets via the selected `--gpu-exchange` path.
   Both GPUs reduce their own keys. Prefer a windowed input such as pread
-  for parallel device framing.
+  for parallel device framing. During counting, this path tries to
+  retain the first pair of stripes, sized from the initial record width
+  and bounded by the device budget. A poor estimate or too little
+  remaining workspace discards that pair. The exact counts then size
+  an ordinary replay, with no partial outputs. Transfer counters include
+  packets sent during any discarded attempt on a successfully routed file.
 
 This trades repeated reads for a smaller device working set. Prefer
 memory-backed or local inputs. The host needs batch storage, the scan

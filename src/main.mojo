@@ -45,7 +45,7 @@ from device import (
 )
 from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
 from partition import prepare, distribute
-from replay import Owner, Router, Census, Distributor
+from replay import Owner, Router, Census, Distributor, Leading
 from device_replay import DeviceRouter
 
 comptime HELP = """mojopps [options] [pcap] FILE...
@@ -547,11 +547,38 @@ def replay_capture[
         var n1 = router.counts[b] if gpu.partner else 0
         if not n0 and not n1:
             continue
-        var left = Owner(gpu.ctx, n0, batch, router.events)
-        var right = Owner(other, n1, batch, router.events)
-        source.route(gpu, file, router, a, b, left, right)
         var n = max(n0, n1)
         var space = budget - n * stride - spare
+        if router.leading:
+            # The retained buffers can be larger than the valid prefixes.
+            # If they would leave too little reduction workspace, release
+            # them and repeat this stripe at its known exact size.
+            var reserved = router.leading.value().left.capacity * stride
+            var available = budget - reserved - spare
+            var (fits, _) = workspace[M](
+                n,
+                min(1 << 30, n * opt.gpus),
+                router.events,
+                minimum,
+                available,
+                budget,
+                opt.projection.discard,
+            )
+            if fits:
+                space = available
+            else:
+                router.leading = None
+        var pair: Leading
+        if router.leading:
+            pair = router.leading.take()
+        else:
+            pair = Leading(
+                Owner(gpu.ctx, n0, batch, router.events),
+                Owner(other, n1, batch, router.events),
+            )
+            source.route(gpu, file, router, a, b, pair.left, pair.right)
+        ref left = pair.left
+        ref right = pair.right
         var start = report.device.stages.now()
         var hint = size_hint(gpu.ctx, left.data, n0, space)
         if gpu.partner:
@@ -661,7 +688,7 @@ def resident[
         var batch = min(opt.batch, file.size // 12 + 1)
         if opt.decoder.device:
             var device = DeviceRouter(
-                batch, opt.workers, opt.scan, opt.use_wire, budget
+                batch, opt.workers, opt.scan, opt.use_wire, budget, limit
             )
             return replay_capture[M](
                 gpu, device^, opt, file, output, report, budget, limit
