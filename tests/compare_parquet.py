@@ -21,7 +21,9 @@ from compare import (
     ROOT,
     SCHEMAS,
     application,
+    frame,
     mixed,
+    record,
     run,
     skew,
 )
@@ -80,7 +82,7 @@ def check(args, folder):
     fixture = folder / "test.pcap"
     count = 0
 
-    def case(source, schema, clean=False):
+    def case(source, schema, clean=False, *, group_sizes=None):
         nonlocal count
         flags = ["-f", schema, "--output", "parquet"]
         if clean:
@@ -90,6 +92,12 @@ def check(args, folder):
         for backend in args.backends:
             run([args.exe, "--backend", backend, *flags, "--export-path", actual, source])
             verify(expected, cross_read(actual), (source.name, schema, clean, backend))
+            if group_sizes is not None:
+                groups = pq.ParquetFile(actual)
+                sizes = [
+                    groups.metadata.row_group(i).num_rows for i in range(groups.num_row_groups)
+                ]
+                assert sizes == group_sizes, (schema, clean, backend, sizes)
             count += 1
 
     for schema in SCHEMAS:
@@ -104,6 +112,19 @@ def check(args, folder):
     fixture.write_bytes(skew())
     case(fixture, "rustiflow")
     assert pq.ParquetFile(actual).num_row_groups >= 2
+    if args.row_groups:
+        # A full numeric tile, a complete row group and a partial tail.
+        # Close each key immediately to keep the UNSW watermark ordered.
+        fixture.write_bytes(
+            HEADER
+            + b"".join(
+                record(1_700_000_000_000_000 + i, frame(1000 + i, flags=4, payload=bytes(i % 37)))
+                for i in range(8192 + 17)
+            )
+        )
+        for schema in SCHEMAS:
+            for clean in (False, True):
+                case(fixture, schema, clean, group_sizes=[8192, 17])
     print(f"{count} typed Parquet comparisons passed")
 
 
@@ -112,5 +133,8 @@ if __name__ == "__main__":
     cli.add_argument("--exe", type=Path, default=ROOT / "build/mojopps")
     cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
     cli.add_argument("--backends", nargs="+", default=["cpu"])
+    cli.add_argument(
+        "--row-groups", action="store_true", help="Cross a row-group boundary in every projection"
+    )
     with tempfile.TemporaryDirectory() as tmp:
         check(cli.parse_args(), Path(tmp))
