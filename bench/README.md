@@ -46,6 +46,9 @@ Check exported values separately with the differential tests. The sweep
 rejects changes to counts, host aggregation (unless `--allow-spill`) and
 idle second devices in two-device tests. The initial line records the
 exact options, executable sizes, SHA-256 digests and process affinity.
+For streaming tables, `--allow-spill` admits [tagged oversized runs](results/long-runs.md)
+only if the GPU still aggregates packets and every file commits.
+Use `skew.py` for direct comparisons with a whole-file retry.
 
 ```sh
 cat > build/variants.json <<'EOF'

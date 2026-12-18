@@ -10,6 +10,12 @@ comptime Output = MutPointer[UInt32, MutUntrackedOrigin]
 comptime Bytes = ImmPointer[UInt8, ImmUntrackedOrigin]
 comptime MutableBytes = MutPointer[UInt8, MutUntrackedOrigin]
 comptime MAX_RUN = 4096
+comptime RUN_WORDS = 4
+# The normal path uses a byte per record. Preserve 0 for skipped frames,
+# 1 for an unresolved spill and 2 for a regular run. Higher values identify
+# oversized keys. A byte lets us resume up to 253 such keys per owner.
+comptime LONG_TAG = 3
+comptime MAX_LONG = 256 - LONG_TAG
 
 
 # A logarithmic distinct-key sketch informs allocation only. Neither a
@@ -115,7 +121,12 @@ def allocate_runs(
         # A long serial TCP history can stall an entire warp. Keep this
         # complete key on a host worker, including every re-opened session.
         _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(2), count)
-        starts.unsafe_offset(slot)[] = UInt32.max
+        # No run can start past Int32.max. Reserve the high end of starts
+        # for tags, and the unused tail of groups for representatives.
+        var k = Atomic[UInt32].fetch_add(totals.unsafe_offset(3), 1)
+        if k < MAX_LONG:
+            groups.unsafe_offset(Int(n - 1 - k))[] = UInt32(i)
+        starts.unsafe_offset(slot)[] = UInt32.max - min(k, UInt32(MAX_LONG))
         return
     var offset = Atomic[UInt32].fetch_add(totals, count)
     var id = Atomic[UInt32].fetch_add(totals.unsafe_offset(1), 1)
@@ -137,14 +148,15 @@ def scatter(
     # SAFETY: rank is unique and below the size of this run.
     var slot = Int(keys.unsafe_offset(i)[]) - 1
     # Zero skips invalid frames and other partitions. One goes to the
-    # host. Two can also be recovered on the host if the arena is too small.
+    # host without a tag. Two denotes an ordinary group. Values from
+    # LONG_TAG up identify distinct oversized groups for the same owner.
     if slot < 0:
         spill.unsafe_offset(i)[] = 0
-    elif (
-        slot == Int(UInt32.max) - 1
-        or starts.unsafe_offset(slot)[] == UInt32.max
-    ):
+    elif slot == Int(UInt32.max) - 1:
         spill.unsafe_offset(i)[] = 1
+    elif starts.unsafe_offset(slot)[] > UInt32(Int32.max):
+        var k = UInt32.max - starts.unsafe_offset(slot)[]
+        spill.unsafe_offset(i)[] = UInt8(k + LONG_TAG) if k < MAX_LONG else 1
     else:
         spill.unsafe_offset(i)[] = 2
         var j = starts.unsafe_offset(slot)[] + ranks.unsafe_offset(i)[]

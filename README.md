@@ -272,10 +272,18 @@ that range and rereads it from the exact position. Check `stream_repairs`
 for such retries and `discarded_records` for their discarded decoded
 prefixes. Normal record counters count each record once.
 
+When a key has over 4,096 packets in a tile, its owner lends just that
+run and its saved TCP state to the CPU. The CPU visits the packets in
+capture order and returns the state before the next expiration scan.
+The same key can resume on the GPU in the next tile. In `--stats`,
+`stream_host_runs` counts these handoffs across all tiles, and
+`host_packets` counts the packets processed by the CPU. With `--profile`,
+`spill_s` is part of `group_s`. See [skew measurements](bench/results/long-runs.md).
+
 The transaction publishes rows only after the final tile. A malformed
 range, insufficient capacity, excessive collision chain or more than
-4,096 packets of one key in one tile can cause a retry using the ordinary
-streaming CPU table. A `stream_rejected` line reports the reason and the
+253 oversized keys per owner in one tile can cause a retry using the
+ordinary streaming CPU table. A `stream_rejected` line reports the reason and the
 number of completed tiles. State codes 1, 2 and 3 indicate the key table,
 TCP history pool and output arena respectively. Increase the key limit
 for the first two, or use stripes for captures with frequent exports.

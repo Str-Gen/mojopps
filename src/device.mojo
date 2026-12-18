@@ -25,6 +25,8 @@ from group import (
     restore_order,
     gather,
     MAX_RUN,
+    RUN_WORDS,
+    LONG_TAG,
 )
 from table import Table
 from packet import Packet
@@ -187,7 +189,7 @@ def workspace[
         if not size:
             parts *= 2
             continue
-        var table = 3 * size * size_of[UInt32]()
+        var table = (RUN_WORDS + 3 * size) * size_of[UInt32]()
         var left = available - fixed - table
         if left >= required * row and (table <= budget // 12 or parts == 128):
             return parts, MAX_ROWS if discard else min(MAX_ROWS, left // row)
@@ -230,6 +232,7 @@ struct Runs(Movable):
     var packets: Int
     var distinct: Int
     var spilled: Int
+    var long_keys: Int
 
     def __init__(
         out self,
@@ -247,7 +250,7 @@ struct Runs(Movable):
         var slots = ctx.enqueue_create_buffer[DType.uint32](size)
         var keys = ctx.enqueue_create_buffer[DType.uint32](n)
         var ranks = ctx.enqueue_create_buffer[DType.uint32](n)
-        self.totals = ctx.enqueue_create_buffer[DType.uint32](3)
+        self.totals = ctx.enqueue_create_buffer[DType.uint32](RUN_WORDS)
         self.counts = ctx.enqueue_create_buffer[DType.uint32](size)
         self.starts = ctx.enqueue_create_buffer[DType.uint32](size)
         self.groups = ctx.enqueue_create_buffer[DType.uint32](n)
@@ -259,6 +262,7 @@ struct Runs(Movable):
         self.packets = 0
         self.distinct = 0
         self.spilled = 0
+        self.long_keys = 0
         start = stages.wait["reserve"](ctx, start)
         if not n:
             # Empty persistent owners can still have pending expirations.
@@ -305,13 +309,16 @@ struct Runs(Movable):
     def finish(mut self, ctx: DeviceContext[], mut stages: Stages) raises:
         var start = stages.now()
         # Join only after every participating device has enqueued grouping.
-        var meta = List[UInt32](length=3, fill=0)
-        ctx.enqueue_copy(meta.unsafe_ptr(), self.totals)
-        ctx.synchronize()
+        var meta = List[UInt32](length=RUN_WORDS, fill=0)
+        try:
+            ctx.enqueue_copy(meta.unsafe_ptr(), self.totals)
+        finally:
+            ctx.synchronize()
         start = stages.lap["counts"](start)
         self.packets = Int(meta[0])
         self.distinct = Int(meta[1])
         self.spilled = Int(meta[2])
+        self.long_keys = Int(meta[3])
         if not self.distinct:
             return
         var grid = ceildiv(self.distinct, BLOCK)
@@ -359,7 +366,11 @@ struct Runs(Movable):
                 while t < len(ticks) and ticks[t].index == i:
                     scans.append(Tick(len(selected), ticks[t].ts))
                     t += 1
-                if mask[i] == 1 or (not self.packets and mask[i] == 2):
+                if (
+                    mask[i] == 1
+                    or mask[i] >= LONG_TAG
+                    or (not self.packets and mask[i] == 2)
+                ):
                     selected.append(UInt32(i))
                 i += 1
             # Compaction can project multiple global events onto a single

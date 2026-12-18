@@ -129,27 +129,32 @@ def check(args, folder):
                 case(fixture, schema, clean, group_sizes=[8192, 17])
     if args.tiled:
         from compare_multi import counters, split_input
-
-        fixture.write_bytes(split_input())
+        from compare_long import variable_runs
         opts = [
             "--expiration-check-interval", "5", "--active-timeout", "18",
             "--idle-timeout", "4", "--early-export", "3", "--output", "parquet",
         ]
-        for schema in SCHEMAS[:-1]:
-            for clean in (False, True):
-                flags = [*opts, "-f", schema]
-                if clean:
-                    flags.append("--drop-contaminant-features")
-                run([args.rust, "--threads", "1", *flags, "--export-path", ref, "pcap", fixture])
-                result = run([
-                    *program(args, "gpu", schema), "--gpu-stream-keys", "16384", "--stats",
-                    "--gpu-tile-mib", "1", "--window-mib", "1", "--threads", "4",
-                    *flags, "--export-path", actual, fixture,
-                ])
-                stats = counters(result)
-                assert stats["stream_files"] == "1" and int(stats["stream_tiles"]) >= 2, stats
-                verify(pq.read_table(ref), cross_read(actual), ("tiled", schema, clean))
-                count += 1
+        for label, generator in (("tiled", split_input), ("long", variable_runs)):
+            fixture.write_bytes(generator())
+            for schema in SCHEMAS[:-1]:
+                for clean in (False, True):
+                    flags = [*opts, "-f", schema]
+                    if clean:
+                        flags.append("--drop-contaminant-features")
+                    run([args.rust, "--threads", "1", *flags, "--export-path", ref, "pcap", fixture])
+                    result = run([
+                        *program(args, "gpu", schema), "--gpu-stream-keys", "16384", "--stats",
+                        "--gpu-tile-mib", "1", "--window-mib", "1", "--threads", "4",
+                        *flags, "--export-path", actual, fixture,
+                    ])
+                    stats = counters(result)
+                    assert stats["stream_files"] == "1" and int(stats["stream_tiles"]) >= 2, stats
+                    if label == "long":
+                        assert stats["reducer"] == "mixed", stats
+                        assert min(int(stats[k]) for k in ("gpu_packets", "host_packets",
+                                                           "stream_host_runs")) > 0, stats
+                    verify(pq.read_table(ref), cross_read(actual), (label, schema, clean))
+                    count += 1
     print(f"{count} typed Parquet comparisons passed")
 
 

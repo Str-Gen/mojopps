@@ -1,6 +1,8 @@
 """Check benchmark accounting without any accelerator."""
 
 import unittest
+from argparse import Namespace
+from bench.run import check_stream
 from bench.report import device_usage, summarize, traffic_counts
 
 
@@ -17,6 +19,26 @@ class Accounting(unittest.TestCase):
             for i, elapsed in enumerate(times)
         ]
         self.counts = traffic_counts("records 2 original 64 captured 32 file 88 seconds 0.1")
+
+    def test_selective_stream_spill(self):
+        plan = Namespace(gpus=1, gpu_exchange=None, gpu_stream_keys=200)
+        row = dict(files=1, stream_files=1, stream_tiles=2, stream_peak_keys=100,
+                   packets=5097, gpu_packets=1000, host_packets=4097, host_decoded=0,
+                   reducer="mixed", stream_host_runs=1)
+        with self.assertRaises(RuntimeError):
+            check_stream(row, plan)
+        plan.allow_spill = True
+        check_stream(row, plan)
+        for override in (dict(stream_files=0), dict(host_decoded=1), dict(host_packets=1),
+                         dict(stream_host_runs=0), dict(stream_host_runs=2),
+                         dict(gpu_packets=0, host_packets=5097)):
+            with self.assertRaises(RuntimeError):
+                check_stream(dict(row, **override), plan)
+        plan.require_gpu = True
+        with self.assertRaises(RuntimeError):
+            check_stream(row, plan)
+        check_stream(dict(row, gpu_packets=5097, host_packets=0, stream_host_runs=0,
+                          reducer="gpu"), plan)
 
     def test_denominators(self):
         row = summarize(self.header, self.rows, self.counts, "one")["two"]

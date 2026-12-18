@@ -1,0 +1,284 @@
+"""Resume very long runs on the host without abandoning ordinary GPU keys."""
+
+from std.math import ceildiv
+from std.sys import size_of
+from std.memory import unsafe_memset
+from max.gpu import global_idx
+from max.gpu.host import DeviceContext
+from continuation import Saved, _lookup, SHORT, LONG, LARGE
+from device import Runs, RecordSet, BLOCK
+from features import Detailed
+from group import Bytes, MutableBytes, Output, LONG_TAG, MAX_LONG, gather
+from history import Interval
+from ledger import Ledger
+from packet import Packet
+from reduce import Cursor, Result
+from session import Metrics, Policy
+
+
+def _bind[
+    M: Metrics, stride: Int
+](
+    data: Bytes,
+    representatives: Output,
+    slots: Output,
+    keys: MutableBytes,
+    states: MutableBytes,
+    control: Output,
+    count: UInt32,
+    known: UInt32,
+    limit: UInt32,
+    mask: UInt32,
+    active: Int64,
+    idle: Int64,
+    early: Int64,
+):
+    """Replace each representative with its unique persistent state index."""
+    comptime assert size_of[Saved[M]]() == stride
+    var i = global_idx.x
+    if i >= Int(count):
+        return
+    var entry = representatives.unsafe_offset(i)
+    var p = data.unsafe_bitcast[Packet]().unsafe_offset(Int(entry[]))[]
+    var index = _lookup(p, slots, keys, control, known, limit, mask)
+    if index >= Int(known):
+        # The representative need not be first. An unopened cursor takes
+        # its direction, history and clocks from the first ordered step.
+        states.unsafe_bitcast[Saved[M]]().unsafe_offset(index).unsafe_write(
+            Saved[M](Cursor[M](p, Policy(active, idle, early)), -1)
+        )
+    entry[] = UInt32(index)
+
+
+def _sync_states[
+    M: Metrics, //, upload: Bool
+](
+    ctx: DeviceContext[],
+    ledger: Ledger[M],
+    indices: List[UInt32],
+    mut states: List[Saved[M]],
+    mut history: List[Interval],
+) raises:
+    comptime stride = size_of[Saved[M]]()
+    var ptr = states.unsafe_ptr().unsafe_bitcast[UInt8]()
+    try:
+        # The tags are assigned in decreasing order in the tail of groups.
+        for j in range(len(indices)):
+            var i = Int(indices[len(indices) - j - 1])
+            var state = ledger.states.create_sub_buffer[.uint8](
+                i * stride, stride
+            )
+            comptime if upload:
+                ctx.enqueue_copy(state, ptr.unsafe_offset(j * stride))
+            else:
+                ctx.enqueue_copy(ptr.unsafe_offset(j * stride), state)
+    finally:
+        ctx.synchronize()
+    comptime if M == Detailed:
+        comptime width = size_of[Interval]()
+        try:
+            for j in range(len(indices)):
+                var i = Int(indices[len(indices) - j - 1])
+                var page = states[j].page
+                var start = 2 * SHORT * i
+                var extent = 2 * SHORT
+                if page >= 0:
+                    start = 2 * SHORT * ledger.shape.keys + 2 * LONG * page
+                    extent = 2 * LONG
+                for d in range(2):
+                    var n = Int(states[j].cursor.sizes[d])
+                    if not n:
+                        continue
+                    var local = 2 * LONG * j + d * (2 * LONG - n)
+                    var pos = start + d * (extent - n)
+                    var remote = ledger.scratch.create_sub_buffer[.uint8](
+                        pos * width, n * width
+                    )
+                    var addr = (
+                        history.unsafe_ptr()
+                        .unsafe_offset(local)
+                        .unsafe_bitcast[UInt8]()
+                    )
+                    comptime if upload:
+                        ctx.enqueue_copy(remote, addr)
+                    else:
+                        ctx.enqueue_copy(addr, remote)
+        finally:
+            ctx.synchronize()
+
+
+def resume[
+    M: Metrics
+](
+    ctx: DeviceContext[],
+    mut ledger: Ledger[M],
+    runs: Runs,
+    data: RecordSet,
+    policy: Policy,
+) raises -> Bool:
+    """Lend just the oversized cursors to the CPU, then return them to their
+    device before the common end-of-tile sweep. Nothing is published here.
+    """
+    var count = runs.long_keys
+    if not count or count > MAX_LONG:
+        return False
+    var ids = List[UInt32](unsafe_uninit_length=count)
+    var mask = List[UInt8](unsafe_uninit_length=data.count)
+    var tail = runs.groups.create_sub_buffer[.uint32](data.count - count, count)
+    comptime stride = size_of[Saved[M]]()
+    ctx.enqueue_function[_bind[M, stride]](
+        data.packets,
+        tail,
+        ledger.slots,
+        ledger.keys,
+        ledger.states,
+        ledger.control,
+        UInt32(count),
+        UInt32(ledger.known),
+        UInt32(ledger.shape.keys),
+        UInt32(ledger.shape.slots - 1),
+        policy.active,
+        policy.idle,
+        policy.early,
+        grid_dim=ceildiv(count, BLOCK),
+        block_dim=BLOCK,
+    )
+    try:
+        ctx.enqueue_copy(ids.unsafe_ptr(), tail)
+        ctx.enqueue_copy(mask.unsafe_ptr(), runs.spill)
+    finally:
+        ctx.synchronize()
+    for i in ids:
+        if Int(i) >= ledger.shape.keys:
+            return False
+    var states = List[Saved[M]](unsafe_uninit_length=count)
+    var histories = List[Interval](
+        unsafe_uninit_length=2 * LONG * count if M == Detailed else 1
+    )
+    _sync_states[upload=False](ctx, ledger, ids, states, histories)
+
+    # A long run occupies no space in either compact prefix. Reuse the
+    # unused tails of order and groups for indexed gathers. This fits even
+    # when the original workspace plan leaves no free device memory.
+    comptime record = size_of[Packet]()
+    comptime words = record // size_of[UInt32]()
+    # Each gather destination must be Packet-aligned. A group offset
+    # alone guarantees only UInt32 alignment.
+    var base = ceildiv(runs.distinct, words) * words
+    var width = min(65536, (data.count - base) // words)
+    if width <= 0:
+        return False
+    width = min(width, runs.spilled)
+    var selected = List[UInt32](capacity=width)
+    var packets = List[Packet](unsafe_uninit_length=width)
+    # One step can close a session and save its replacement. Keep at most
+    # 2 * BATCH host rows live even on a large key with no exports.
+    comptime BATCH = 1024
+    var capacity = min(ledger.shape.rows, 2 * min(width, BATCH))
+    var rows = List[Result[M]](unsafe_uninit_length=max(1, capacity))
+    var result = rows.unsafe_ptr().unsafe_bitcast[UInt8]()
+    comptime row = size_of[Result[M]]()
+    unsafe_memset(result, 0, len(rows) * row)
+    var pos = 0
+    var emitted = ledger.emitted
+    while pos < data.count:
+        selected.clear()
+        while pos < data.count and len(selected) < width:
+            if mask[pos] == 1:
+                return False
+            if mask[pos] >= LONG_TAG:
+                selected.append(UInt32(pos))
+            pos += 1
+        var n = len(selected)
+        if not n:
+            break
+        var input = runs.order.create_sub_buffer[.uint32](runs.packets, n)
+        var subset = runs.groups.create_sub_buffer[.uint32](
+            base, n * words
+        ).create_sub_buffer[.uint8](0, n * record)
+        try:
+            ctx.enqueue_copy(input, selected.unsafe_ptr())
+            ctx.enqueue_function[gather](
+                data.packets,
+                input,
+                subset,
+                UInt32(n),
+                grid_dim=ceildiv(n, BLOCK),
+                block_dim=BLOCK,
+            )
+            ctx.enqueue_copy(
+                packets.unsafe_ptr().unsafe_bitcast[UInt8](), subset
+            )
+        finally:
+            ctx.synchronize()
+        for begin in range(0, n, BATCH):
+            var written: UInt32 = 0
+            # The zero-based tag identifies a complete, verified bidirectional
+            # key. Every step still sees the original local indices and ticks.
+            for i in range(begin, min(n, begin + BATCH)):
+                var idx = Int(selected[i])
+                var j = Int(mask[idx]) - LONG_TAG
+                var start = 2 * LONG * j if M == Detailed else 0
+                states[j].cursor.step(
+                    packets[i],
+                    idx,
+                    policy,
+                    data.ticks.unsafe_ptr(),
+                    len(data.ticks),
+                    histories.unsafe_ptr()
+                    .unsafe_offset(start)
+                    .unsafe_origin_cast[MutUntrackedOrigin](),
+                    2 * LONG,
+                    result.unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=written).unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ](),
+                    UInt32(capacity),
+                )
+            if written and capacity:
+                if (
+                    Int(written) > capacity
+                    or emitted + Int(written) > ledger.shape.rows
+                ):
+                    return False
+                var dst = ledger.results.create_sub_buffer[.uint8](
+                    emitted * row, Int(written) * row
+                )
+                try:
+                    ctx.enqueue_copy(dst, result)
+                finally:
+                    ctx.synchronize()
+            emitted += Int(written)
+    var promoted = ledger.promoted
+    for j in range(count):
+        ref state = states[j]
+        if not len(data.ticks):
+            state.cursor.previous = -1
+        comptime if M == Detailed:
+            if (
+                state.page < 0
+                and max(Int(state.cursor.sizes[0]), Int(state.cursor.sizes[1]))
+                > SHORT
+            ):
+                if promoted == ledger.shape.pages:
+                    return False
+                state.page = promoted
+                promoted += 1
+    _sync_states[upload=True](ctx, ledger, ids, states, histories)
+    var pages = UInt32(promoted)
+    var total = UInt32(emitted)
+    try:
+        if ledger.shape.rows:
+            ctx.enqueue_copy(ledger.rows, Pointer(to=total))
+        else:
+            ledger.emitted = emitted
+        if promoted != ledger.promoted:
+            ctx.enqueue_copy(
+                ledger.control.create_sub_buffer[.uint32](LARGE, 1),
+                Pointer(to=pages),
+            )
+    finally:
+        ctx.synchronize()
+    _ = rows^
+    _ = histories^
+    return True

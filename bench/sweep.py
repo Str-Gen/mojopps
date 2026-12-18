@@ -28,6 +28,7 @@ def variant(spec, args):
     return argparse.Namespace(
         **settings, capture=args.capture, output=args.output, features=args.features,
         copies=args.copies, profile=args.profile, length_source=args.length_source,
+        allow_spill=getattr(args, "allow_spill", False),
     )
 
 
@@ -82,7 +83,7 @@ def main():
         metadata = dict(
             plan=plan, capture_bytes=args.capture.stat().st_size, system=platform.platform(),
             affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
-            runs=args.runs, allow_spill=args.allow_spill,
+            runs=args.runs, allow_spill=getattr(args, "allow_spill", False),
         )
         print(json.dumps(metadata, default=str), file=stream, flush=True)
         for trial in range(args.runs + 1):

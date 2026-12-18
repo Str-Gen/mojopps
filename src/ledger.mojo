@@ -21,6 +21,7 @@ from continuation import (
 from device import Runs, BLOCK, RecordSet, write_results
 from exchange import Buffer
 from features import Detailed
+from group import RUN_WORDS
 from history import Interval
 from options import Options
 from packet import Packet
@@ -65,7 +66,7 @@ struct Layout[M: Metrics](TrivialRegisterPassable):
         )
 
     def table(self) -> Int:
-        return (3 + 3 * self.slots) * size_of[UInt32]()
+        return (RUN_WORDS + 3 * self.slots) * size_of[UInt32]()
 
     def fits(self, storage: Int, n: Int, events: Int, available: Int) -> Bool:
         # Temporary arrays in Runs, plus the captured packet store and
@@ -172,7 +173,11 @@ struct Ledger[M: Metrics](Movable):
                 grid_dim=ceildiv(runs.distinct, BLOCK),
                 block_dim=BLOCK,
             )
-        var upper = min(self.known + runs.distinct, self.shape.keys)
+        # Newly bound long runs are absent from runs.distinct, but still
+        # own rows. Include them even on the first and only tile.
+        var upper = min(
+            self.known + runs.distinct + runs.long_keys, self.shape.keys
+        )
         if upper and (count or final):
             ctx.enqueue_function[close_tile[Self.M, stride]](
                 self.states,

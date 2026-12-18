@@ -640,6 +640,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             report.stream_peak_keys,
             "stream_promoted",
             report.stream_promoted,
+            "stream_host_runs",
+            report.stream_host_runs,
             "stream_repairs",
             report.stream_repairs,
             "discarded_records",

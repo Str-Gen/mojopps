@@ -68,11 +68,8 @@ def command(args, backend, workers, *, discard=True):
     return [*cmd, "pcap", *([args.capture] * args.copies)]
 
 
-def measure(args, backend, workers):
-    rust = backend == "rust"
-    stderr, resources = timed(command(args, backend, workers))
-    if rust:
-        return resources
+def parse_stats(stderr):
+    """Parse a single CLI sample, including recovery trials and profile counters."""
     line = next(s for s in stderr.splitlines() if s.startswith("backend "))
     fields = line.split()
     row = dict(zip(fields[::2], fields[1::2]))
@@ -99,7 +96,7 @@ def measure(args, backend, workers):
         "gpu1_packets", "gpu_compacted", "range1_records", "gpu0_decoded",
         "gpu1_decoded", "split_records", "host_packets", "peer_bytes",
         "staged_exchange_bytes", "stream_files", "stream_tiles",
-        "stream_peak_keys", "stream_promoted", "stream_repairs", "discarded_records",
+        "stream_peak_keys", "stream_promoted", "stream_host_runs", "stream_repairs", "discarded_records",
     ):
         if key in row:
             row[key] = int(row[key])
@@ -112,25 +109,21 @@ def measure(args, backend, workers):
         if line.startswith("stages "):
             fields = line.split()[1:]
             row["stages"] = dict(zip(fields[::2], map(float, fields[1::2]), strict=True))
+    return row
+
+
+def measure(args, backend, workers):
+    rust = backend == "rust"
+    stderr, resources = timed(command(args, backend, workers))
+    if rust:
+        return resources
+    row = parse_stats(stderr)
     if row.get("length_source", "captured") != getattr(args, "length_source", "captured"):
         raise RuntimeError("Unexpected packet length policy")
     if backend == "gpu":
         policy = getattr(args, "gpu_decode", None)
         if getattr(args, "gpu_stream_keys", None):
-            if (
-                row.get("stream_files") != row["files"]
-                or row["stream_tiles"] < row["files"]
-                or row["stream_peak_keys"] > args.gpu_stream_keys
-                or row["host_decoded"] or row["host_packets"]
-                or row["gpu_packets"] != row["packets"]
-                or (args.gpu_exchange == "peer" and row["staged_exchange_bytes"])
-                or (args.gpu_exchange == "staged" and row["peer_bytes"])
-            ):
-                raise RuntimeError(f"Persistent GPU processing failed: {row}")
-            if args.gpus == 2:
-                check_split(row, "device")
-                if min(row["gpu0_packets"], row["gpu1_packets"]) <= 0:
-                    raise RuntimeError("One owner did no aggregation")
+            check_stream(row, args)
         if args.gpu_stripes and (
             row.get("gpu_stripes") != args.gpu_stripes
             or row.get("routed_files") != row["files"]
@@ -149,6 +142,29 @@ def measure(args, backend, workers):
         if policy == "host" and row["host_decoded"] != row["records"]:
             raise RuntimeError("Host decode requires a resident GPU reduction")
     return {**resources, **row}
+
+
+def check_stream(row, args):
+    """Require a committed table. Only an explicit sweep can allow tagged host runs."""
+    gpu = row["gpu_packets"]
+    host = row["host_packets"]
+    runs = row.get("stream_host_runs", 0)
+    mixed = (getattr(args, "allow_spill", False) and not getattr(args, "require_gpu", False)
+             and row["reducer"] == "mixed" and 0 < runs <= host // 4097)
+    if (
+        row.get("stream_files") != row["files"]
+        or row.get("stream_tiles", 0) < row["files"]
+        or row["stream_peak_keys"] > args.gpu_stream_keys
+        or row["host_decoded"] or gpu <= 0 or gpu + host != row["packets"]
+        or (not mixed and (host or runs or row["reducer"] != "gpu"))
+        or (args.gpu_exchange == "peer" and row["staged_exchange_bytes"])
+        or (args.gpu_exchange == "staged" and row["peer_bytes"])
+    ):
+        raise RuntimeError(f"Persistent GPU processing failed: {row}")
+    if args.gpus == 2:
+        check_split(row, "device")
+        if min(row["gpu0_packets"], row["gpu1_packets"]) <= 0:
+            raise RuntimeError("One owner did no aggregation")
 
 
 def check_split(row, decoder):

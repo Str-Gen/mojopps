@@ -197,7 +197,8 @@ def close_tile[
     # A rejected tile can have uninitialized states. Do not visit any.
     if control.unsafe_offset(ERROR)[] or i >= Int(control[]):
         return
-    # SAFETY: states[0..control[KEYS]) were initialized by continue_runs.
+    # SAFETY: every state below control[KEYS] was initialized by
+    # continue_runs or the oversized-key binder before this launch.
     # This sweep also visits keys that were absent from the entire tile.
     ref saved = states.unsafe_bitcast[Saved[M]]().unsafe_offset(i)[]
     saved.cursor.finish(

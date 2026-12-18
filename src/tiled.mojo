@@ -8,6 +8,7 @@ from device import RecordSet, Runs
 from flywheel import FileWindows
 from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
 from ledger import Layout, Ledger
+from long_runs import resume
 from options import Options, Report
 from packet import Packet
 from parquet import Output
@@ -97,10 +98,15 @@ def _pair[
     var b = Runs(other, split.second, n1, 0, 1, shape.slots, stats)
     a.finish(ctx, stats)
     b.finish(other, stats)
-    if a.spilled or b.spilled:
-        return _reject(opt, report, "spill", a.spilled + b.spilled)
     var data0 = RecordSet(split.first.copy(), n0, Span(split.first_ticks))
     var data1 = RecordSet(split.second.copy(), n1, Span(split.second_ticks))
+    var spilling = stats.now()
+    if a.spilled and not resume(ctx, left, a, data0, opt.policy):
+        return _reject(opt, report, "spill", a.spilled)
+    if b.spilled and not resume(other, right, b, data1, opt.policy):
+        return _reject(opt, report, "spill", b.spilled)
+    if a.spilled or b.spilled:
+        _ = stats.lap["spill"](spilling)
     left.advance(ctx, a, data0, last, final, opt.policy, stats)
     right.advance(other, b, data1, last, final, opt.policy, stats)
     var e0 = left.collect(ctx)
@@ -108,7 +114,9 @@ def _pair[
     if e0 or e1:
         return _reject(opt, report, "state", max(e0, e1))
     report.device.secondary += b.packets
+    report.decoded += a.packets + b.packets + a.spilled + b.spilled
     report.reduced += a.packets + b.packets
+    report.stream_host_runs += a.long_keys + b.long_keys
     report.device.group_time += perf_counter() - t
     return True
 
@@ -135,14 +143,19 @@ def _single[
         ctx, chunk.packets, chunk.records, 0, 1, owner.shape.slots, stats
     )
     groups.finish(ctx, stats)
-    if groups.spilled:
-        return _reject(opt, report, "spill", groups.spilled)
     var data = RecordSet(chunk.packets.copy(), chunk.records, Span(chunk.ticks))
+    var spilling = stats.now()
+    if groups.spilled and not resume(ctx, owner, groups, data, opt.policy):
+        return _reject(opt, report, "spill", groups.spilled)
+    if groups.spilled:
+        _ = stats.lap["spill"](spilling)
     owner.advance(ctx, groups, data, chunk.last, final, opt.policy, stats)
     var code = owner.collect(ctx)
     if code:
         return _reject(opt, report, "state", code)
+    report.decoded += groups.packets + groups.spilled
     report.reduced += groups.packets
+    report.stream_host_runs += groups.long_keys
     report.device.group_time += perf_counter() - t
     return True
 
@@ -291,7 +304,6 @@ def tiled_capture[
     # after even one row could have reached the caller's sink.
     report.stream_files = 1
     report.partitions = opt.gpus
-    report.decoded = report.reduced
     report.rows = left.emitted
     report.stream_peak_keys = left.known
     report.stream_promoted = left.promoted

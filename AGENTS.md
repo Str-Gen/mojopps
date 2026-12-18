@@ -80,6 +80,13 @@ the checked-out dependencies match the pinned commits.
   only. Each new representative is unique within a grouped tile. Include
   promotions, temporary stores and result arrays in `ledger.mojo` memory
   accounting. Reject a speculative file before the first published row.
+  Run `pixi run --locked test-long` and repeat `tests/compare_long.py`
+  with both exchanges. In `long_runs.mojo`, tags 3 through 255 each
+  identify one verified key in this tile. Reuse only the unused tails
+  of groups and order, align gather destinations for Packet, and return
+  host state before the tile sweep. Include newly bound long keys in
+  the final close grid even for a single tile. Changes to `--stats`
+  must keep benchmark gates strict for untagged fallback.
 
 ## Quick checks
 
