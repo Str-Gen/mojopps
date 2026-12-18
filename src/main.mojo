@@ -27,6 +27,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --no-header                    Suppress column names
   --drop-contaminant-features    Use RustiFlow's clean projection
   --io auto|mmap|uring|direct|pread      File transport (default auto)
+  --gpu-partitions N             Minimum key partitions (power of two, default auto)
   --window-mib N                 Staging window size, default 8 MiB
   --threads N                    Host workers (default physical cores)
   --batch N                      Maximum records per window
@@ -41,6 +42,7 @@ struct Options(Movable):
     var inputs: List[String]
     var path: String
     var backend: String
+    var partitions: Int
     var io: String
     var window: Int
     var workers: Int
@@ -56,6 +58,7 @@ struct Options(Movable):
         self.inputs = []
         self.path = "/dev/stdout"
         self.backend = "cpu"
+        self.partitions = 1
         self.io = "auto"
         self.window = 8
         self.workers = min(256, max(1, num_physical_cores()))
@@ -93,6 +96,17 @@ struct Options(Movable):
                         self.backend = String(v)
                     case "--io":
                         self.io = String(v)
+                    case "--gpu-partitions":
+                        self.partitions = Int(v)
+                        if (
+                            self.partitions < 1
+                            or self.partitions > 128
+                            or self.partitions & (self.partitions - 1)
+                        ):
+                            raise Error(
+                                "Use a power of two from 1 to 128 for GPU"
+                                " partitions"
+                            )
                     case "--window-mib":
                         self.window = Int(v)
                         if self.window < 1 or self.window > 1024:
@@ -168,6 +182,7 @@ struct Options(Movable):
 struct Report:
     var records: Int
     var largest_batch: Int
+    var partitions: Int
     var decoded: Int
     var rows: Int
     var staged: Int
@@ -178,6 +193,7 @@ struct Report:
     def __init__(out self):
         self.records = 0
         self.largest_batch = 0
+        self.partitions = 0
         self.decoded = 0
         self.rows = 0
         self.staged = 0
@@ -188,6 +204,7 @@ struct Report:
     def add(mut self, other: Self):
         self.records += other.records
         self.largest_batch = max(self.largest_batch, other.largest_batch)
+        self.partitions = max(self.partitions, other.partitions)
         self.decoded += other.decoded
         self.rows += other.rows
         self.staged += other.staged
@@ -207,10 +224,12 @@ def resident[
 ) raises -> Bool:
     # Bound packed records, grouping workspace and output arena separately.
     var (free, _) = gpu.ctx.get_memory_info()
-    # Packet, tick, worst-case hash table, sort and history workspaces
-    # consume < 192 bytes per record. Reserve room for growth and staging.
-    var limit = min(1 << 27, min(file.size // 16 + 1, Int(free) // 320))
-    if limit < 1:
+    # Keep one 64-byte packet copy across all passes. Allow for geometric
+    # growth, frame indices, ticks, hash workspace and interval scratch.
+    # Limit each hash pass to roughly half the maximum record count.
+    var single = min(1 << 27, Int(free) // 320)
+    var limit = min(file.size // 16 + 1, single * 2)
+    if single < 1:
         return False
     comptime stride = size_of[Packet]()
     var packed = gpu.ctx.enqueue_create_buffer[DType.uint8](stride)
@@ -285,10 +304,14 @@ def resident[
         if reader.truncated:
             break
     if report.records:
+        report.partitions = max(
+            opt.partitions, 2 if report.records > single else 1
+        )
         report.decoded, report.rows, report.reduced = aggregate[M](
             gpu.ctx,
             packed,
             report.records,
+            report.partitions,
             ticks,
             reader.last,
             opt.policy,
@@ -296,8 +319,6 @@ def resident[
             opt.workers,
             output,
         )
-        if report.decoded < 0:
-            return False
     if reader.truncated:
         print(
             "Warning: truncated final record at offset", reader.pos, file=stderr
@@ -442,6 +463,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             file.transfer_kind(),
             "gpu_packets",
             report.reduced,
+            "gpu_partitions",
+            report.partitions,
             "gpu_fp64",
             Int(GPU_FP64),
             "workers",

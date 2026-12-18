@@ -20,6 +20,8 @@ def assign(
     totals: Output,
     n: UInt32,
     mask: UInt32,
+    part: UInt32,
+    part_mask: UInt32,
 ):
     var i = global_idx.x
     if i >= Int(n):
@@ -31,7 +33,13 @@ def assign(
     if not p.kind:
         keys.unsafe_offset(i)[] = 0
         return
-    var slot = p.fingerprint() & mask
+    # Select on high bits and probe on low bits. Both directions and
+    # every reopening of the same key stay in exactly one partition.
+    var hash = p.fingerprint()
+    if ((hash >> 24) & part_mask) != part:
+        keys.unsafe_offset(i)[] = 0
+        return
+    var slot = hash & mask
     var probes = 0
     while True:
         var seen: UInt32 = 0
@@ -47,9 +55,10 @@ def assign(
             break
         probes += 1
         if probes == 128:
-            # Pathological clusters trigger replay, never partial grouping.
+            # Slots never change owners. If all 128 contain other keys,
+            # every packet of this key must take the same spill path.
             _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(2), 1)
-            keys.unsafe_offset(i)[] = 0
+            keys.unsafe_offset(i)[] = UInt32.max
             return
         slot = (slot + 1) & mask
     keys.unsafe_offset(i)[] = slot + 1
@@ -73,13 +82,13 @@ def allocate_runs(
     # SAFETY: exactly one rank zero per occupied slot. Counts sum to at
     # most n. The two counters give dense group IDs and disjoint runs.
     var slot = Int(keys.unsafe_offset(i)[]) - 1
-    if slot < 0 or ranks.unsafe_offset(i)[]:
+    if slot < 0 or slot == Int(UInt32.max) - 1 or ranks.unsafe_offset(i)[]:
         return
     var count = counts.unsafe_offset(slot)[]
     if count > MAX_RUN:
         # A long serial TCP history can stall an entire warp. Keep this
         # complete key on a host worker, including every re-opened session.
-        _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(3), count)
+        _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(2), count)
         starts.unsafe_offset(slot)[] = UInt32.max
         return
     var offset = Atomic[UInt32].fetch_add(totals, count)
@@ -101,9 +110,17 @@ def scatter(
         return
     # SAFETY: rank is unique and below the size of this run.
     var slot = Int(keys.unsafe_offset(i)[]) - 1
-    var heavy = slot >= 0 and starts.unsafe_offset(slot)[] == UInt32.max
-    spill.unsafe_offset(i)[] = UInt8(heavy)
-    if slot >= 0 and not heavy:
+    # Zero skips invalid frames and other partitions. One goes to the
+    # host. Two can also be recovered on the host if the arena is too small.
+    if slot < 0:
+        spill.unsafe_offset(i)[] = 0
+    elif (
+        slot == Int(UInt32.max) - 1
+        or starts.unsafe_offset(slot)[] == UInt32.max
+    ):
+        spill.unsafe_offset(i)[] = 1
+    else:
+        spill.unsafe_offset(i)[] = 2
         var j = starts.unsafe_offset(slot)[] + ranks.unsafe_offset(i)[]
         order.unsafe_offset(Int(j))[] = UInt32(i)
 

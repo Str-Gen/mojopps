@@ -5,7 +5,7 @@ import struct
 import tempfile
 from pathlib import Path
 
-from compare import HEADER, ROOT, compare, frame, record, run, section
+from compare import HEADER, ROOT, compare, frame, record, run, section, skew
 
 WINDOW = 1 << 20
 
@@ -19,8 +19,12 @@ def classic():
     start = HEADER + b"".join(packets)
     assert len(start) == WINDOW - 8
     stride = record(5, frame(105, payload=b"body crossing the window"))
-    return start + stride + b"".join(
-        record(10 + i, frame(443, proto=17, payload=b"x" * (i % 37))) for i in range(23000)
+    return (
+        start
+        + stride
+        + b"".join(
+            record(10 + i, frame(443, proto=17, payload=b"x" * (i % 37))) for i in range(23000)
+        )
     )
 
 
@@ -41,6 +45,56 @@ def ng():
     )
 
 
+def collisions():
+    """Make 160 UDP keys contend for the same 128-probe neighborhood."""
+
+    def lane(v, port):
+        x = (((v ^ (v >> 16)) * 0x9E3779B1) + port) & 0xFFFFFFFF
+        return x ^ (x >> 13)
+
+    salt = 3 * lane(0, 56789) + lane(0x08080808, 222) + 3 * lane(0, 222) + 17
+    packets = []
+    for addr in range(0x0A000001, 0x0A100000):
+        h = (lane(addr, 56789) + salt) & 0xFFFFFFFF
+        h = ((h ^ (h >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
+        if (h ^ (h >> 15)) & 1023 == 3:
+            p = bytearray(frame(222, proto=17))
+            p[26:30] = addr.to_bytes(4, "big")
+            packets.append(bytes(p))
+            if len(packets) == 160:
+                break
+    assert len(packets) == 160
+    return HEADER + b"".join(record(i, p) for i, p in enumerate(packets + list(reversed(packets))))
+
+
+def partitions(exe, folder):
+    for make in (collisions, skew):
+        fixture = folder / f"{make.__name__}.pcap"
+        fixture.write_bytes(make())
+        common = [
+            exe,
+            "--stats",
+            "-f",
+            "basic",
+            "--expiration-check-interval",
+            "0",
+            "--active-timeout",
+            "10",
+            "--idle-timeout",
+            "5",
+            "--early-export",
+            "2",
+        ]
+        expected = run([*common, "--backend", "cpu", fixture]).stdout
+        for n in (1, 2, 4, 16):
+            p = run([*common, "--backend", "gpu", "--gpu-partitions", str(n), fixture])
+            assert f"gpu_partitions {n} " in p.stderr, p.stderr
+            if make == collisions and n == 1:
+                assert "gpu_packets 256 " in p.stderr and "rows 160 " in p.stderr, p.stderr
+            compare(expected, p.stdout, (make.__name__, n))
+    print("8 GPU partition comparisons passed")
+
+
 def check(args, folder):
     data = classic()
     cases = [
@@ -59,7 +113,16 @@ def check(args, folder):
             for mode in args.io:
                 for batch in (457, 32768):
                     current = run(
-                        [*common, "--backend", backend, "--batch", str(batch), "--io", mode, fixture]
+                        [
+                            *common,
+                            "--backend",
+                            backend,
+                            "--batch",
+                            str(batch),
+                            "--io",
+                            mode,
+                            fixture,
+                        ]
                     )
                     assert f"records {n} " in current.stderr, current.stderr
                     assert ("truncated" in current.stderr) == truncated
@@ -67,9 +130,17 @@ def check(args, folder):
                         assert f"io {mode} " in current.stderr, current.stderr
                     compare(reference.stdout, current.stdout, (i, backend, mode, batch))
                     total += 1
-    for flag, value in [("--window-mib", "0"), ("--window-mib", "1025"), ("--io", "bogus")]:
+    for flag, value in [
+        ("--window-mib", "0"),
+        ("--window-mib", "1025"),
+        ("--io", "bogus"),
+        ("--gpu-partitions", "3"),
+        ("--gpu-partitions", "0"),
+    ]:
         run([args.exe, flag, value, fixture], False)
     print(total, "windowed capture comparisons passed")
+    if "gpu" in args.backends:
+        partitions(args.exe, folder)
 
 
 if __name__ == "__main__":

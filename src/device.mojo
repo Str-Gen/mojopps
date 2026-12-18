@@ -74,18 +74,22 @@ struct Runs(Movable):
     var spill: DeviceBuffer[DType.uint8]
     var packets: Int
     var distinct: Int
-    var overflow: Bool
     var spilled: Int
 
     def __init__(
-        out self, ctx: DeviceContext, packets: DeviceBuffer[DType.uint8], n: Int
+        out self,
+        ctx: DeviceContext,
+        packets: DeviceBuffer[DType.uint8],
+        n: Int,
+        part: Int,
+        partitions: Int,
     ) raises:
         var grid = ceildiv(n, BLOCK)
-        var size = Int(next_power_of_two(UInt32(n * 2)))
+        var size = Int(next_power_of_two(UInt32(ceildiv(n, partitions) * 2)))
         var slots = ctx.enqueue_create_buffer[DType.uint32](size)
         var keys = ctx.enqueue_create_buffer[DType.uint32](n)
         var ranks = ctx.enqueue_create_buffer[DType.uint32](n)
-        var totals = ctx.enqueue_create_buffer[DType.uint32](4)
+        var totals = ctx.enqueue_create_buffer[DType.uint32](3)
         self.counts = ctx.enqueue_create_buffer[DType.uint32](size)
         self.starts = ctx.enqueue_create_buffer[DType.uint32](size)
         self.groups = ctx.enqueue_create_buffer[DType.uint32](n)
@@ -103,6 +107,8 @@ struct Runs(Movable):
             totals,
             UInt32(n),
             UInt32(size - 1),
+            UInt32(part),
+            UInt32(partitions - 1),
             grid_dim=grid,
             block_dim=BLOCK,
         )
@@ -127,13 +133,12 @@ struct Runs(Movable):
             grid_dim=grid,
             block_dim=BLOCK,
         )
-        var meta = List[UInt32](length=4, fill=0)
+        var meta = List[UInt32](length=3, fill=0)
         ctx.enqueue_copy(meta.unsafe_ptr(), totals)
         ctx.synchronize()
         self.packets = Int(meta[0])
         self.distinct = Int(meta[1])
-        self.overflow = meta[2] != 0
-        self.spilled = Int(meta[3])
+        self.spilled = Int(meta[2])
 
     def on_host[
         M: Metrics
@@ -167,7 +172,7 @@ struct Runs(Movable):
                 if t < len(ticks) and ticks[t].index == i:
                     scans.append(Tick(len(selected), ticks[t].ts))
                     t += 1
-                if mask[i]:
+                if mask[i] == 1 or (not self.packets and mask[i] == 2):
                     selected.append(UInt32(i))
                 i += 1
             var count = len(selected)
@@ -303,6 +308,7 @@ def aggregate[
     ctx: DeviceContext,
     packets: DeviceBuffer[DType.uint8],
     n: Int,
+    partitions: Int,
     ticks: List[Tick],
     last: Int64,
     policy: Policy,
@@ -310,18 +316,28 @@ def aggregate[
     workers: Int,
     mut file: Output,
 ) raises -> Tuple[Int, Int, Int]:
-    var runs = Runs(ctx, packets, n)
-    if runs.overflow:
-        return -1, 0, 0
+    # Partition only the hash workspace. Every pass addresses the same
+    # immutable packet buffer and uses absolute ordinals for expiry scans.
     var rows = 0
-    if runs.packets:
-        rows = runs.on_device[M](
-            ctx, packets, ticks, last, policy, projection, workers, file
-        )
-        if rows < 0:
-            return -1, 0, 0
-    if runs.spilled:
-        rows += runs.on_host[M](
-            ctx, packets, ticks, last, policy, projection, workers, file
-        )
-    return runs.packets + runs.spilled, rows, runs.packets
+    var decoded = 0
+    var reduced = 0
+    for part in range(partitions):
+        var runs = Runs(ctx, packets, n, part, partitions)
+        decoded += runs.packets + runs.spilled
+        if runs.packets:
+            var count = runs.on_device[M](
+                ctx, packets, ticks, last, policy, projection, workers, file
+            )
+            if count < 0:
+                # The preflight failed before this partition wrote any row.
+                # Earlier partitions have committed and must never be replayed.
+                runs.spilled += runs.packets
+                runs.packets = 0
+            else:
+                rows += count
+                reduced += runs.packets
+        if runs.spilled:
+            rows += runs.on_host[M](
+                ctx, packets, ticks, last, policy, projection, workers, file
+            )
+    return decoded, rows, reduced
