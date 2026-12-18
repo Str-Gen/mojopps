@@ -382,117 +382,10 @@ struct Runs(Movable):
         var (_, rows) = table.close(last, file)
         return rows
 
-    def on_device[
+    def finish_spill[
         M: Metrics
     ](
         self,
-        ctx: DeviceContext[],
-        packets: DeviceBuffer[DType.uint8],
-        ticks: ImmSpan[Tick, _],
-        last: Int64,
-        max_rows: Int,
-        policy: Policy,
-        projection: Projection,
-        workers: Int,
-        mut file: Output,
-        mut stages: Stages,
-    ) raises -> Int:
-        var initial = stages.now()
-        comptime row = size_of[Result[M]]()
-        var scratch_size = (self.packets if M == Detailed else 1) * size_of[
-            Interval
-        ]()
-        var scan_size = len(ticks) * size_of[Tick]()
-        var (free, _) = ctx.get_memory_info()
-        var budget = min(
-            max_rows, (Int(free) * 3 // 4 - scratch_size - scan_size) // row
-        )
-        # A packet emits at most one snapshot or closure plus a possible
-        # expired predecessor. This bound guarantees even one maximal key
-        # fits. No fallback is allowed after the first row is published.
-        var minimum = 0 if projection.discard else min(
-            2 * MAX_RUN, 2 * self.packets
-        )
-        if minimum > budget:
-            return -1
-        var scratch = ctx.enqueue_create_buffer[DType.uint8](scratch_size)
-        var scans = ctx.enqueue_create_buffer[DType.uint8](scan_size)
-        # SAFETY: same Tick layout on host and device, borrowed until sync.
-        ctx.enqueue_copy(scans, ticks.unsafe_ptr().unsafe_bitcast[UInt8]())
-        var rows = ctx.enqueue_create_buffer[DType.uint32](1)
-        var capacity = min(
-            budget, max(minimum, self.distinct + self.distinct // 8)
-        )
-        if projection.discard:
-            capacity = 0
-        var results = ctx.enqueue_create_buffer[DType.uint8](
-            max(1, capacity * row)
-        )
-        comptime kernel = reduce_flows[M, row]
-        var buffer = Staging[Result[M]](
-            ctx, 0 if projection.discard else min(capacity, workers * 1024)
-        )
-        var total = 0
-        var offset = 0
-        var width = MAX_ROWS if projection.discard else capacity
-        _ = stages.wait["prepare_reduce"](ctx, initial)
-        while offset < self.distinct:
-            var start = stages.now()
-            var count = min(self.distinct - offset, width)
-            var part = self.groups.create_sub_buffer[DType.uint32](
-                offset, count
-            )
-            rows.enqueue_fill(0)
-            ctx.enqueue_function[kernel](
-                packets,
-                self.order,
-                part,
-                self.counts,
-                self.starts,
-                scans,
-                scratch,
-                results,
-                rows,
-                UInt32(count),
-                UInt32(len(ticks)),
-                last,
-                policy.active,
-                policy.idle,
-                policy.early,
-                UInt32(capacity),
-                grid_dim=ceildiv(count, BLOCK),
-                block_dim=BLOCK,
-            )
-            var written: UInt32 = 0
-            ctx.enqueue_copy(Pointer(to=written), rows)
-            ctx.synchronize()
-            _ = stages.lap["reduce"](start)
-            if not projection.discard and Int(written) > capacity:
-                # Retry only this wave. Snapshot-heavy flows can produce
-                # many more rows than keys. Reduce the width geometrically.
-                width = max(
-                    1, min(count // 2, count * capacity // Int(written))
-                )
-                continue
-            if not projection.discard:
-                write_results[M](
-                    ctx,
-                    results,
-                    buffer.data,
-                    Int(written),
-                    workers,
-                    projection,
-                    file,
-                    stages,
-                )
-            total += Int(written)
-            offset += count
-        return total
-
-    def publish[
-        M: Metrics
-    ](
-        mut self,
         ctx: DeviceContext[],
         data: RecordSet,
         plan: ReductionPlan,
@@ -500,26 +393,6 @@ struct Runs(Movable):
         mut stages: Stages,
     ) raises -> Int:
         var rows = 0
-        if self.packets:
-            var count = self.on_device[M](
-                ctx,
-                data.packets,
-                data.ticks,
-                plan.last,
-                plan.max_rows,
-                plan.policy,
-                plan.projection,
-                plan.workers,
-                file,
-                stages,
-            )
-            if count < 0:
-                # The preflight failed before this partition wrote any row.
-                # Earlier partitions have committed and must never be replayed.
-                self.spilled += self.packets
-                self.packets = 0
-            else:
-                rows += count
         if self.spilled:
             var start = stages.now()
             rows += self.on_host[M](
@@ -534,6 +407,174 @@ struct Runs(Movable):
             )
             _ = stages.lap["spill"](start)
         return rows
+
+
+@fieldwise_init
+struct Waves[M: Metrics](Movable):
+    """One bounded output arena and at most one pending wave per device.
+
+    Only collect advances the committed offset. An overflowing group of
+    flows can therefore be retried without repeating an earlier export.
+    """
+
+    var scratch: Buffer
+    var scans: Buffer
+    var rows: DeviceBuffer[.uint32]
+    var results: Buffer
+    var buffer: Staging[Result[Self.M]]
+    var capacity: Int
+    var width: Int
+    var offset: Int
+    var pending: Int
+
+    def submit(
+        mut self,
+        ctx: DeviceContext[],
+        runs: Runs,
+        data: RecordSet,
+        plan: ReductionPlan,
+        mut stages: Stages,
+    ) raises:
+        debug_assert(self.pending == 0)
+        if self.offset == runs.distinct:
+            return
+        var start = stages.now()
+        self.pending = min(runs.distinct - self.offset, self.width)
+        var part = runs.groups.create_sub_buffer[.uint32](
+            self.offset, self.pending
+        )
+        self.rows.enqueue_fill(0)
+        comptime kernel = reduce_flows[Self.M, size_of[Result[Self.M]]()]
+        ctx.enqueue_function[kernel](
+            data.packets,
+            runs.order,
+            part,
+            runs.counts,
+            runs.starts,
+            self.scans,
+            self.scratch,
+            self.results,
+            self.rows,
+            UInt32(self.pending),
+            UInt32(len(data.ticks)),
+            plan.last,
+            plan.policy.active,
+            plan.policy.idle,
+            plan.policy.early,
+            UInt32(self.capacity),
+            grid_dim=ceildiv(self.pending, BLOCK),
+            block_dim=BLOCK,
+        )
+        _ = stages.wait["reduce"](ctx, start)
+
+    def collect(
+        mut self,
+        ctx: DeviceContext[],
+        plan: ReductionPlan,
+        mut file: Output,
+        mut stages: Stages,
+    ) raises -> Int:
+        debug_assert(self.pending > 0)
+        var start = stages.now()
+        var written: UInt32 = 0
+        ctx.enqueue_copy(Pointer(to=written), self.rows)
+        ctx.synchronize()
+        _ = stages.lap["reduce"](start)
+        var count = self.pending
+        self.pending = 0
+        if not plan.projection.discard:
+            if Int(written) > self.capacity:
+                # The preflight reserves enough rows for any one key.
+                debug_assert(count > 1)
+                self.width = max(
+                    1, min(count // 2, count * self.capacity // Int(written))
+                )
+                return 0
+            write_results[Self.M](
+                ctx,
+                self.results,
+                self.buffer.data,
+                Int(written),
+                plan.workers,
+                plan.projection,
+                file,
+                stages,
+            )
+        self.offset += count
+        return Int(written)
+
+
+def begin[
+    M: Metrics
+](
+    ctx: DeviceContext[],
+    mut runs: Runs,
+    data: RecordSet,
+    plan: ReductionPlan,
+    mut stages: Stages,
+) raises -> Optional[Waves[M]]:
+    if not runs.packets:
+        return None
+    var initial = stages.now()
+    comptime row = size_of[Result[M]]()
+    var scratch_size = (runs.packets if M == Detailed else 1) * size_of[
+        Interval
+    ]()
+    var scan_size = len(data.ticks) * size_of[Tick]()
+    var (free, _) = ctx.get_memory_info()
+    var budget = min(
+        plan.max_rows, (Int(free) * 3 // 4 - scratch_size - scan_size) // row
+    )
+    # Each packet emits at most one snapshot or closure plus a possible
+    # expired predecessor. Preflight *before* committing the first row.
+    var discard = plan.projection.discard
+    var minimum = 0 if discard else min(2 * MAX_RUN, 2 * runs.packets)
+    if minimum > budget:
+        runs.spilled += runs.packets
+        runs.packets = 0
+        return None
+    var capacity = 0 if discard else min(
+        budget, max(minimum, runs.distinct + runs.distinct // 8)
+    )
+    var waves = Waves[M](
+        ctx.enqueue_create_buffer[.uint8](scratch_size),
+        ctx.enqueue_create_buffer[.uint8](scan_size),
+        ctx.enqueue_create_buffer[.uint32](1),
+        ctx.enqueue_create_buffer[.uint8](max(1, capacity * row)),
+        Staging[Result[M]](ctx, min(capacity, plan.workers * 1024)),
+        capacity,
+        MAX_ROWS if discard else capacity,
+        0,
+        0,
+    )
+    # SAFETY: the source belongs to the enclosing RecordSet. On errors
+    # the staging guard drains the stream before its borrow can end.
+    if scan_size:
+        ctx.enqueue_copy(
+            waves.scans, data.ticks.unsafe_ptr().unsafe_bitcast[UInt8]()
+        )
+    _ = stages.wait["prepare_reduce"](ctx, initial)
+    waves.submit(ctx, runs, data, plan, stages)
+    return waves^
+
+
+def advance[
+    M: Metrics, //
+](
+    mut work: Optional[Waves[M]],
+    ctx: DeviceContext[],
+    runs: Runs,
+    data: RecordSet,
+    plan: ReductionPlan,
+    mut file: Output,
+    mut stages: Stages,
+) raises -> Int:
+    ref wave = work.value()
+    var rows = wave.collect(ctx, plan, file, stages)
+    wave.submit(ctx, runs, data, plan, stages)
+    if not wave.pending:
+        work = None
+    return rows
 
 
 struct DeviceStats:
@@ -620,12 +661,39 @@ def consume[
         # The writer has a single owner, including its partially filled
         # Parquet row group. Each partition publishes exactly once.
         start = perf_counter()
-        rows += first.publish[M](gpu.ctx, local, plan, file, stats.stages)
+        # Submit both first waves before waiting for a row count. While
+        # one arena is copied and formatted its peer can keep reducing.
+        var left = begin[M](gpu.ctx, first, local, plan, stats.stages)
+        var right: Optional[Waves[M]] = None
+        if second:
+            right = begin[M](
+                gpu.partner.value().ctx,
+                second.value(),
+                remote,
+                plan,
+                stats.stages,
+            )
+        while Bool(left) or Bool(right):
+            if left:
+                rows += advance(
+                    left, gpu.ctx, first, local, plan, file, stats.stages
+                )
+            if right:
+                rows += advance(
+                    right,
+                    gpu.partner.value().ctx,
+                    second.value(),
+                    remote,
+                    plan,
+                    file,
+                    stats.stages,
+                )
+        rows += first.finish_spill[M](gpu.ctx, local, plan, file, stats.stages)
         decoded += first.packets + first.spilled
         reduced += first.packets
         if second:
             ref runs = second.value()
-            rows += runs.publish[M](
+            rows += runs.finish_spill[M](
                 gpu.partner.value().ctx, remote, plan, file, stats.stages
             )
             decoded += runs.packets + runs.spilled

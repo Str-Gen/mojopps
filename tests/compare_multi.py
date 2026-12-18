@@ -36,6 +36,16 @@ def workload(seed):
     return HEADER + b"".join(items)
 
 
+def snapshots():
+    """Each owner must retry a wave with more exports than output slots."""
+    frames = [frame(k, proto=17) for k in range(500, 756)]
+    return HEADER + b"".join(
+        record(i * 11_000_000 + j, packet)
+        for i in range(97)
+        for j, packet in enumerate(frames)
+    )
+
+
 def check(args, folder):
     fixture = folder / "test.pcap"
     csv = folder / "reference.csv"
@@ -43,7 +53,7 @@ def check(args, folder):
         "-f", "rustiflow", "--expiration-check-interval", "0",
         "--active-timeout", "10", "--idle-timeout", "5", "--early-export", "2",
     ]
-    cases = [collisions(), workload(17), workload(1337)]
+    cases = [collisions(), workload(17), workload(1337), snapshots()]
     checks = 0
     for idx, data in enumerate(cases):
         fixture.write_bytes(data)
@@ -70,8 +80,10 @@ def check(args, folder):
                 assert 0 < peer + staged < int(stats["records"]) * 64, stats
                 if transport == "staged":
                     assert not peer, stats
-                if idx:
+                if idx in (1, 2):
                     assert host == 5201, stats
+                if idx == 3:
+                    assert host == 0 and int(stats["rows"]) == 256 * 97, stats
                 checks += 1
     print(f"{checks} owner and scan comparisons passed")
 

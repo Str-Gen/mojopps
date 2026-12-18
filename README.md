@@ -161,8 +161,9 @@ streaming CPU table. CPU memory usage still depends on the active flows.
 
 **Two devices.** Use `--backend gpu --gpus 2` to distribute a resident
 capture. The first device decodes the input. Each bidirectional key
-belongs to one hash pass and one device. The devices group concurrently
-and take turns publishing to the shared writer. The default is one GPU.
+belongs to one hash pass and one device. Grouping and reduction run concurrently.
+Each device owns one result arena. The host drains them in turn into a
+single writer and retries an overflowing wave before committing it. The default is one GPU.
 
 - `--gpu-routing mirror` (default) copies all initialized records to
   the second device. Both use the same ordinals and scan events.
