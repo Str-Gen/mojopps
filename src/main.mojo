@@ -38,6 +38,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --no-header                    Suppress column names
   --drop-contaminant-features    Use RustiFlow's clean projection
   --io auto|mmap|uring|direct|pread      File transport (default auto)
+  --length-source captured|wire  Infer missing byte counts only with wire
   --gpus 1|2                     Devices for resident GPU reduction (default 1)
   --gpu-routing mirror|compact|split   Owner routing policy for two devices
   --gpu-exchange auto|peer|staged   Transfer policy for two devices
@@ -62,6 +63,7 @@ struct Options(Movable):
     var exchange: String
     var compact: Bool
     var split: Bool
+    var use_wire: Bool
     var partitions: Int
     var budget: Int
     var io: String
@@ -84,6 +86,7 @@ struct Options(Movable):
         self.exchange = "auto"
         self.compact = False
         self.split = False
+        self.use_wire = False
         self.partitions = 1
         self.budget = Int.max
         self.io = "auto"
@@ -127,6 +130,10 @@ struct Options(Movable):
                         self.backend = String(v)
                     case "--io":
                         self.io = String(v)
+                    case "--length-source":
+                        if v != "captured" and v != "wire":
+                            raise Error("Choose captured or wire for lengths")
+                        self.use_wire = v == "wire"
                     case "--gpus":
                         self.gpus = Int(v)
                         if self.gpus != 1 and self.gpus != 2:
@@ -208,6 +215,8 @@ struct Options(Movable):
                         raise Error(String("Unknown option ", arg))
         if not len(self.inputs):
             raise Error("Missing input capture")
+        if self.use_wire and self.projection.schema == UNSW:
+            raise Error("UNSW uses its own payload visibility and length rules")
         if self.gpus == 2 and self.backend != "gpu":
             raise Error("--gpus 2 requires --backend gpu")
         if self.compact and self.gpus != 2:
@@ -326,7 +335,9 @@ def parallel_capture[
         readers=workers,
     )
     other.attach(partner.ctx)
-    var inputs = ReadPlan(limit, budget, opt.batch, workers, opt.scan, False)
+    var inputs = ReadPlan(
+        limit, budget, opt.batch, workers, opt.scan, False, opt.use_wire
+    )
     var a = Fragment(gpu.ctx, opt.profile)
     var b = Fragment(partner.ctx, opt.profile)
     var start = perf_counter()
@@ -466,7 +477,13 @@ def resident[
             print("split_retry", 1, file=stderr)
     var chunk = Fragment(gpu.ctx, opt.profile)
     var inputs = ReadPlan(
-        limit, budget, opt.batch, opt.workers, opt.scan, opt.io == "auto"
+        limit,
+        budget,
+        opt.batch,
+        opt.workers,
+        opt.scan,
+        opt.io == "auto",
+        opt.use_wire,
     )
     if not chunk.read(gpu, file, inputs, 0, file.size):
         return False
@@ -544,7 +561,7 @@ def stream[
     mut output: Output,
     mut report: Report,
 ) raises:
-    var reader = Reader(file)
+    var reader = Reader(file, opt.use_wire)
     var capacity = min(file.size // 12 + 1, opt.batch)
     var frames = List[Frame](capacity=capacity)
     var packets = List[Packet]()
@@ -679,6 +696,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             file.method,
             "transfer",
             file.transfer_kind(),
+            "length_source",
+            "wire" if opt.use_wire else "captured",
             "split_records",
             report.split_records,
             "gpu0_decoded",

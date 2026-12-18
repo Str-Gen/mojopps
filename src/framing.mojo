@@ -110,6 +110,7 @@ def decode_segments(
     output: MutableBytes,
     segments: UInt32,
     snap: UInt32,
+    length_flags: UInt32,
 ):
     var i = global_idx.x // SLOTS
     var lane = global_idx.x % SLOTS
@@ -122,7 +123,7 @@ def decode_segments(
     var ts = Int64(word(data, p, False)) * 1_000_000 + Int64(
         word(data, p + 4, False)
     )
-    var frame = Frame(ts, UInt32(p + 16), min(snap, cap))
+    var frame = Frame(ts, UInt32(p + 16), min(snap, cap) | length_flags)
     var j = (
         Int(starts.unsafe_offset(i // THREADS)[])
         + Int(meta.unsafe_offset(4 * i)[])
@@ -228,6 +229,7 @@ def try_window(
             dst,
             UInt32(segments),
             reader.limit,
+            reader.length_flags(),
             grid_dim=ceildiv(segments * SLOTS, THREADS),
             block_dim=THREADS,
         )

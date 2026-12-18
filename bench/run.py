@@ -41,6 +41,8 @@ def measure(args, backend, workers):
         cmd.extend(["--threads", str(workers)])
     if not rust:
         cmd.extend(["--backend", backend, "--stats"])
+        if getattr(args, "length_source", "captured") == "wire":
+            cmd.extend(["--length-source", "wire"])
         if backend == "gpu" and getattr(args, "profile", False):
             cmd.append("--profile")
         if backend == "gpu" and args.gpus:
@@ -92,6 +94,8 @@ def measure(args, backend, workers):
         if line.startswith("stages "):
             fields = line.split()[1:]
             row["stages"] = dict(zip(fields[::2], map(float, fields[1::2]), strict=True))
+    if row.get("length_source", "captured") != getattr(args, "length_source", "captured"):
+        raise RuntimeError("Unexpected packet length policy")
     return {**resources, **row}
 
 
@@ -112,6 +116,8 @@ def bench(args):
         raise ValueError("Start with a Mojo backend and request at least one measured run")
     if args.copies < 1 or (args.copies > 1 and "rust" in targets):
         raise ValueError("Multiple inputs per process require --backends cpu gpu")
+    if args.length_source == "wire" and "rust" in targets:
+        raise ValueError("Compare wire estimates to an equivalent full-input reference separately")
     if args.output == "none" and "rust" in targets:
         raise ValueError("Rust has no equivalent extraction-only mode")
     if len(set(targets)) != len(targets):
@@ -182,6 +188,7 @@ def bench(args):
                     "capture": args.capture.name,
                     "bytes": args.capture.stat().st_size,
                     "features": args.features,
+                    "length_source": args.length_source,
                     "copies": args.copies,
                     "output": args.output,
                     "profile": args.profile,
@@ -221,6 +228,7 @@ if __name__ == "__main__":
         "--backends", choices=["cpu", "gpu", "rust"], nargs="+", default=["cpu", "gpu", "rust"]
     )
     cli.add_argument("--features", default="rustiflow")
+    cli.add_argument("--length-source", choices=["captured", "wire"], default="captured")
     cli.add_argument("--runs", type=int, default=5)
     cli.add_argument("--copies", type=int, default=1, help="Independent inputs per invocation")
     mode = cli.add_mutually_exclusive_group()

@@ -76,7 +76,7 @@ struct Packet(TrivialRegisterPassable):
 def decode[
     inspect: Bool = False
 ](data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
-    var n = Int(frame.length)
+    var n = Int(frame.captured())
     if n < 14:
         return Packet(frame.ts)
     # SAFETY: the framer bounds each complete frame. All offsets below
@@ -160,15 +160,27 @@ def decode[
     var available = end - pos
     if available < 8:
         return Packet(frame.ts)
+    # Never extend a read past the captured prefix. For the opt-in wire
+    # estimate only, let mutually consistent record and IP lengths recover
+    # statistics that depend on the missing byte count.
+    var measured = available
+    comptime if not inspect:
+        var original = frame.original(data)
+        if original > n and declared <= original and original - l3 <= 65535:
+            if et == 0x86DD:
+                result.length = UInt16(original - l3)
+                measured = declared - pos
+            elif declared == l3 + Int(result.length):
+                measured = declared - pos
     result.header = 8
-    result.payload = UInt16(available - 8)
+    result.payload = UInt16(measured - 8)
     match result.proto():
         case 6:
             if available < 20:
                 return Packet(frame.ts)
             result.header = (p.unsafe_offset(pos + 12)[] >> 4) * 4
             result.payload = UInt16(
-                max(0, available - max(20, Int(result.header)))
+                max(0, measured - max(20, Int(result.header)))
             )
             comptime if inspect:
                 # The application profile counts declared segment lengths

@@ -94,6 +94,29 @@ parallel, and uses the pinned [Pyroquet](deps/pyroquet) flat writer and
 - `--early-export S` emits cumulative snapshots before closure. Choose a
   positive interval shorter than the active timeout.
 
+### Captures with truncated payloads
+
+`--length-source captured` is the RustiFlow-compatible default. A shorter
+capture can change payload counts, TCP sequence history and IPv6 lengths,
+even when the flow key is visible.
+
+Use `--length-source wire` for an explicit estimate from original frame
+lengths and IP headers. The decoder still checks the captured link, IP,
+extension and transport headers. It only infers missing byte counts if
+the original frame was longer, the IP extent fits inside that length and
+the network-layer size fits the packet representation. An inconsistent
+length leaves the captured calculation in place. The original size never
+authorizes a memory read. This interpretation assumes accurate lengths
+and the same link framing as the full capture. It cannot repair lost
+records, missing headers or incorrect length fields.
+
+The estimate is available for Basic, CIDDS, CIC, RustiFlow, NFStream and
+Custom, including their clean projections. UNSW-NB15 has separate rules
+for declared lengths, complete payload inspection and connection ordering.
+Its HTTP and FTP features need the relevant application bytes. The CLI
+rejects wire estimation for that schema. See the [traffic guide](bench/traffic.md)
+for full, fixed-snap and variable-header experiments.
+
 ## How work is assigned
 
 `--stats` reports record, packet and output row counts. The following fields

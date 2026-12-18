@@ -162,7 +162,7 @@ struct GPU(Decoder):
         comptime threads = WARP_SIZE * 4
         var n = len(frames)
         var last = frames[n - 1]
-        var raw = file.enqueue(base, Int(last.offset) + Int(last.length))
+        var raw = file.enqueue(base, Int(last.offset) + Int(last.captured()))
         var index = self.ctx.enqueue_create_buffer[DType.uint8](
             n * size_of[Frame]()
         )
@@ -191,7 +191,7 @@ struct GPU(Decoder):
     ) raises -> Int:
         var n = len(frames)
         var last = frames[n - 1]
-        var raw_size = Int(last.offset) + Int(last.length)
+        var raw_size = Int(last.offset) + Int(last.captured())
         # When payload bytes dominate, have host workers gather just the
         # 64-byte metadata. Keep raw decode on device for short frames.
         if (

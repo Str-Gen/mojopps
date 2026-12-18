@@ -25,6 +25,9 @@ the checked-out dependencies match the pinned commits.
 
 - A speculative frame boundary is usable only when its predecessor ends
   there. Fall back before publishing a row if indexing is ambiguous.
+- Frame.extent combines a bounded captured length and optional record
+  flags. Use `captured()` for pointer bounds. Never extend reads to an IP
+  or wire length. Check inference separately with `tests/compare_lengths.py`.
 - Compare complete bidirectional keys after hashing. Preserve capture order
   within a key and apply scan events from every record, even skipped packets.
   The UNSW watermark additionally orders completed connections across keys.

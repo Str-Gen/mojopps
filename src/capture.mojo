@@ -23,11 +23,32 @@ def word[
     return byte_swap(x) if big else x
 
 
+# MAX_SNAP fits in 19 bits. Keep the 16-byte batch ABI and carry only
+# how to find the original length in the validated record header.
+comptime _WIRE = UInt32(1 << 31)
+comptime _BIG = UInt32(1 << 30)
+comptime _MODIFIED = UInt32(1 << 29)
+
+
 @fieldwise_init
 struct Frame(TrivialRegisterPassable):
     var ts: Int64
     var offset: UInt32
-    var length: UInt32
+    var extent: UInt32
+
+    def captured(self) -> UInt32:
+        """Only this length may bound packet memory accesses."""
+        return self.extent & 0x7FFFF
+
+    def original(self, data: ImmPointer[UInt8, _]) -> Int:
+        """Return the optional original length, never a buffer bound."""
+        if not (self.extent & _WIRE):
+            return 0
+        # SAFETY: for both supported pcapng blocks and normal pcap the
+        # original size immediately precedes the frame. Modified pcap
+        # has eight more record header bytes following that field.
+        var pos = Int(self.offset) - (12 if self.extent & _MODIFIED else 4)
+        return Int(word(data, pos, (self.extent & _BIG) != 0))
 
 
 @fieldwise_init
@@ -110,6 +131,7 @@ struct Segment(Movable):
         begin: Int,
         stop: Int,
         limit: UInt32,
+        flags: UInt32,
         budget: Int,
     ):
         self.frames.clear()
@@ -131,7 +153,9 @@ struct Segment(Movable):
                 break
             var ts = Int64(word(data, pos, False)) * 1_000_000 + Int64(frac)
             self.latest = max(self.latest, ts)
-            self.frames.append(Frame(ts, UInt32(pos + 16), min(limit, cap)))
+            self.frames.append(
+                Frame(ts, UInt32(pos + 16), min(limit, cap) | flags)
+            )
             pos = nxt
         self.end = pos
 
@@ -149,8 +173,21 @@ struct Reader(Movable):
     var next_scan: Int64
     var last: Int64
     var truncated: Bool
+    var use_wire: Bool
 
-    def __init__(out self, mut file: FileWindows) raises:
+    def length_flags(self) -> UInt32:
+        if not self.use_wire:
+            return 0
+        return (
+            _WIRE
+            | (_BIG if self.big else 0)
+            | (_MODIFIED if self.header == 24 else 0)
+        )
+
+    def __init__(
+        out self, mut file: FileWindows, use_wire: Bool = False
+    ) raises:
+        self.use_wire = use_wire
         if file.size < 12:
             raise Error("Incomplete capture header")
         file.select(0, minimum=min(file.size, 28))
@@ -272,7 +309,8 @@ struct Reader(Movable):
             return Frame(
                 t,
                 UInt32(start + h),
-                min(self.limit, min(length, UInt32(n - h - 4))),
+                min(self.limit, min(length, UInt32(n - h - 4)))
+                | self.length_flags(),
             )
         return None
 
@@ -301,6 +339,7 @@ struct Reader(Movable):
             self.scratch.append(Segment())
         var parts = self.scratch.unsafe_ptr()
         var limit = self.limit
+        var flags = self.length_flags()
         var budget = 4 * capacity // count
 
         def build(i: Int) {imm}:
@@ -312,6 +351,7 @@ struct Reader(Movable):
                 i * span // count,
                 (i + 1) * span // count,
                 limit,
+                flags,
                 budget,
             )
 
@@ -419,7 +459,9 @@ struct Reader(Movable):
                     fraction
                 )
                 f = Frame(
-                    ts, UInt32(start + self.header), min(self.limit, length)
+                    ts,
+                    UInt32(start + self.header),
+                    min(self.limit, length) | self.length_flags(),
                 )
                 self.pos += self.header + Int(length)
             self.last = f.ts

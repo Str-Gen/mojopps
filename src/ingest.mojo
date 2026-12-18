@@ -25,6 +25,7 @@ struct ReadPlan(TrivialRegisterPassable):
     var workers: Int
     var scan: Int64
     var auto: Bool
+    var use_wire: Bool
 
 
 struct Fragment(Movable):
@@ -69,7 +70,7 @@ struct Fragment(Movable):
     ) raises -> Bool:
         """Read complete records whose headers start before the aligned stop."""
         comptime stride = size_of[Packet]()
-        var reader = Reader(file)
+        var reader = Reader(file, plan.use_wire)
         var limit = plan.limit
         var budget = plan.budget
         if first or stop < file.size:

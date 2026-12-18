@@ -29,12 +29,12 @@ cmd = "cd rf-offline-processing && cargo build --release --locked -p rustiflow"
 
 [tasks.test]
 description = "Compare CPU CSV output with RustiFlow"
-cmd = "python tests/compare.py"
+cmd = "python tests/compare.py && python tests/compare_lengths.py"
 depends-on = ["build", "reference"]
 
 [tasks.test-gpu]
 description = "Compare GPU CSV output with RustiFlow"
-cmd = "python tests/compare.py --backends gpu"
+cmd = "python tests/compare.py --backends gpu && python tests/compare_lengths.py --backends gpu"
 depends-on = ["build", "reference"]
 
 [tasks.test-io]

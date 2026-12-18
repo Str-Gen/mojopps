@@ -26,7 +26,7 @@ def variant(spec, args):
         raise ValueError("Select one or two devices")
     return argparse.Namespace(
         **settings, capture=args.capture, output=args.output, features=args.features,
-        copies=args.copies, profile=args.profile,
+        copies=args.copies, profile=args.profile, length_source=args.length_source,
     )
 
 
@@ -62,6 +62,7 @@ def main():
     cli.add_argument("--window-mib", type=int, default=16)
     cli.add_argument("--io", default="auto")
     cli.add_argument("--features", default="rustiflow")
+    cli.add_argument("--length-source", choices=["captured", "wire"], default="captured")
     cli.add_argument("--output", choices=("none", "csv", "parquet"), default="csv")
     cli.add_argument("--copies", type=int, default=1)
     cli.add_argument("--runs", type=int, default=5, help="Repetitions after one warm-up per variant")
