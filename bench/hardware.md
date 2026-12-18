@@ -7,7 +7,7 @@ measurements. These are native Mojo kernels and MAX transfers.
 ```sh
 mkdir -p build
 pixi run --locked mojo build bench/ceilings.mojo -o build/ceilings
-pixi run --locked mojo build bench/duplex.mojo -o build/duplex
+pixi run --locked mojo build -I packages/flywheel/src bench/duplex.mojo -o build/duplex
 build/ceilings host 16
 build/ceilings gpu 0
 build/ceilings gpu 1
@@ -56,12 +56,22 @@ build/duplex put 33554432 24
 build/duplex put 1048579 1
 build/duplex staged 33554432 24
 build/duplex peer 1 1
+build/duplex link-peer 33554432 24
+build/duplex link-staged 33554432 24 16
+# One GPU, two distinct contexts, 1 MiB per direction and a short tail
+build/duplex link-staged 1048579 5 1 0
 ```
 
 The arguments are transfer policy, number of 32-bit words and copies per
 trial. Columns give the policy, direction (1 forward, 2 reverse, 3 both),
 repetition, aggregate bytes, elapsed seconds and aggregate GB/s. The
 single-word case includes host submission and both stream fences.
+
+The `link-peer` and `link-staged` modes time Flywheel's synchronous
+`DeviceLink` API, including buffer validation and completion on each call.
+The two optional arguments for `link-staged` are the pinned window in MiB
+per direction and second GPU ordinal. The benchmark checks the retained
+staging capacity. Using ordinal 0 on both sides tests correctness on one GPU.
 
 The peer test requires bidirectional capability. Both source streams
 are drained before the first copy. The ordered test uses MAX's implicit

@@ -1,5 +1,6 @@
 """Check and time isolated or simultaneous transfers between two accelerators."""
 
+from flywheel import DeviceLink
 from std.math import ceildiv
 from std.sys import argv
 from std.time import perf_counter
@@ -54,24 +55,44 @@ def _check(buf: DeviceBuffer[DType.uint32], seed: UInt32) raises:
 
 def main() raises:
     var args = argv()
-    if len(args) != 4:
-        raise Error("usage: duplex peer|staged|ordered|put word_count copies")
+    if not 4 <= len(args) <= 6:
+        raise Error(
+            "usage: duplex peer|staged|ordered|put|link-peer|link-staged"
+            " word_count copies [stage_mib [second_device]]"
+        )
     var method = args[1]
     var n = Int(args[2])
     var copies = Int(args[3])
     if not (0 < n <= 1 << 29 and 0 < copies <= 100000):
         raise Error("invalid transfer dimensions")
     var staged = method == "staged"
+    var bounded = method == "link-staged"
+    var linked = bounded or method == "link-peer"
+    if not bounded and len(args) > 4:
+        raise Error("Only link-staged accepts staging and device overrides")
+    var window = Int(args[4]) if len(args) >= 5 else 16
+    var ordinal = Int(args[5]) if len(args) == 6 else 1
+    if not (1 <= window <= 4096 and ordinal >= 0):
+        raise Error("Invalid staging window or second GPU")
     if (
         not staged
+        and not linked
         and method != "peer"
         and method != "ordered"
         and method != "put"
     ):
         raise Error("unknown method")
     var a = DeviceContext(0)
-    var b = DeviceContext(1)
-    if not staged:
+    var b = DeviceContext(ordinal)
+    var link: Optional[DeviceLink[.uint32]] = None
+    if linked:
+        link = DeviceLink[.uint32](
+            a,
+            b,
+            method="staged" if bounded else "peer",
+            window_bytes=window << 20,
+        )
+    elif not staged:
         if not (
             a.device().can_access_peer(b.device())
             and b.device().can_access_peer(a.device())
@@ -100,7 +121,15 @@ def main() raises:
             b.synchronize()
             var start = perf_counter()
             for _ in range(copies):
-                if staged:
+                if linked:
+                    ref pair = link.value()
+                    if direction == 3:
+                        pair.exchange(x, y, u, v)
+                    elif forward:
+                        pair.send(x, v)
+                    else:
+                        pair.send(y, u)
+                elif staged:
                     if forward:
                         a.enqueue_copy(p, x)
                     if backward:
@@ -153,6 +182,10 @@ def main() raises:
                     seconds,
                     Float64(volume) / seconds / 1e9,
                 )
+    if linked:
+        var expected = 2 * min(n * 4, window << 20) if bounded else 0
+        if link.value().staged_bytes() != expected:
+            raise Error("Unexpected pinned memory use")
     # Keep sources and staging allocations alive through both queues' fences.
     _ = x^
     _ = y^
