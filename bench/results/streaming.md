@@ -6,6 +6,8 @@ At a fixed 64 host workers, CSV generation reached **249.90 Mpps on one H200
 and 428.75 Mpps on two**, or **85.8% strong scaling efficiency**. Both GPUs
 decoded and aggregated packets. The separate host-thread control below shows
 why comparing a 32-thread baseline with a 64-thread pair is insufficient.
+[A follow-up](#matched-follow-up-at-larger-tile-sizes) reached **281.82**
+and **450.57 Mpps** using fewer, larger tiles.
 
 ## Work and correctness
 
@@ -131,6 +133,59 @@ tile size. At 128 MiB, median rates rose from 46.24 to 49.90 Mpps, while
 at 3,072 MiB they fell from 67.82 to 65.78 Mpps. Keep this experiment
 separate from release performance. The shipped code uses one processing
 context per owner for this path.
+
+### Matched follow-up at larger tile sizes
+
+On `841ef8a`, five rotated timings at 64 workers gave the following
+two-device CSV rates. Each configuration used a warmup. The input, output
+sink, key limit and length policy are the same as above. The workspace
+budget is per GPU. These are exploratory medians.
+
+| Window MiB | Tile MiB | Batch records | Budget MiB | Wall s ± SD | Mpps |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 3,072 | 524,288 | 24,576 | 10.2971 ± 0.1231 | 417.10 |
+| 24 | 3,072 | 524,288 | 24,576 | 9.9412 ± 0.2756 | 432.04 |
+| 32 | 3,072 | 1,048,576 | 24,576 | 10.1503 ± 0.2211 | 423.14 |
+| 48 | 3,072 | 1,572,864 | 24,576 | 10.9453 ± 0.2438 | 392.40 |
+| 64 | 3,072 | 2,097,152 | 24,576 | 11.4948 ± 0.2580 | 373.64 |
+| 24 | 6,144 | 524,288 | 65,536 | 9.8426 ± 0.1448 | 436.36 |
+| 24 | 12,288 | 524,288 | 65,536 | 9.4613 ± 0.1631 | 453.95 |
+| 24 | 15,360 | 524,288 | 65,536 | 10.0373 ± 0.1832 | 427.90 |
+
+A fresh comparison used seven rotations at the selected 24 MiB window
+and 12,288 MiB tile, with up to 120,000 MiB per device. The default batch
+limit applied. In the reproduction below use `841ef8a`, keep the two
+64-thread entries, replace 24576 with 120000 and 3072 with 12288, and add
+`--runs 7` to the sweep. The extra stream is an unshipped prototype.
+
+| Devices | Scheduling | Wall s ± SD | Wall Mpps | Pipeline Mpps | Decode s | Route s | Group s | Publish s |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Original | 15.2402 ± 0.1137 | 281.82 | 300.51 | 8.798 | 0 | 4.638 | 0.515 |
+| 2 | Original | 9.5324 ± 0.3078 | 450.57 | 525.04 | 4.784 | 0.405 | 2.194 | 0.562 |
+| 1 | Extra stream | 15.2757 ± 0.1894 | 281.16 | 303.96 | 11.994 | 0 | 1.319 | 0.516 |
+| 2 | Extra stream | 9.6825 ± 0.3210 | 443.58 | 515.18 | 6.249 | 0.569 | 0.695 | 0.575 |
+
+The extra stream moved much of the wait into decode. It did not establish
+a wall-time gain. Sampled GPU 0 memory rose from 25.92 to 59.66 GiB. Keep
+the simpler ordering. For the original schedule the pipeline scaled at
+87.4% efficiency. Wall efficiency was **79.9%**. The dual initialization
+median alone was 1.00 s versus 0.64 s on one GPU. Aggregation scaled
+well. Routing and publication remained visible costs. Times in this
+table are independent medians and overlap in the prototype.
+
+The matched pair processed **30.93 GB/s of file bytes**, or **189.77
+Gbps of captured frames**, equivalent to **3,038.25 Gbps** of original
+frame lengths. It exported 220,003 rows/s, averaged 17.27 logical CPUs
+and reached 459.15 MiB peak host RSS. Input pages in tmpfs are separate.
+GPU framing covered 99.47% of records. All records were decoded and
+aggregated on the devices. The checksum run split 2,147,474,172 and
+2,147,493,141 records between the decoders. The two owners reduced
+2,148,851,719 and 2,146,115,594 packets. The program reported 137,438,727,744
+peer bytes and zero staged bytes. Aggregate NVLink transmit counters rose by
+137,549,008,896 bytes. Separately sampled SM activity averaged 26.53% and
+26.07%, occupancy 7.13% and 7.33%, and inferred device memory traffic
+617 and 613 GB/s. See the [counter definitions](../hardware.md).
+Whole-application measurements remain far below the [native ceilings](../machine.md).
 
 ## Repeat the matched comparison
 
