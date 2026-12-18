@@ -1,6 +1,24 @@
-"""Flat, required Parquet columns. PLAIN pages, one per column per row group."""
+"""Streaming, required Parquet columns using Pyroquet's flat page writer.
+
+The projection emits packed rows in parallel. Keep only a row group of
+transposed columns and the per-page metadata required by the footer.
+"""
 
 from std.sys import size_of
+from max.algorithm import parallelize
+from compact_protocol import CompactLimits, CompactType, CompactWriter
+from mojo_snappy import compress_into, max_compressed_length
+from pyroquet.format.codes import CompressionCodec
+from pyroquet.format.flat_writer import (
+    _WrittenField,
+    _WrittenGroup,
+    _i32,
+    _i64,
+    _plain_header,
+    _string,
+    _write_chunk,
+    _write_schema_field,
+)
 
 # Physical Parquet types. A timestamp is an annotated INT64.
 comptime INTEGER: UInt8 = 2
@@ -63,136 +81,89 @@ struct RowBuffer(Copyable):
         self.data.clear()
 
 
-# Thrift compact wire tags for the subset used by Parquet metadata.
-comptime I32 = 5
-comptime I64 = 6
-comptime BINARY = 8
-comptime LIST = 9
-comptime STRUCT = 12
-
-
-struct Compact(Movable):
-    var data: List[UInt8]
-    var previous: Int
-    var parents: List[Int]
-
-    def __init__(out self):
-        self.data = []
-        self.previous = 0
-        self.parents = []
-
-    def start(mut self):
-        self.parents.append(self.previous)
-        self.previous = 0
-
-    def stop(mut self):
-        self.data.append(0)
-        self.previous = self.parents.pop()
-
-    def varint(mut self, var value: Int):
-        while value >= 128:
-            self.data.append(UInt8(value | 128))
-            value >>= 7
-        self.data.append(UInt8(value))
-
-    def field(mut self, id: Int, tag: Int):
-        # Field ids are increasing and the largest delta here is four.
-        self.data.append(UInt8(((id - self.previous) << 4) | tag))
-        self.previous = id
-
-    def integer(mut self, id: Int, value: Int, tag: Int = I32):
-        self.field(id, tag)
-        # All numbers in these headers are nonnegative, so zigzag is 2x.
-        self.varint(2 * value)
-
-    def string(mut self, value: String):
-        self.varint(value.byte_length())
-        self.data.extend(value.as_bytes())
-
-    def items(mut self, id: Int, kind: Int, n: Int):
-        self.field(id, LIST)
-        self.data.append(UInt8((min(n, 15) << 4) | kind))
-        if n >= 15:
-            self.varint(n)
-
-    def page(mut self, count: Int, size: Int):
-        self.data.clear()
-        self.start()
-        self.integer(1, 0)  # DATA_PAGE
-        self.integer(2, size)
-        self.integer(3, size)
-        self.field(5, STRUCT)
-        self.start()
-        self.integer(1, count)
-        self.integer(2, 0)  # PLAIN
-        self.integer(
-            3, 3
-        )  # RLE level encoding. Required leaves have no levels.
-        self.integer(4, 3)
-        self.stop()
-        self.stop()
-
-
 struct Column(Movable):
     var name: String
     var kind: UInt8
+    var size: Int
+    var encoded: List[UInt8]
     var data: List[UInt8]
 
     def __init__(out self, var name: String, kind: UInt8):
         self.name = name^
         self.kind = kind
+        self.size = 0
+        self.encoded = []
         self.data = List[UInt8](capacity=GROUP_ROWS * 8)
 
-    def physical(self) -> Int:
-        return Int(INTEGER if self.kind == MICROS else self.kind)
+    def encode(mut self):
+        # The parallel body cannot raise. Only the owning worker writes size.
+        try:
+            var capacity = max_compressed_length(len(self.data))
+            self.encoded.resize(capacity, fill=0)
+            self.size = compress_into(self.data[:], self.encoded[:])
+        except:
+            self.size = -1
 
-    def schema(self, mut footer: Compact):
-        footer.start()
-        footer.integer(1, self.physical())
-        footer.integer(3, 0)  # REQUIRED
-        footer.field(4, BINARY)
-        footer.string(self.name)
-        if self.kind == UTF8 or self.kind == MICROS:
-            footer.integer(6, 0 if self.kind == UTF8 else 10)
-        footer.stop()
+    def field(self) -> _WrittenField[origin_of(self.name)]:
+        return _WrittenField(
+            Pointer(to=self.name),
+            Int(INTEGER if self.kind == MICROS else self.kind),
+            0,
+            False,
+            False,
+            CompressionCodec.SNAPPY,
+            0,
+            is_string=self.kind == UTF8,
+        )
 
-    def metadata(self, mut outp: Compact, count: Int, offset: Int, size: Int):
-        outp.start()
-        outp.integer(2, 0, I64)  # deprecated file_offset
-        outp.field(3, STRUCT)
-        outp.start()
-        outp.integer(1, self.physical())
-        outp.items(2, I32, 2)
-        outp.varint(0)  # PLAIN
-        outp.varint(6)  # RLE, zigzag
-        outp.items(3, BINARY, 1)
-        outp.string(self.name)
-        outp.integer(4, 0)  # UNCOMPRESSED
-        outp.integer(5, count, I64)
-        outp.integer(6, size, I64)
-        outp.integer(7, size, I64)
-        outp.integer(9, offset, I64)
-        outp.stop()
-        outp.stop()
+    def schema(self, mut writer: CompactWriter) raises:
+        if self.kind != MICROS:
+            _write_schema_field(writer, self.field())
+            return
+        # Pyroquet's numeric writer has no timestamp type. Emit the UTC
+        # annotation and its legacy ConvertedType for RustiFlow compatibility.
+        writer.begin_struct()
+        _i32(writer, 1, Int(INTEGER))
+        _i32(writer, 3, 0)  # REQUIRED
+        _string(writer, 4, self.name)
+        _i32(writer, 6, 10)  # TIMESTAMP_MICROS
+        writer.write_field(10, CompactType.STRUCT)  # LogicalType
+        writer.begin_struct()
+        writer.write_field(8, CompactType.STRUCT)  # TimestampType
+        writer.begin_struct()
+        writer.write_bool_field(1, True)  # isAdjustedToUTC
+        writer.write_field(2, CompactType.STRUCT)  # TimeUnit
+        writer.begin_struct()
+        writer.write_field(2, CompactType.STRUCT)  # MicroSeconds
+        writer.begin_struct()
+        comptime for _ in range(5):
+            writer.end_struct()
 
 
 struct Output(Movable):
     var file: FileHandle
     var columns: List[Column]
-    var metadata: Compact
+    var chunks: List[_WrittenGroup]
     var offset: Int
     var total: Int
     var groups: Int
+    var workers: Int
     var count: Int
 
     def __init__(
-        out self, path: String, names: String, layout: List[UInt8], header: Bool
+        out self,
+        path: String,
+        names: String,
+        layout: List[UInt8],
+        header: Bool,
+        workers: Int,
     ) raises:
         self.columns = []
-        self.metadata = Compact()
+        self.chunks = []
         self.offset = 4
         self.total = 0
         self.groups = 0
+        self.workers = workers
         self.count = 0
         if len(layout):
             var fields = names.split(",")
@@ -210,22 +181,40 @@ struct Output(Movable):
     def flush_group(mut self) raises:
         if not self.count:
             return
-        var start = self.offset
-        var page = Compact()
-        self.metadata.start()
-        self.metadata.items(1, STRUCT, len(self.columns))
+        var cols = self.columns.unsafe_ptr()
+
+        def encode(i: Int) {imm}:
+            # SAFETY: the columns are stable, each task has a private
+            # output buffer, and the writer runs only after they join.
+            ref col = cols.unsafe_offset(i)[]
+            col.encode()
+
+        parallelize(
+            encode, len(self.columns), min(self.workers, len(self.columns))
+        )
         for i in range(len(self.columns)):
             ref column = self.columns[i]
-            page.page(self.count, len(column.data))
-            self.file.write_all(Span(page.data))
-            self.file.write_all(Span(column.data))
-            var size = len(page.data) + len(column.data)
-            column.metadata(self.metadata, self.count, self.offset, size)
+            if column.size < 0:
+                raise Error("Snappy compression failed for " + column.name)
+            var header = _plain_header(
+                self.count,
+                len(column.data),
+                compressed_size=column.size,
+            )
+            self.file.write_all(Span(header))
+            self.file.write_all(column.encoded[: column.size])
+            var size = len(header) + column.size
+            self.chunks.append(
+                _WrittenGroup(
+                    Int64(self.offset),
+                    Int64(size),
+                    Int64(len(header) + len(column.data)),
+                    Int64(self.count),
+                    0,
+                )
+            )
             self.offset += size
             column.data.clear()
-        self.metadata.integer(2, self.offset - start, I64)
-        self.metadata.integer(3, self.count, I64)
-        self.metadata.stop()
         self.total += self.count
         self.groups += 1
         self.count = 0
@@ -272,29 +261,43 @@ struct Output(Movable):
             if self.count == GROUP_ROWS:
                 self.flush_group()
 
+    def footer(self) raises -> List[UInt8]:
+        var writer = CompactWriter(CompactLimits(max_bytes=Int(UInt32.max)))
+        writer.begin_struct()
+        _i32(writer, 1, 1)
+        writer.write_field(2, CompactType.LIST)
+        writer.write_collection(CompactType.STRUCT, 1 + len(self.columns))
+        writer.begin_struct()
+        _string(writer, 4, "schema")
+        _i32(writer, 5, len(self.columns))
+        writer.end_struct()
+        for i in range(len(self.columns)):
+            self.columns[i].schema(writer)
+        _i64(writer, 3, Int64(self.total))
+        writer.write_field(4, CompactType.LIST)
+        writer.write_collection(CompactType.STRUCT, self.groups)
+        for group in range(self.groups):
+            writer.begin_struct()
+            writer.write_field(1, CompactType.LIST)
+            writer.write_collection(CompactType.STRUCT, len(self.columns))
+            var start = group * len(self.columns)
+            var bytes = Int64(0)
+            for i in range(len(self.columns)):
+                ref chunk = self.chunks[start + i]
+                _write_chunk(writer, self.columns[i].field(), chunk)
+                bytes += chunk.uncompressed_size
+            _i64(writer, 2, bytes)
+            _i64(writer, 3, self.chunks[start].rows)
+            writer.end_struct()
+        _string(writer, 6, "mojopps / Pyroquet")
+        writer.end_struct()
+        return writer^.finish()
+
     def close(deinit self) raises:
         if len(self.columns):
             self.flush_group()
-            var footer = Compact()
-            footer.start()
-            footer.integer(1, 1)  # Parquet v1
-            footer.items(2, STRUCT, 1 + len(self.columns))
-            footer.start()
-            footer.field(4, BINARY)
-            footer.string("schema")
-            footer.integer(5, len(self.columns))
-            footer.stop()
-            for i in range(len(self.columns)):
-                self.columns[i].schema(footer)
-            footer.integer(3, self.total, I64)
-            footer.items(4, STRUCT, self.groups)
-            footer.data.extend(Span(self.metadata.data))
-            footer.field(6, BINARY)
-            footer.string("mojopps")
-            footer.stop()
-            if len(footer.data) > 0xFFFFFFFF:
-                raise Error("Parquet footer exceeds 4 GiB")
-            append_word(footer.data, UInt32(len(footer.data)))
-            self.file.write_all(Span(footer.data))
+            var metadata = self.footer()
+            append_word(metadata, UInt32(len(metadata)))
+            self.file.write_all(Span(metadata))
             self.file.write_all("PAR1".as_bytes())
         self.file^.close()

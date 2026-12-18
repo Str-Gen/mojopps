@@ -1,14 +1,18 @@
 # /// script
-# requires-python = ">=3.10"
-# dependencies = ["pyarrow>=20"]
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["pyarrow==25.0.1", "duckdb==1.5.5", "fastparquet==2026.5.0", "pandas==2.3.3"]
 # ///
-"""Read both implementations with PyArrow, including empty and multi-group files."""
+"""Compare typed output to RustiFlow and cross-read every file with three readers."""
 
 import argparse
 import math
 import tempfile
 from pathlib import Path
 
+import duckdb
+import fastparquet
+import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 from compare import (
     DATA,
@@ -38,7 +42,39 @@ def verify(expected, actual, label):
                 ), (label, name, a, b)
 
 
+def cross_read(path):
+    parquet = pq.ParquetFile(path)
+    table = parquet.read()
+    assert parquet.metadata.num_rows == len(table)
+    for i in range(parquet.num_row_groups):
+        group = parquet.metadata.row_group(i)
+        assert group.num_columns == table.num_columns
+        for j in range(group.num_columns):
+            chunk = group.column(j)
+            assert chunk.compression == "SNAPPY"
+            assert chunk.num_values == group.num_rows
+            assert chunk.statistics.null_count == 0
+    # Compare in file order. DuckDB normalizes timestamp time zones to UTC.
+    duck = duckdb.read_parquet(str(path)).to_arrow_table()
+    assert duck.column_names == table.column_names
+    for field, a, b in zip(table.schema, table.columns, duck.columns):
+        assert a.null_count == b.null_count == 0
+        if pa.types.is_timestamp(field.type):
+            assert b.type.unit == "us" and b.type.tz is not None
+            b = b.cast(field.type)
+        assert a.equals(b), (field, b.type)
+
+    # Fastparquet exposes the UTC epoch values as timezone-naive datetimes.
+    expected = table.to_pandas()
+    for name in expected.select_dtypes(include="datetimetz"):
+        expected[name] = expected[name].dt.tz_convert(None)
+    frame = fastparquet.ParquetFile(str(path)).to_pandas()
+    pd.testing.assert_frame_equal(expected, frame, check_exact=True)
+    return table
+
+
 def check(args, folder):
+    duckdb.execute("SET TimeZone = 'UTC'")
     ref = folder / "reference.parquet"
     actual = folder / "mojopps.parquet"
     fixture = folder / "test.pcap"
@@ -53,7 +89,7 @@ def check(args, folder):
         expected = pq.read_table(ref)
         for backend in args.backends:
             run([args.exe, "--backend", backend, *flags, "--export-path", actual, source])
-            verify(expected, pq.read_table(actual), (source.name, schema, clean, backend))
+            verify(expected, cross_read(actual), (source.name, schema, clean, backend))
             count += 1
 
     for schema in SCHEMAS:

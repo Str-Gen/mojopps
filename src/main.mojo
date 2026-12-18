@@ -351,6 +351,7 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
         header(opt.projection.schema, opt.projection.clean),
         layout.data,
         opt.names,
+        opt.workers,
     )
     var report = Report()
     try:

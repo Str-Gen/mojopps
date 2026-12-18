@@ -1,0 +1,6 @@
+[submodule "deps/mojo-snappy"]
+	path = deps/mojo-snappy
+	url = https://github.com/idlab-discover/mojo-snappy.git
+[submodule "deps/pyroquet"]
+	path = deps/pyroquet
+	url = https://github.com/idlab-discover/pyroquet.git

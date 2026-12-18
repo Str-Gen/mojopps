@@ -6,8 +6,9 @@ platforms = ['linux-64', 'linux-aarch64', 'osx-arm64']
 version = "0.1.0"
 
 [tasks]
-build = "mkdir -p build && mojo build src/main.mojo -o build/mojopps"
-build-cpu = "mkdir -p build && mojo build -D CPU_ONLY=true src/main.mojo -o build/mojopps-cpu"
+deps = "test -f deps/pyroquet/src/pyroquet/format/flat_writer.mojo && test -f deps/mojo-snappy/src/mojo_snappy/codec.mojo || git submodule update --init"
+build = { cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src src/main.mojo -o build/mojopps", depends-on = ["deps"] }
+build-cpu = { cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -D CPU_ONLY=true src/main.mojo -o build/mojopps-cpu", depends-on = ["deps"] }
 reference = "cd rf-offline-processing && cargo build --release --locked -p rustiflow"
 test = { cmd = "python tests/compare.py", depends-on = ["build", "reference"] }
 test-gpu = { cmd = "python tests/compare.py --backends gpu", depends-on = ["build", "reference"] }
