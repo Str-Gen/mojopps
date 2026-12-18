@@ -547,6 +547,11 @@ def begin[
         0,
         0,
     )
+    # Typed stores need not write padding. The DMA below copies complete
+    # Result strides, so initialize the arena once, including padding.
+    # Waves reuse these bytes and replace every logical output field.
+    if capacity:
+        waves.results.enqueue_fill(0)
     # SAFETY: the source belongs to the enclosing RecordSet. On errors
     # the staging guard drains the stream before its borrow can end.
     if scan_size:
