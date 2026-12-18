@@ -239,17 +239,34 @@ def emit(
         var data = frame.unsafe_offset(copied)
         unsafe_memset(data, 0xA5, payload)
         if plan.mode == 6:
+            # Model complete messages. Undeclared padding after a response
+            # would become a malformed prefix of the next message.
+            var full = Int(r.wire) - Int(r.header)
             var message: StaticString
             if ftp:
                 message = (
-                    "230 Login successful\r\n" if r.reverse else "USER demo\r\nPASS demo\r\n"
+                    "230 Login successful " if r.reverse else "USER demo\r\nPASS demo\r\nNOOP "
                 )
+                unsafe_memset(data, 120, payload)
+                if payload >= full - 1:
+                    data.unsafe_offset(full - 2)[] = 13
+                if payload == full:
+                    data.unsafe_offset(full - 1)[] = 10
             else:
                 message = (
-                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc" if r.reverse else "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: 000\r\n\r\n" if r.reverse else "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 000\r\n\r\n"
                 )
-            for i in range(min(payload, len(message.as_bytes()))):
+            var size = len(message.as_bytes())
+            for i in range(min(payload, size)):
                 data.unsafe_offset(i)[] = message.as_bytes()[i]
+            if not ftp:
+                var body = full - size
+                debug_assert(0 < body < 1000)
+                for i in range(3):
+                    var pos = size - 5 - i
+                    if pos < payload:
+                        data.unsafe_offset(pos)[] = UInt8(48 + body % 10)
+                    body //= 10
 
 
 def write_all(data: ImmSpan[UInt8, _]) raises:

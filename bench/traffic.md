@@ -99,3 +99,74 @@ the sampled length to the required header minimum and 16,384-byte maximum.
 Use the generator's actual totals for rates. Public statistics stay in
 the ignored build directory. Follow CAIDA's citation and publication
 notification terms if publishing results.
+
+## What is visible after truncation?
+
+Build the reference and the generator first. Use a private scratch directory
+for the temporary inputs. The following test compares CSV fields from one
+lifetime per key. It checks every captured-length output against RustiFlow,
+then compares the six supported wire estimates to the corresponding full
+output. Add `--backend gpu` to repeat on the accelerator. UNSW still uses
+the CPU application parser.
+
+```sh
+pixi run --locked build
+pixi run --locked reference
+pixi run --locked build-traffic
+for mode in interleaved apps history; do
+    python tests/compare_visibility.py --family "$mode" \
+      --model build/backbone.bin \
+      --rust rf-offline-processing/target/release/rustiflow \
+      >"build/$mode-visibility.jsonl"
+done
+```
+
+The first JSON line describes the full file. Each subsequent line gives a
+snap length, schema, policy, byte counts and per-column differences. The
+comparison counts missing and additional keys separately. Changed cells
+refer only to matched keys. Fewer differing columns need not mean better
+results if a shorter snap lost many flows.
+
+In one 65,536-record run with the model above, 2,048 keys, 32 rounds and
+seed 42, original frames totalled 54,576,101 bytes. The exact headers
+used 3,459,584 bytes. Including pcap framing the file fell from
+55,624,701 to 4,508,184 bytes (91.9% smaller).
+
+| Prefix | File bytes | Records decoded | Wire estimates matching full rows and counts |
+|---|---:|---:|---:|
+| Exact base headers | 4,508,184 | 65,536 | 6 of 6 |
+| 48 bytes | 4,194,328 | 13,376 | 0 of 6 |
+| 64 bytes | 5,242,904 | 62,080 | 0 of 6 |
+| 74 bytes | 5,863,190 | 65,536 | 6 of 6 |
+| 96 bytes | 6,993,695 | 65,536 | 6 of 6 |
+| 128 bytes | 8,424,488 | 65,536 | 6 of 6 |
+| 192 bytes | 11,036,879 | 65,536 | 6 of 6 |
+
+The exact cutoff here is specific to untagged Ethernet with no options or
+extension headers. A VLAN tag, additional encapsulation, IPv4 options,
+IPv6 extensions and TCP options can all increase the prefix needed to
+identify endpoints and payload boundaries. Neither a snap length nor
+the original length can reconstruct arbitrary missing headers.
+
+With complete headers and the default captured-length behavior, these
+were the differences from the full mixed capture. A changed column means
+at least one matched key differed.
+
+| Schema | Changed columns | Information to retain |
+|---|---:|---|
+| Basic | 0 of 10 | Tuple, timestamps, control flags and shutdown events |
+| CIDDS | 1 of 10 | Also the IP length used in byte totals |
+| CIC | 21 of 100 | Lengths and payload sizes, TCP sequence and acknowledgment history, window and flags |
+| RustiFlow | 34 of 203 | Lengths, header and payload bounds, rates, bulk state, TCP history, ICMP details |
+| NFStream | 13 of 71 | Per-direction lengths for byte totals and size moments |
+| Custom | 0 of 7 | Flow key and ICMP type and code |
+| UNSW-NB15 | 0 of 47 on this mixed input | Application bytes can be essential even if lengths are known |
+
+The `apps` control carries valid fixed-length HTTP messages and complete
+FTP lines, including any padding inside the declared body or line.
+Truncating to base headers changed `trans_depth`, `ct_flw_http_mthd` and
+`res_bdy_len` on 1,024 HTTP flows, and `is_ftp_login` and `ct_ftp_cmd`
+on 1,024 FTP flows. The parser needs complete relevant segments. Missing
+entire flows can also change the ordered lookahead counts for surviving
+neighbors. Wire estimation is rejected for UNSW. Retain the default
+captured-length policy for comparisons with RustiFlow on the same input.

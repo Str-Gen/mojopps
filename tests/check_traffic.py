@@ -115,11 +115,25 @@ def main(args):
                 seq = struct.unpack_from("!I", frame, pos + 4)[0]
                 assert seq == next_seq.get(addresses, 0xFFFFF000)
                 next_seq[addresses] = (seq + len(frame) - header) % (1 << 32)
+            if mode == "apps":
+                src, dst = struct.unpack_from("!HH", frame, pos)
+                message = frame[header:]
+                if 80 in (src, dst):
+                    fields, body = message.split(b"\r\n\r\n", 1)
+                    assert int(fields.rsplit(b": ", 1)[1]) == len(body)
+                else:
+                    assert 21 in (src, dst) and message.endswith(b"\r\n")
             if proto == 17:
                 assert struct.unpack_from("!H", frame, pos + 4)[0] == len(frame) - pos
             if mode in ("minimum", "mtu"):
                 assert len(frame) == (64 if mode == "minimum" else 1514)
         assert i + 1 == count and len(keys) == flows
+        if mode == "apps":
+            # Include snaps in the middle of Content-Length or its body.
+            for snap in (73, 92, 111, 130, 132, 192, 255):
+                part, _ = generate(args, mode, snap, 3, count, flows, interval=(0, 23))
+                for a, b in zip(list(parse(data))[:23], parse(part), strict=True):
+                    assert b[2] == a[2][:snap]
         if mode == "elephant":
             assert max(keys.values()) == (count + 1) // 2
     # Cross the native batch boundary, including the final one-record tile.
