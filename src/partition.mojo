@@ -4,7 +4,7 @@ from std.math import ceildiv
 from std.sys import size_of
 from max.gpu import WARP_SIZE, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
-from max.gpu.primitives import block
+from max.gpu.primitives import block, warp
 from capture import Tick
 from exchange import Buffer, Partner, exchange
 from group import Bytes, MutableBytes, Input, Output
@@ -79,27 +79,47 @@ def _scatter(
 ):
     var j = global_idx.x
     var i = Int(base) + j
-    var p = Packet()
     var dest: UInt32 = 0
     if j < Int(n):
-        p = data.unsafe_bitcast[Packet]().unsafe_offset(i)[]
+        var p = data.unsafe_bitcast[Packet]().unsafe_offset(i)[]
         dest = _owner(p)
     var rank = block.prefix_sum[block_size=_WIDTH, exclusive=True](dest)
-    if j >= Int(n):
-        return
-    # SAFETY: ranks increase in input order within each output. Each
-    # prefix is based at the start of a distinct destination range.
-    rank += blocks.unsafe_offset(i // _WIDTH)[]
-    rank += (
-        stripes.unsafe_offset(i // _STRIPE)[]
-        - stripes.unsafe_offset(Int(base) // _STRIPE)[]
-    )
-    if dest:
-        out1.unsafe_bitcast[Packet]().unsafe_offset(Int(offset1 + rank))[] = p
-    else:
-        out0.unsafe_bitcast[Packet]().unsafe_offset(
-            Int(offset0) + j - Int(rank)
-        )[] = p
+    # SAFETY: all lanes participate, including padding. Only live lanes
+    # read prefix data. Each record belongs to exactly one ordered output.
+    var route: UInt32 = 0
+    if j < Int(n):
+        rank += blocks.unsafe_offset(i // _WIDTH)[]
+        rank += (
+            stripes.unsafe_offset(i // _STRIPE)[]
+            - stripes.unsafe_offset(Int(base) // _STRIPE)[]
+        )
+        route = (offset1 + rank) | (1 << 31) if dest else offset0 + UInt32(
+            j
+        ) - rank
+
+    # Cooperate on one packet at a time in aligned vector pieces. In
+    # particular, avoid issuing a separate peer store for every field.
+    comptime vector = 4 * size_of[UInt32]()
+    comptime lanes = _RECORD // vector
+    comptime assert _RECORD % vector == 0 and WARP_SIZE % lanes == 0
+    var lane = j % WARP_SIZE
+    var part = (lane % lanes) * vector
+    comptime for group in range(lanes):
+        var from_lane = lane // lanes + group * (WARP_SIZE // lanes)
+        var record = j - lane + from_lane
+        var position = warp.shuffle_idx(route, UInt32(from_lane))
+        if record < Int(n):
+            var index = Int(position & 0x7FFFFFFF)
+            var target = out1 if position >> 31 else out0
+            var src = data.unsafe_offset(
+                (Int(base) + record) * _RECORD + part
+            ).unsafe_bitcast[UInt32]()
+            var dst = target.unsafe_offset(
+                index * _RECORD + part
+            ).unsafe_bitcast[UInt32]()
+            dst.unsafe_store[width=4, alignment=vector](
+                src.unsafe_load[width=4, alignment=vector]()
+            )
 
 
 @fieldwise_init
