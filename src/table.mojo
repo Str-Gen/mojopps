@@ -3,6 +3,8 @@
 from std.hash import Hasher
 from max.algorithm import parallelize
 from packet import Packet
+from history import History
+from features import Detailed
 from session import Metrics, Flow, Policy, SHUTDOWN, OPEN
 from capture import Tick
 from export import Projection
@@ -20,14 +22,32 @@ struct Key(Equatable, Hashable, TrivialRegisterPassable):
         return self.p.matches(other.p)
 
 
+struct Entry[M: Metrics](Copyable):
+    var flow: Flow[Self.M]
+    var history: Array[History, 2]
+
+    def __init__(out self, p: Packet, policy: Policy):
+        self.flow = Flow[Self.M](p, policy)
+        self.history = [History(), History()]
+
+    def update(mut self, p: Packet) -> Int:
+        comptime if Self.M == Detailed:
+            if p.proto() == 6:
+                var d = Int(not self.flow.session.key.forward(p))
+                ref m = rebind[Detailed](self.flow.metrics)
+                m.dirs[d].retrans += self.history[d].observe(p)
+        return self.flow.update(p)
+
+
 struct Shard[M: Metrics](Movable):
     var index: Dict[Key, Int]
-    var live: List[Flow[Self.M]]
+    var live: List[Entry[Self.M]]
     var buf: String
     var packets: Int
     var rows: Int
     var policy: Policy
     var output: Projection
+    var earliest: Int64
 
     def __init__(out self, policy: Policy, output: Projection):
         self.index = {}
@@ -37,43 +57,58 @@ struct Shard[M: Metrics](Movable):
         self.rows = 0
         self.policy = policy
         self.output = output
+        self.earliest = Int64.max
 
     def finish(mut self, i: Int, cause: Int):
-        self.output.emit(self.buf, self.live[i], cause)
+        self.output.emit(self.buf, self.live[i].flow, cause)
         self.rows += 1
-        var p = self.live[i].session.key
+        var p = self.live[i].flow.session.key
         _ = self.index.pop(Key(p, p.fingerprint()), -1)
         if i != len(self.live) - 1:
             self.live.swap_elements(i, len(self.live) - 1)
-            p = self.live[i].session.key
+            p = self.live[i].flow.session.key
             self.index[Key(p, p.fingerprint())] = i
         _ = self.live.pop()
 
     def scan(mut self, now: Int64):
+        # A stale lower bound may cause one extra scan. It can never delay
+        # expiry, even for an out-of-order packet that moves first earlier.
+        if now < self.earliest:
+            return
+        self.earliest = Int64.max
         var i = len(self.live)
         while i:
             i -= 1
-            var cause = self.live[i].session.expired(now, self.policy)
+            var cause = self.live[i].flow.session.expired(now, self.policy)
             if cause:
                 self.finish(i, cause)
+            else:
+                self.earliest = min(
+                    self.earliest,
+                    self.live[i].flow.session.deadline(self.policy),
+                )
 
     def push(mut self, p: Packet, h: UInt32):
         var key = Key(p, h)
         var i = self.index.get(key, -1)
         if i >= 0:
-            var reason = self.live[i].session.expired(p.ts, self.policy)
+            var reason = self.live[i].flow.session.expired(p.ts, self.policy)
             if reason:
                 self.finish(i, reason)
                 i = -1
         if i < 0:
             i = len(self.live)
             self.index[key] = i
-            self.live.append(Flow[Self.M](p, self.policy))
+            self.live.append(Entry[Self.M](p, self.policy))
         var cause = self.live[i].update(p)
         if cause:
             self.finish(i, cause)
-        elif self.live[i].session.snapshot(p.ts, self.policy.early):
-            var snapshot = self.live[i].copy()
+            return
+        self.earliest = min(
+            self.earliest, self.live[i].flow.session.deadline(self.policy)
+        )
+        if self.live[i].flow.session.snapshot(p.ts, self.policy.early):
+            var snapshot = self.live[i].flow.copy()
             self.output.emit(self.buf, snapshot, OPEN)
             self.rows += 1
 
@@ -167,7 +202,7 @@ struct Table[M: Metrics](Movable):
             ref shard = shards.unsafe_offset(k)[]
             var stop = min(offset + 512, len(shard.live))
             for j in range(offset, stop):
-                ref flow = shard.live[j]
+                ref flow = shard.live[j].flow
                 var cause = flow.session.expired(ts, shard.policy)
                 shard.output.emit(shard.buf, flow, cause if cause else SHUTDOWN)
 

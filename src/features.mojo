@@ -1,7 +1,7 @@
 """Streaming feature families. Length, header, payload and window share a count."""
 
 from std.math import sqrt, min, max
-from packet import Packet, FIN, SYN, ACK
+from packet import Packet, ACK
 from session import Metrics
 
 
@@ -76,48 +76,6 @@ struct Series(Copyable):
         return Float64(self.last - self.first) / 1000
 
 
-@fieldwise_init
-struct Interval(TrivialRegisterPassable):
-    var start: Int64
-    var end: Int64
-
-
-struct History(Copyable):
-    """Sorted disjoint TCP intervals, unwrapped around the latest endpoint."""
-
-    var ranges: List[Interval]
-
-    def __init__(out self):
-        self.ranges = []
-
-    def observe(mut self, seq: UInt32, length: Int64) -> Bool:
-        if length == 0:
-            return False
-        var n = len(self.ranges)
-        var start = Int64(seq)
-        if n:
-            ref last = self.ranges[n - 1]
-            start = last.end + Int64(Int32(seq - UInt32(last.end)))
-            if start >= last.start and start <= last.end:
-                var overlap = start < last.end
-                last.end = max(last.end, start + length)
-                return overlap
-        var end = start + length
-        var i = n
-        while i and self.ranges[i - 1].end >= start:
-            i -= 1
-        var overlap = False
-        while i < len(self.ranges) and self.ranges[i].start <= end:
-            var prev = self.ranges.pop(i)
-            overlap |= prev.start < end and start < prev.end
-            start = min(start, prev.start)
-            end = max(end, prev.end)
-        self.ranges.insert(i, Interval(start, end))
-        if len(self.ranges) > 1024:
-            _ = self.ranges.pop(0)
-        return overlap
-
-
 struct Direction(Copyable):
     var series: Series
     var flags: Flags
@@ -127,7 +85,6 @@ struct Direction(Copyable):
     var zero_window: Int64
     var candidate: Int64
     var retrans: Int64
-    var history: History
     var packets: Stats[1]
     var size: Stats[1]
     var duration: Stats[1]
@@ -141,7 +98,6 @@ struct Direction(Copyable):
         self.zero_window = 0
         self.candidate = -1
         self.retrans = 0
-        self.history = History()
         self.packets = Stats[1]()
         self.size = Stats[1]()
         self.duration = Stats[1]()
@@ -162,12 +118,6 @@ struct Direction(Copyable):
             var pure = p.flags == ACK and p.payload == 0
             self.duplicates += Int64(pure and self.candidate == key)
             self.candidate = key if pure else -1
-            var length = (
-                Int64(p.payload)
-                + Int64(p.flags & FIN)
-                + Int64((p.flags & SYN) != 0)
-            )
-            self.retrans += Int64(self.history.observe(p.seq, length))
 
     def bulk_rate(self) -> Float64:
         return ratio(self.size.total, self.duration.total / 1000)

@@ -62,6 +62,9 @@ struct Session(Copyable):
         self.syn = False
         self.handshake = False
 
+    def deadline(self, policy: Policy) -> Int64:
+        return min(self.first + policy.active, self.last + policy.idle)
+
     def expired(self, now: Int64, policy: Policy) -> Int:
         if now >= self.first + policy.active:
             return ACTIVE

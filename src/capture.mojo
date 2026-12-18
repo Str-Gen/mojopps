@@ -95,20 +95,26 @@ struct Segment(Movable):
         # preceding validated segment can certify a starting offset.
         if pos:
             while pos < stop and pos + 16 <= size:
-                var cap = word(data, pos + 8, False)
-                if (
-                    cap
-                    and cap <= MAX_SNAP
-                    and word(data, pos + 12, False) >= cap
-                    and word(data, pos + 4, False) < 1_000_000
-                ):
-                    var nxt = pos + 16 + Int(cap)
-                    if nxt == size or (
-                        nxt + 16 <= size
-                        and word(data, nxt + 8, False) <= MAX_SNAP
-                        and word(data, nxt + 4, False) < 1_000_000
+                # Require two plausible records. Zero padding after a
+                # payload can otherwise mimic a timestamp and size.
+                var nxt = pos
+                for _ in range(2):
+                    if nxt + 16 > size:
+                        break
+                    var cap = word(data, nxt + 8, False)
+                    var wire = word(data, nxt + 12, False)
+                    if (
+                        not cap
+                        or cap > wire
+                        or wire > MAX_SNAP
+                        or word(data, nxt + 4, False) >= 1_000_000
                     ):
                         break
+                    nxt += 16 + Int(cap)
+                else:
+                    break
+                if nxt == size:
+                    break
                 pos += 1
         self.start = pos
         while pos < stop and pos + 16 <= size and len(self.frames) < budget:
@@ -267,7 +273,7 @@ struct Reader(Movable):
             if span + 16 > remaining:
                 return False
             span += 16 + Int(word(data, span + 8, False))
-        span = min(min(MAX_WINDOW, remaining), capacity * span // 64)
+        span = min(min(MAX_WINDOW, remaining), capacity * span // 56)
         var count = min(workers * 3, min(span // 65536, capacity // 1024))
         if count < 2:
             return False

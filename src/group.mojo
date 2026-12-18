@@ -1,0 +1,136 @@
+"""Exact GPU grouping. Atomics assign space, never packet order."""
+
+from std.atomic import Atomic
+from max.gpu import global_idx
+from packet import Packet
+
+comptime Input = ImmPointer[UInt32, ImmUntrackedOrigin]
+comptime Output = MutPointer[UInt32, MutUntrackedOrigin]
+comptime Bytes = ImmPointer[UInt8, ImmUntrackedOrigin]
+comptime MutableBytes = MutPointer[UInt8, MutUntrackedOrigin]
+
+
+def assign(
+    data: Bytes,
+    slots: Output,
+    counts: Output,
+    keys: Output,
+    ranks: Output,
+    totals: Output,
+    n: UInt32,
+    mask: UInt32,
+):
+    var i = global_idx.x
+    if i >= Int(n):
+        return
+    # SAFETY: data holds n decoded packets, slots and counts have mask+1
+    # entries. Slots hold one-based indices into immutable packet storage.
+    var packets = data.unsafe_bitcast[Packet]()
+    var p = packets.unsafe_offset(i)[]
+    if not p.kind:
+        keys.unsafe_offset(i)[] = 0
+        return
+    var slot = p.fingerprint() & mask
+    var probes = 0
+    while True:
+        var seen: UInt32 = 0
+        if Atomic[UInt32].compare_exchange(
+            slots.unsafe_offset(Int(slot)), seen, UInt32(i + 1)
+        ):
+            break
+        if p.matches(packets.unsafe_offset(Int(seen) - 1)[]):
+            break
+        probes += 1
+        if probes == 128:
+            # Pathological clusters trigger replay, never partial grouping.
+            _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(2), 1)
+            keys.unsafe_offset(i)[] = 0
+            return
+        slot = (slot + 1) & mask
+    keys.unsafe_offset(i)[] = slot + 1
+    ranks.unsafe_offset(i)[] = Atomic[UInt32].fetch_add(
+        counts.unsafe_offset(Int(slot)), 1
+    )
+
+
+def allocate_runs(
+    keys: Input,
+    ranks: Input,
+    counts: Input,
+    starts: Output,
+    groups: Output,
+    totals: Output,
+    n: UInt32,
+):
+    var i = global_idx.x
+    if i >= Int(n):
+        return
+    # SAFETY: exactly one rank zero per occupied slot. Counts sum to at
+    # most n. The two counters give dense group IDs and disjoint runs.
+    var slot = Int(keys.unsafe_offset(i)[]) - 1
+    if slot < 0 or ranks.unsafe_offset(i)[]:
+        return
+    var count = counts.unsafe_offset(slot)[]
+    var offset = Atomic[UInt32].fetch_add(totals, count)
+    var id = Atomic[UInt32].fetch_add(totals.unsafe_offset(1), 1)
+    if count > 4096:
+        _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(2), 1)
+    starts.unsafe_offset(slot)[] = offset
+    groups.unsafe_offset(Int(id))[] = UInt32(slot)
+
+
+def scatter(keys: Input, ranks: Input, starts: Input, order: Output, n: UInt32):
+    var i = global_idx.x
+    if i >= Int(n):
+        return
+    # SAFETY: rank is unique and below the size of this run.
+    var slot = Int(keys.unsafe_offset(i)[]) - 1
+    if slot >= 0:
+        var j = starts.unsafe_offset(slot)[] + ranks.unsafe_offset(i)[]
+        order.unsafe_offset(Int(j))[] = UInt32(i)
+
+
+def sift(a: MutPointer[UInt32, _], var i: Int, n: Int):
+    # SAFETY: start at a valid parent and only visit children below n.
+    var x = a.unsafe_offset(i)[]
+    while i * 2 + 1 < n:
+        var j = i * 2 + 1
+        if j + 1 < n and a.unsafe_offset(j + 1)[] > a.unsafe_offset(j)[]:
+            j += 1
+        if x >= a.unsafe_offset(j)[]:
+            break
+        a.unsafe_offset(i)[] = a.unsafe_offset(j)[]
+        i = j
+    a.unsafe_offset(i)[] = x
+
+
+def restore_order(
+    groups: Input, counts: Input, starts: Input, order: Output, n: UInt32
+):
+    var i = global_idx.x
+    if i >= Int(n):
+        return
+    # SAFETY: one thread sorts each disjoint range, by original record
+    # index (not timestamp, which can move backwards).
+    var slot = Int(groups.unsafe_offset(i)[])
+    var a = order.unsafe_offset(Int(starts.unsafe_offset(slot)[]))
+    var size = Int(counts.unsafe_offset(slot)[])
+    if size <= 32:
+        for j in range(1, size):
+            var x = a.unsafe_offset(j)[]
+            var k = j
+            while k and a.unsafe_offset(k - 1)[] > x:
+                a.unsafe_offset(k)[] = a.unsafe_offset(k - 1)[]
+                k -= 1
+            a.unsafe_offset(k)[] = x
+        return
+    var j = size // 2
+    while j:
+        j -= 1
+        sift(a, j, size)
+    while size > 1:
+        size -= 1
+        var tmp = a[]
+        a[] = a.unsafe_offset(size)[]
+        a.unsafe_offset(size)[] = tmp
+        sift(a, 0, size)

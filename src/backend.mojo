@@ -4,7 +4,7 @@ from std.math import ceildiv
 from std.sys import size_of, simd_width_of, has_accelerator, get_defined_bool
 from max.algorithm import parallelize
 from max.gpu import WARP_SIZE, global_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, DeviceBuffer
 from capture import Frame
 from packet import Packet, decode
 
@@ -43,7 +43,7 @@ struct CPU(Decoder):
         def work(t: Int) {imm}:
             for i in range(t * tile, min((t + 1) * tile, n)):
                 # SAFETY: disjoint tiles in a pre-sized batch.
-                dst.unsafe_offset(i)[] = decode(data, frames[i])
+                dst.unsafe_offset(i).unsafe_write(decode(data, frames[i]))
 
         parallelize(work, ceildiv(n, tile), min(workers, ceildiv(n, tile)))
 
@@ -74,6 +74,19 @@ struct GPU(Decoder):
         mut packets: List[Packet],
         workers: Int,
     ) raises:
+        var dst = self.ctx.enqueue_create_buffer[DType.uint8](
+            len(frames) * size_of[Packet]()
+        )
+        self.decode_into(data, frames, dst)
+        self.ctx.enqueue_copy(packets.unsafe_ptr().unsafe_bitcast[UInt8](), dst)
+        self.ctx.synchronize()
+
+    def decode_into(
+        self,
+        data: ImmPointer[UInt8, _],
+        frames: List[Frame],
+        dst: DeviceBuffer[DType.uint8],
+    ) raises:
         comptime assert size_of[Packet]() == 64 and size_of[Frame]() == 16
         comptime threads = WARP_SIZE * 4
         var n = len(frames)
@@ -83,9 +96,6 @@ struct GPU(Decoder):
         )
         var index = self.ctx.enqueue_create_buffer[DType.uint8](
             n * size_of[Frame]()
-        )
-        var dst = self.ctx.enqueue_create_buffer[DType.uint8](
-            n * size_of[Packet]()
         )
         self.ctx.enqueue_copy(raw, data)
         # SAFETY: sizes above match the initialized frame prefix and the
@@ -101,5 +111,30 @@ struct GPU(Decoder):
             grid_dim=ceildiv(n, threads),
             block_dim=threads,
         )
-        self.ctx.enqueue_copy(packets.unsafe_ptr().unsafe_bitcast[UInt8](), dst)
+
+    def stage(
+        self,
+        data: ImmPointer[UInt8, _],
+        frames: List[Frame],
+        dst: DeviceBuffer[DType.uint8],
+        mut staging: List[Packet],
+        workers: Int,
+    ) raises -> Int:
+        var n = len(frames)
+        var last = frames[n - 1]
+        var raw_size = Int(last.offset) + Int(last.length)
+        # When payload bytes dominate, have host workers gather just the
+        # 64-byte metadata. Keep raw decode on device for short frames.
+        if raw_size > 3 * n * size_of[Packet]() and workers > 1:
+            # SAFETY: CPU.run initializes the whole prefix in disjoint tiles
+            # and Packet has no owning fields. Keep it alive through sync.
+            staging.resize(unsafe_uninit_length=n)
+            CPU().run(data, frames, staging, workers)
+            self.ctx.enqueue_copy(
+                dst, staging.unsafe_ptr().unsafe_bitcast[UInt8]()
+            )
+            self.ctx.synchronize()
+            return n
+        self.decode_into(data, frames, dst)
         self.ctx.synchronize()
+        return 0

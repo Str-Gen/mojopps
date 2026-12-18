@@ -2,10 +2,10 @@
 
 from std.builtin.globals import global_constant
 from std.pathlib import Path
-from std.sys import argv, num_physical_cores, stderr
+from std.sys import argv, num_physical_cores, stderr, size_of
 from std.time import perf_counter
 from backend import CPU, GPU, Decoder, GPU_ENABLED, LANES
-from capture import Reader, Frame
+from capture import Reader, Frame, Tick
 from mapping import Mapping
 from packet import Packet
 from schema import BASIC, CIDDS, RUSTIFLOW, NAMES, header
@@ -13,6 +13,7 @@ from session import Policy, Metrics, Totals
 from features import Detailed
 from export import Projection
 from table import Table
+from device import aggregate
 
 comptime HELP = """mojopps [options] [pcap] FILE
   --backend cpu|gpu              Default cpu
@@ -46,7 +47,7 @@ struct Options(Movable):
         self.input = ""
         self.path = "/dev/stdout"
         self.backend = "cpu"
-        self.workers = max(1, num_physical_cores())
+        self.workers = min(256, max(1, num_physical_cores()))
         self.batch = 0
         self.projection = Projection(RUSTIFLOW, False, False)
         self.names = True
@@ -131,27 +132,143 @@ struct Options(Movable):
             if a.st_ino == b.st_ino and a.st_dev == b.st_dev:
                 raise Error("Cannot export over the input capture")
         if not self.batch:
-            self.batch = 1048576 if self.backend == "gpu" else min(
+            self.batch = 524288 if self.backend == "gpu" else min(
                 524288, 8192 * self.workers
             )
 
 
-def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
-    var start = perf_counter()
-    var file = Mapping(opt.input)
+struct Report:
+    var records: Int
+    var decoded: Int
+    var rows: Int
+    var staged: Int
+    var read_time: Float64
+    var decode_time: Float64
+    var device: Bool
+
+    def __init__(out self):
+        self.records = 0
+        self.decoded = 0
+        self.rows = 0
+        self.staged = 0
+        self.read_time = 0
+        self.decode_time = 0
+        self.device = False
+
+
+def resident[
+    M: Metrics
+](
+    gpu: GPU,
+    opt: Options,
+    file: Mapping,
+    mut output: FileHandle,
+    mut report: Report,
+) raises -> Bool:
+    # Bound packed records, grouping workspace and output arena separately.
+    var (free, _) = gpu.ctx.get_memory_info()
+    var limit = min(1 << 24, min(file.size // 16 + 1, Int(free) // 512))
+    if limit < 1:
+        return False
+    comptime stride = size_of[Packet]()
+    var packed = gpu.ctx.enqueue_create_buffer[DType.uint8](stride)
     var reader = Reader(file)
-    var output = open(opt.path, "w")
-    if opt.names:
-        var names = header(opt.projection.schema, opt.projection.clean)
-        names.write("\n")
-        output.write_all(names.as_bytes())
+    var ticks = List[Tick]()
+    var frames = List[Frame](capacity=min(limit, opt.batch))
+    var staging = List[Packet]()
+    while reader.pos < file.size:
+        var base = reader.pos
+        var now = perf_counter()
+        try:
+            reader.fill(
+                file, frames, min(opt.batch, limit), opt.scan, opt.workers
+            )
+        except:
+            # Replay on the streaming path to export the valid prefix.
+            return False
+        report.read_time += perf_counter() - now
+        if report.records + len(frames) > limit:
+            return False
+        if len(frames):
+            for tick in reader.ticks:
+                ticks.append(Tick(tick.index + report.records, tick.ts))
+            now = perf_counter()
+            var needed = report.records + len(frames)
+            if needed * stride > len(packed):
+                # Estimate from validated records, grow geometrically if
+                # later records are shorter. Never trust a sampled count.
+                var estimate = file.size // max(1, reader.pos // needed)
+                var capacity = min(
+                    limit,
+                    max(
+                        needed,
+                        max(
+                            2 * len(packed) // stride, estimate + estimate // 8
+                        ),
+                    ),
+                )
+                var larger = gpu.ctx.enqueue_create_buffer[DType.uint8](
+                    capacity * stride
+                )
+                if report.records:
+                    var used = report.records * stride
+                    gpu.ctx.enqueue_copy(
+                        larger.create_sub_buffer[DType.uint8](0, used),
+                        packed.create_sub_buffer[DType.uint8](0, used),
+                    )
+                packed = larger^
+            var dst = packed.create_sub_buffer[DType.uint8](
+                report.records * size_of[Packet](),
+                len(frames) * size_of[Packet](),
+            )
+            # SAFETY: the window is validated and the copy finishes before refill.
+            report.staged += gpu.stage(
+                file.data().unsafe_offset(base),
+                frames,
+                dst,
+                staging,
+                opt.workers,
+            )
+            report.records += len(frames)
+            report.decode_time += perf_counter() - now
+        if reader.truncated:
+            break
+    if report.records:
+        report.decoded, report.rows = aggregate[M](
+            gpu.ctx,
+            packed,
+            report.records,
+            ticks,
+            reader.last,
+            opt.policy,
+            opt.projection,
+            opt.workers,
+            output,
+        )
+        if report.decoded < 0:
+            return False
+    if reader.truncated:
+        print(
+            "Warning: truncated final record at offset", reader.pos, file=stderr
+        )
+    report.device = report.records != 0
+    return True
+
+
+def stream[
+    M: Metrics, D: Decoder
+](
+    opt: Options,
+    decoder: D,
+    file: Mapping,
+    mut output: FileHandle,
+    mut report: Report,
+) raises:
+    var reader = Reader(file)
     var capacity = min(file.size // 12 + 1, opt.batch)
     var frames = List[Frame](capacity=capacity)
-    var packets = List[Packet](length=capacity, fill=Packet())
+    var packets = List[Packet]()
     var table = Table[M](opt.workers, opt.policy, opt.projection)
-    var read_time = Float64(0)
-    var decode_time = Float64(0)
-    var records = 0
     var err = String()
     while reader.pos < file.size:
         var base = reader.pos
@@ -161,51 +278,76 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
         except e:
             err = String(e)
         var split = perf_counter()
-        read_time += split - before
+        report.read_time += split - before
         if len(frames):
             # SAFETY: offsets are relative to the start of this window.
+            if len(packets) < len(frames):
+                packets.resize(unsafe_uninit_length=len(frames))
             decoder.run(
                 file.data().unsafe_offset(base), frames, packets, opt.workers
             )
-            decode_time += perf_counter() - split
-            records += len(frames)
+            report.decode_time += perf_counter() - split
+            report.records += len(frames)
             table.batch(packets, len(frames), reader.ticks)
             table.flush(output)
         if err or reader.truncated:
             break
-    var (decoded, rows) = table.close(reader.last, output)
-    output^.close()
-    var elapsed = perf_counter() - start
+    report.decoded, report.rows = table.close(reader.last, output)
     if reader.truncated:
         print(
             "Warning: truncated final record at offset", reader.pos, file=stderr
         )
+    if err:
+        raise Error(String(err, " near offset ", reader.pos))
+
+
+def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
+    var start = perf_counter()
+    var file = Mapping(opt.input)
+    var output = open(opt.path, "w")
+    if opt.names:
+        var names = header(opt.projection.schema, opt.projection.clean)
+        names.write("\n")
+        output.write_all(names.as_bytes())
+    var report = Report()
+    comptime if D == GPU:
+        if not resident[M](rebind[GPU](decoder), opt, file, output, report):
+            report = Report()
+            stream[M, D](opt, decoder, file, output, report)
+    else:
+        stream[M, D](opt, decoder, file, output, report)
+    output^.close()
+    var elapsed = perf_counter() - start
     if opt.stats:
         print(
             "backend",
             opt.backend,
+            "reducer",
+            "gpu" if report.device else "cpu",
             "workers",
             opt.workers,
             "lanes",
             LANES,
             "records",
-            records,
+            report.records,
             "packets",
-            decoded,
+            report.decoded,
             "rows",
-            rows,
+            report.rows,
             "seconds",
             elapsed,
             "Mpps",
-            Float64(decoded) / elapsed / 1e6,
+            Float64(report.decoded) / elapsed / 1e6,
             "frame_s",
-            read_time,
+            report.read_time,
             "decode_s",
-            decode_time,
+            report.decode_time,
+            "host_decoded",
+            report.staged if report.device else (
+                report.records if opt.backend == "cpu" else 0
+            ),
             file=stderr,
         )
-    if err:
-        raise Error(String(err, " near offset ", reader.pos))
 
 
 def run[D: Decoder, //](opt: Options, decoder: D) raises:
