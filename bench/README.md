@@ -33,6 +33,33 @@ and formatting. Never add these timers to the ordinary overlapping phase
 totals. The pipeline timer also includes uninstrumented setup and teardown.
 `device_init_s` is measured separately before opening the first input.
 
+## Comparing builds and runtime policies
+
+`sweep.py` rotates fresh processes, warms each variant once and writes each
+sample immediately. Use a new JSONL output path on every run. Compare
+variants of the same capture, feature set, output mode and file count.
+Check exported values separately with the differential tests. The sweep
+rejects changes to counts, host aggregation (unless `--allow-spill`) and
+idle second devices in two-device tests. The initial line records the
+exact options, executable sizes, SHA-256 digests and process affinity.
+
+```sh
+cat > build/variants.json <<'EOF'
+{
+  "single": {},
+  "mirror": {"gpus": 2},
+  "compact": {"gpus": 2, "gpu_routing": "compact"}
+}
+EOF
+python bench/sweep.py build/outsize.pcap build/variants.json \
+  --window-mib 32 --threads 32 --jsonl build/scaling.jsonl
+```
+
+Set `exe` per entry to compare different binaries. Other per-entry keys
+are `io`, `batch`, `threads`, `window_mib`, `gpu_partitions`,
+`gpu_memory_mib`, `gpus`, `gpu_routing` and `gpu_exchange`. Keep both
+devices visible in single and dual trials when comparing startup costs.
+
 ## Local results
 
 Measured 2026-12-18 on a Ryzen 9 5950X with 16 host workers and an RTX 5090
