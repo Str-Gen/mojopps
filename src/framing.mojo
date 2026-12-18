@@ -20,27 +20,51 @@ comptime THREADS = 2 * SLOTS
 comptime CHECK_CLOCK = UInt32(1 << 31)
 
 
-def inspect_segments(
+def inspect_segments[
+    repair: Bool
+](
     data: Bytes,
     offsets: Output,
+    guesses: Input,
     meta: Output,
     size: UInt32,
-    span: UInt32,
+    width: UInt32,
+    longer: UInt32,
     segments: UInt32,
     next_scan: Int64,
 ):
     var i = global_idx.x
     if i >= Int(segments):
         return
-    var pos = i * STEP
-    var stop = Int(span) if i + 1 == Int(segments) else pos + STEP
-    # SAFETY: every segment owns four metadata words. A zero count
-    # rejects the entire window before any packet can be published.
+    # Distribute the remainder across segments. Giving it all to the
+    # last lane can double that lane's work and overflow its offset slots
+    # even with ordinary minimum-sized UDP records.
+    var pos = i * Int(width) + min(i, Int(longer))
+    var stop = pos + Int(width) + Int(i < Int(longer))
+    # SAFETY: every segment owns four metadata words and a column of
+    # offsets. During repair the guesses come from a separate, immutable
+    # allocation. No lane reads another lane's writes in this kernel.
     var dst = meta.unsafe_offset(i * 4)
+    comptime if repair:
+        var guess = guesses.unsafe_offset(i * 4)
+        dst.unsafe_store[width=4](guess.unsafe_load[width=4]())
+        if not i:
+            return
+        var expected = Int(guess.unsafe_offset(-3)[])
+        if expected == Int(guess[]) or expected < pos or expected >= stop:
+            return
+        # A bad guess can break both adjacent links. Only repair the
+        # first mismatch. Never let a suspect lane rewrite its successor.
+        if i > 1 and guess.unsafe_offset(-4)[] != guess.unsafe_offset(-7)[]:
+            return
+        pos = expected
+    else:
+        if i:
+            while pos < stop and not plausible(data, pos, Int(size)):
+                pos += 1
+    # A failed scan invalidates this candidate. Only a full exact chain
+    # from offset zero can pass join_segments, even after repair.
     dst.unsafe_store[width=4](SIMD[DType.uint32, 4](0))
-    if i:
-        while pos < stop and not plausible(data, pos, Int(size)):
-            pos += 1
     var start = pos
     var count = 0
     var last = 0
@@ -153,22 +177,26 @@ def try_window(
     var start = stages.now()
     var raw = file.enqueue(base, n)
     var offsets = ctx.enqueue_create_buffer[DType.uint32](segments * SLOTS)
+    var guesses = ctx.enqueue_create_buffer[DType.uint32](segments * 4)
     var meta = ctx.enqueue_create_buffer[DType.uint32](segments * 4)
     var blocks = ceildiv(segments, THREADS)
     var roots = ctx.enqueue_create_buffer[DType.uint32](blocks * 4)
     var host = List[UInt32](unsafe_uninit_length=blocks * 4)
     start = stages.wait["index_setup"](ctx, start)
-    ctx.enqueue_function[inspect_segments](
-        raw,
-        offsets,
-        meta,
-        UInt32(n),
-        UInt32(span),
-        UInt32(segments),
-        reader.next_scan,
-        grid_dim=ceildiv(segments, THREADS),
-        block_dim=THREADS,
-    )
+    comptime for retry in range(2):
+        ctx.enqueue_function[inspect_segments[Bool(retry)]](
+            raw,
+            offsets,
+            guesses,
+            meta if retry else guesses,
+            UInt32(n),
+            UInt32(span // segments),
+            UInt32(span % segments),
+            UInt32(segments),
+            reader.next_scan,
+            grid_dim=blocks,
+            block_dim=THREADS,
+        )
     ctx.enqueue_function[join_segments](
         meta, roots, UInt32(segments), grid_dim=blocks, block_dim=THREADS
     )

@@ -154,8 +154,10 @@ The CPU grows batches when the active flow table grows. `--batch N` fixes
 the record limit and disables this adaptation.
 
 **GPU.** Dense little-endian microsecond pcap windows can be indexed on the
-accelerator. Every segment must join its predecessor exactly. Each workgroup
-verifies the links and computes its local prefix sums. The host checks a
+accelerator. A second kernel can repair an isolated bad guess by restarting
+at the preceding segment's end. It reads the original guesses from a separate
+buffer, so corrections never propagate unchecked. Every segment must join
+its predecessor exactly. Each workgroup verifies the links and computes its local prefix sums. The host checks a
 summary per workgroup and replays timestamps only for ranges that can
 trigger a scan. Ambiguous boundaries use the checked host reader. When payload
 bytes dominate, host workers can gather just the 64-byte packet metadata.

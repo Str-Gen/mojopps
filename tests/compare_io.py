@@ -103,6 +103,28 @@ def framing(exe, folder):
     frames = [frame(300 + i, proto=17, payload=b"x" * 70) for i in range(31)]
     regular = b"".join(record(i, frames[i % 31]) for i in range(8192))
     assert len(regular) == WINDOW
+    # A complete 58-byte UDP record stream once exhausted offset slots
+    # in the last segment, sending the entire middle window to the host.
+    short = [frame(1300 + i, proto=17) for i in range(31)]
+    n_short = (WINDOW + 57) // 58
+    compact = b"".join(record(i, short[i % 31]) for i in range(n_short))
+    assert len(compact) == n_short * 58
+    # Put a shifted candidate at segment 16 of a 1 MiB window with 24
+    # bytes consumed. On a 2048-byte nominal step the first 16 segments
+    # are 2052 bytes long. Parsing one byte early yields a plausible
+    # 42 * 256 byte body followed by a second candidate in UDP payload.
+    # This first candidate can never join the immediate successor.
+    shifted = bytearray(regular)
+    shifted[255 * 128:258 * 128] = (
+        record(1, frame(620, proto=17, payload=b"x" * 135))
+        + record(2, frame(621, proto=17))
+        + record(3, frame(622, proto=17, payload=b"x" * 75))
+    )
+    q = 16 * 2052
+    assert len(shifted) == WINDOW
+    assert struct.unpack_from("<II", shifted, q + 8) == (42 * 256, 42 * 256)
+    second = q + 16 + 42 * 256
+    shifted[second:second + 17] = record(5, b"z")
     # Legal record headers inside UDP data, at many unrelated alignments.
     bait = frame(441, proto=17, payload=b"x" * 6 + fake + b"!" * 14)
     decoy = b"".join(record(i, bait) for i in range(12000))
@@ -135,6 +157,8 @@ def framing(exe, folder):
     ]
     for label, middle in [
         ("dense", regular),
+        ("compact", compact),
+        ("shifted", shifted),
         ("decoys", decoy),
         ("timeout", jump),
         ("clock", clock),
@@ -143,13 +167,18 @@ def framing(exe, folder):
         ("cut", regular[:-1]),
     ]:
         tail = b"" if label == "cut" else regular
-        fixture.write_bytes(HEADER + regular + middle + tail)
+        # Match the first window's density to avoid a packet-store resize
+        # on the regular tail obscuring this framing check.
+        first = compact if label == "compact" else regular
+        fixture.write_bytes(HEADER + first + middle + tail)
         expected = run([*options, "--backend", "cpu", fixture])
         actual = run([*options, "--backend", "gpu", fixture])
         compare(expected.stdout, actual.stdout, label)
         assert ("truncated" in actual.stderr) == (label == "cut"), actual.stderr
-        if label in ("dense", "clock"):
+        if label in ("dense", "clock", "shifted"):
             assert "gpu_indexed 16384 " in actual.stderr, actual.stderr
+        if label == "compact":
+            assert f"gpu_indexed {n_short + 8192} " in actual.stderr, actual.stderr
     # Reject an invalid length or fraction without losing or duplicating the prefix.
     for frac, length in [(0, 262145), (1_000_000, 32)]:
         bad = struct.pack("<IIII", 1, frac, length, length) + bytes(32)
@@ -158,7 +187,7 @@ def framing(exe, folder):
         actual = run([*options, "--backend", "gpu", fixture], False)
         assert len(expected.stdout.splitlines()) == 32
         compare(expected.stdout, actual.stdout, (frac, length))
-    print("9 accelerator framing comparisons passed")
+    print("11 accelerator framing comparisons passed")
 
 
 def budgets(exe, folder):
