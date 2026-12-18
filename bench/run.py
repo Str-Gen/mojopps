@@ -43,6 +43,8 @@ def measure(args, backend, workers):
         cmd.extend(["--backend", backend, "--stats"])
         if backend == "gpu" and args.gpus:
             cmd.extend(["--gpus", str(args.gpus)])
+            if args.gpu_routing:
+                cmd.extend(["--gpu-routing", args.gpu_routing])
             if args.gpu_exchange:
                 cmd.extend(["--gpu-exchange", args.gpu_exchange])
         for flag in ("io", "batch", "window_mib", "gpu_partitions", "gpu_memory_mib"):
@@ -76,7 +78,7 @@ def measure(args, backend, workers):
     for key in ("seconds", "frame_s", "decode_s", "Mpps"):
         row[key] = float(row[key])
     # Historical binaries do not emit the per-device counters.
-    for key in ("gpu0_packets", "gpu1_packets", "host_packets", "peer_bytes", "staged_exchange_bytes"):
+    for key in ("gpu0_packets", "gpu1_packets", "gpu_compacted", "host_packets", "peer_bytes", "staged_exchange_bytes"):
         if key in row:
             row[key] = int(row[key])
     for key in ("exchange_s", "group_s", "publish_s"):
@@ -97,6 +99,8 @@ def bench(args):
         raise ValueError("Select each backend once")
     if args.gpus and "gpu" not in targets:
         raise ValueError("--gpus needs a GPU benchmark")
+    if args.gpu_routing and args.gpus != 2:
+        raise ValueError("--gpu-routing requires --gpus 2")
     if args.gpu_exchange and args.gpus != 2:
         raise ValueError("--gpu-exchange requires --gpus 2")
     if args.require_gpu and "gpu" not in targets:
@@ -163,6 +167,7 @@ def bench(args):
                     "window_mib": args.window_mib,
                     "batch": args.batch,
                     "gpus": args.gpus,
+                    "gpu_routing": args.gpu_routing,
                     "gpu_exchange": args.gpu_exchange,
                     "gpu_memory_mib": args.gpu_memory_mib,
                     "gpu_partitions": args.gpu_partitions,
@@ -185,6 +190,7 @@ if __name__ == "__main__":
     cli.add_argument("--batch", type=int)
     cli.add_argument("--window-mib", type=int)
     cli.add_argument("--gpus", type=int, choices=[1, 2])
+    cli.add_argument("--gpu-routing", choices=["mirror", "compact"])
     cli.add_argument("--gpu-exchange", choices=["auto", "peer", "staged"])
     cli.add_argument("--gpu-partitions", type=int)
     cli.add_argument("--gpu-memory-mib", type=int)

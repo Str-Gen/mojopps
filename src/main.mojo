@@ -16,7 +16,7 @@ from features import Detailed
 from unsw import Unsw
 from export import Projection
 from table import Table
-from device import aggregate, per_record, workspace, DeviceStats
+from device import aggregate, per_record, workspace, DeviceStats, ReductionPlan
 from framing import try_window
 
 comptime HELP = """mojopps [options] [pcap] FILE...
@@ -29,6 +29,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --drop-contaminant-features    Use RustiFlow's clean projection
   --io auto|mmap|uring|direct|pread      File transport (default auto)
   --gpus 1|2                     Devices for resident GPU reduction (default 1)
+  --gpu-routing mirror|compact    Owner routing policy for two devices
   --gpu-exchange auto|peer|staged   Transfer policy for two devices
   --gpu-memory-mib N             Resident flow budget, excluding I/O and context
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
@@ -48,6 +49,7 @@ struct Options(Movable):
     var backend: String
     var gpus: Int
     var exchange: String
+    var compact: Bool
     var partitions: Int
     var budget: Int
     var io: String
@@ -67,6 +69,7 @@ struct Options(Movable):
         self.backend = "cpu"
         self.gpus = 1
         self.exchange = "auto"
+        self.compact = False
         self.partitions = 1
         self.budget = Int.max
         self.io = "auto"
@@ -110,6 +113,10 @@ struct Options(Movable):
                         self.gpus = Int(v)
                         if self.gpus != 1 and self.gpus != 2:
                             raise Error("Choose one or two devices")
+                    case "--gpu-routing":
+                        if v != "mirror" and v != "compact":
+                            raise Error("Choose mirror or compact for routing")
+                        self.compact = v == "compact"
                     case "--gpu-exchange":
                         if v != "auto" and v != "staged" and v != "peer":
                             raise Error(
@@ -182,6 +189,8 @@ struct Options(Movable):
             raise Error("Missing input capture")
         if self.gpus == 2 and self.backend != "gpu":
             raise Error("--gpus 2 requires --backend gpu")
+        if self.compact and self.gpus != 2:
+            raise Error("--gpu-routing compact requires --gpus 2")
         if self.exchange != "auto" and self.gpus != 2:
             raise Error("--gpu-exchange requires --gpus 2")
         if self.workers < 1 or self.workers > 256:
@@ -415,17 +424,21 @@ def resident[
             return False
         report.decoded, report.rows, report.reduced = aggregate[M](
             gpu,
+            ReductionPlan(
+                report.records,
+                report.partitions,
+                max_rows,
+                reader.last,
+                opt.policy,
+                opt.projection,
+                opt.workers,
+            ),
             packed,
-            report.records,
-            report.partitions,
-            max_rows,
             ticks,
-            reader.last,
-            opt.policy,
-            opt.projection,
-            opt.workers,
             output,
             report.device,
+            opt.compact,
+            min(budget - len(packed), Int(remaining) * 7 // 8),
         )
     if reader.truncated:
         print(
@@ -576,6 +589,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             report.reduced,
             "gpu0_packets",
             report.reduced - report.device.secondary,
+            "gpu_compacted",
+            report.device.compacted,
             "gpu1_packets",
             report.device.secondary,
             "host_packets",

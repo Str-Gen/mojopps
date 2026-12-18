@@ -12,6 +12,7 @@ from capture import Tick, Frame
 from session import Metrics, Policy
 from backend import Staging, GPU
 from exchange import Buffer
+from partition import partition
 from features import Detailed
 from group import assign, allocate_runs, scatter, restore_order, gather, MAX_RUN
 from table import Table
@@ -125,6 +126,28 @@ def workspace[
     return 0, 0
 
 
+@fieldwise_init
+struct ReductionPlan(TrivialRegisterPassable):
+    """Bounds and flow policy shared by all owners of one capture."""
+
+    var records: Int
+    var partitions: Int
+    var max_rows: Int
+    var last: Int64
+    var policy: Policy
+    var projection: Projection
+    var workers: Int
+
+
+@fieldwise_init
+struct RecordSet[events: ImmOrigin](Movable):
+    """A device allocation and the scan boundaries in its local index space."""
+
+    var packets: Buffer
+    var count: Int
+    var ticks: ImmSpan[Tick, Self.events]
+
+
 struct Runs(Movable):
     """The device owns one ordered index range per short key."""
 
@@ -145,9 +168,10 @@ struct Runs(Movable):
         n: Int,
         part: Int,
         partitions: Int,
+        slots_count: Int,
     ) raises:
         var grid = ceildiv(n, BLOCK)
-        var size = _slots(n, partitions)
+        var size = slots_count
         var slots = ctx.enqueue_create_buffer[DType.uint32](size)
         var keys = ctx.enqueue_create_buffer[DType.uint32](n)
         var ranks = ctx.enqueue_create_buffer[DType.uint32](n)
@@ -226,7 +250,7 @@ struct Runs(Movable):
         self,
         ctx: DeviceContext[],
         packets: DeviceBuffer[DType.uint8],
-        ticks: List[Tick],
+        ticks: ImmSpan[Tick, _],
         last: Int64,
         policy: Policy,
         projection: Projection,
@@ -249,12 +273,18 @@ struct Runs(Movable):
             selected.clear()
             scans.clear()
             while i < len(mask) and len(selected) < width:
-                if t < len(ticks) and ticks[t].index == i:
+                while t < len(ticks) and ticks[t].index == i:
                     scans.append(Tick(len(selected), ticks[t].ts))
                     t += 1
                 if mask[i] == 1 or (not self.packets and mask[i] == 2):
                     selected.append(UInt32(i))
                 i += 1
+            # Compaction can project multiple global events onto a single
+            # local boundary, including the end of this owner's input.
+            if i == len(mask):
+                while t < len(ticks):
+                    scans.append(Tick(len(selected), ticks[t].ts))
+                    t += 1
             var count = len(selected)
             if count:
                 var index = ctx.enqueue_create_buffer[DType.uint32](count)
@@ -292,7 +322,7 @@ struct Runs(Movable):
         self,
         ctx: DeviceContext[],
         packets: DeviceBuffer[DType.uint8],
-        ticks: List[Tick],
+        ticks: ImmSpan[Tick, _],
         last: Int64,
         max_rows: Int,
         policy: Policy,
@@ -392,26 +422,21 @@ struct Runs(Movable):
     ](
         mut self,
         ctx: DeviceContext[],
-        packets: Buffer,
-        ticks: List[Tick],
-        last: Int64,
-        max_rows: Int,
-        policy: Policy,
-        projection: Projection,
-        workers: Int,
+        data: RecordSet,
+        plan: ReductionPlan,
         mut file: Output,
     ) raises -> Int:
         var rows = 0
         if self.packets:
             var count = self.on_device[M](
                 ctx,
-                packets,
-                ticks,
-                last,
-                max_rows,
-                policy,
-                projection,
-                workers,
+                data.packets,
+                data.ticks,
+                plan.last,
+                plan.max_rows,
+                plan.policy,
+                plan.projection,
+                plan.workers,
                 file,
             )
             if count < 0:
@@ -423,13 +448,21 @@ struct Runs(Movable):
                 rows += count
         if self.spilled:
             rows += self.on_host[M](
-                ctx, packets, ticks, last, policy, projection, workers, file
+                ctx,
+                data.packets,
+                data.ticks,
+                plan.last,
+                plan.policy,
+                plan.projection,
+                plan.workers,
+                file,
             )
         return rows
 
 
 struct DeviceStats:
     var secondary: Int
+    var compacted: Int
     var peer_bytes: Int
     var staged_bytes: Int
     var exchange_time: Float64
@@ -438,6 +471,7 @@ struct DeviceStats:
 
     def __init__(out self):
         self.secondary = 0
+        self.compacted = 0
         self.peer_bytes = 0
         self.staged_bytes = 0
         self.exchange_time = 0
@@ -446,62 +480,52 @@ struct DeviceStats:
 
     def add(mut self, other: Self):
         self.secondary += other.secondary
+        self.compacted += other.compacted
         self.peer_bytes += other.peer_bytes
         self.staged_bytes += other.staged_bytes
         self.exchange_time += other.exchange_time
         self.group_time += other.group_time
         self.publish_time += other.publish_time
 
+    def exchange(mut self, size: Int, peer: Bool, start: Float64):
+        self.exchange_time += perf_counter() - start
+        if peer:
+            self.peer_bytes += size
+        else:
+            self.staged_bytes += size
 
-def aggregate[
+
+def consume[
     M: Metrics
 ](
     gpu: GPU,
-    packets: Buffer,
-    n: Int,
-    partitions: Int,
-    max_rows: Int,
-    ticks: List[Tick],
-    last: Int64,
-    policy: Policy,
-    projection: Projection,
-    workers: Int,
+    plan: ReductionPlan,
+    local: RecordSet,
+    remote: RecordSet,
     mut file: Output,
     mut stats: DeviceStats,
 ) raises -> Tuple[Int, Int, Int]:
-    # Only initialized records cross devices. Both immutable stores retain
-    # absolute frame ordinals, including invalid frames that trigger scans.
-    var replica: Optional[Buffer] = None
-    var devices = 1
-    if gpu.partner:
-        ref other = gpu.partner.value()
-        var start = perf_counter()
-        var size = n * size_of[Packet]()
-        replica = other.ctx.enqueue_create_buffer[.uint8](size)
-        other.send(
-            gpu.ctx, packets.create_sub_buffer[.uint8](0, size), replica.value()
-        )
-        stats.exchange_time += perf_counter() - start
-        if other.peer:
-            stats.peer_bytes += size
-        else:
-            stats.staged_bytes += size
-        devices = 2
     var rows = 0
     var decoded = 0
     var reduced = 0
-    debug_assert(partitions % devices == 0)
-    for part in range(0, partitions, devices):
+    var devices = 2 if gpu.partner else 1
+    debug_assert(plan.partitions % devices == 0)
+    var passes = plan.partitions // devices
+    var size = _slots(plan.records, plan.partitions)
+    for part in range(passes):
         var start = perf_counter()
-        var first = Runs(gpu.ctx, packets, n, part, partitions)
+        var first = Runs(
+            gpu.ctx, local.packets, local.count, part, plan.partitions, size
+        )
         var second: Optional[Runs] = None
         if gpu.partner:
             second = Runs(
                 gpu.partner.value().ctx,
-                replica.value(),
-                n,
-                part + 1,
-                partitions,
+                remote.packets,
+                remote.count,
+                part + passes,
+                plan.partitions,
+                size,
             )
         first.finish(gpu.ctx)
         if second:
@@ -510,34 +534,57 @@ def aggregate[
         # The writer has a single owner, including its partially filled
         # Parquet row group. Each partition publishes exactly once.
         start = perf_counter()
-        rows += first.publish[M](
-            gpu.ctx,
-            packets,
-            ticks,
-            last,
-            max_rows,
-            policy,
-            projection,
-            workers,
-            file,
-        )
+        rows += first.publish[M](gpu.ctx, local, plan, file)
         decoded += first.packets + first.spilled
         reduced += first.packets
         if second:
             ref runs = second.value()
-            rows += runs.publish[M](
-                gpu.partner.value().ctx,
-                replica.value(),
-                ticks,
-                last,
-                max_rows,
-                policy,
-                projection,
-                workers,
-                file,
-            )
+            rows += runs.publish[M](gpu.partner.value().ctx, remote, plan, file)
             decoded += runs.packets + runs.spilled
             reduced += runs.packets
             stats.secondary += runs.packets
         stats.publish_time += perf_counter() - start
     return decoded, rows, reduced
+
+
+def aggregate[
+    M: Metrics
+](
+    gpu: GPU,
+    plan: ReductionPlan,
+    packets: Buffer,
+    ticks: List[Tick],
+    mut file: Output,
+    mut stats: DeviceStats,
+    compact: Bool,
+    available: Int,
+) raises -> Tuple[Int, Int, Int]:
+    var n = plan.records
+    var all = RecordSet(packets.copy(), n, Span(ticks))
+    if not gpu.partner:
+        return consume[M](gpu, plan, all, all, file, stats)
+    ref other = gpu.partner.value()
+    var start = perf_counter()
+    if compact:
+        var split = partition(gpu.ctx, other, packets, n, ticks, available)
+        if split:
+            ref owners = split.value()
+            var size = len(owners.other)
+            var remote = size // size_of[Packet]()
+            stats.compacted += n
+            stats.exchange(size, other.peer, start)
+            var a = RecordSet(
+                packets.copy(), n - remote, Span(owners.first_ticks)
+            )
+            var b = RecordSet(
+                owners.other.copy(), remote, Span(owners.second_ticks)
+            )
+            return consume[M](gpu, plan, a, b, file, stats)
+    # Mirror only initialized records. Both immutable stores retain absolute
+    # ordinals, including invalid frames that trigger capture-wide scans.
+    var size = n * size_of[Packet]()
+    var replica = other.ctx.enqueue_create_buffer[.uint8](size)
+    other.send(gpu.ctx, packets.create_sub_buffer[.uint8](0, size), replica)
+    stats.exchange(size, other.peer, start)
+    var b = RecordSet(replica^, n, Span(ticks))
+    return consume[M](gpu, plan, all, b, file, stats)

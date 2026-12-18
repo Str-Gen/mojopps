@@ -108,6 +108,7 @@ while the batch and partition counts report maxima.
 | `gpu_packets` | Decoded packets whose flow updates ran on the GPU |
 | `reducer` | Where flow aggregation ran, reported as `cpu`, `gpu` or `mixed` |
 | `gpu0_packets`, `gpu1_packets`, `host_packets` | Packets reduced by each device and the host |
+| `gpu_compacted` | Input records split into two stable owner sequences |
 | `peer_bytes`, `staged_exchange_bytes` | Logical payload by inter-device transport |
 | `exchange_s`, `group_s`, `publish_s` | Wall time in exchange, grouping through count retrieval, and reduction through publication |
 | `gpu_partitions` | Disjoint key passes over the device packet buffer, zero on streaming inputs |
@@ -149,12 +150,18 @@ packet store cannot fit, processing switches to windowed GPU decode and a
 streaming CPU table. CPU memory usage still depends on the active flows.
 
 **Two devices.** Use `--backend gpu --gpus 2` to distribute a resident
-capture. The first device decodes the input. The second receives a copy
-of the initialized packet records. Both use the same frame ordinals and
-expiration events. Each bidirectional key belongs to a single hash pass
-and a single device. The devices group concurrently and take turns
-publishing to the shared writer. Exchange has a cost, particularly on
-small inputs. The default remains one GPU.
+capture. The first device decodes the input. Each bidirectional key
+belongs to one hash pass and one device. The devices group concurrently
+and take turns publishing to the shared writer. The default is one GPU.
+
+- `--gpu-routing mirror` (default) copies all initialized records to
+  the second device. Both use the same ordinals and scan events.
+- `--gpu-routing compact` uses hierarchical prefix sums to pack records
+  in capture order. It sends only records owned by the second device.
+  Both owners see every expiration scan, including scans after their
+  last packet. With one nonempty partition or insufficient scratch it
+  uses the mirror path. Check `gpu_compacted` and the transfer counters.
+  Compaction reduces transfer bytes but adds passes over the packet store.
 
 `--gpu-exchange auto` tries peer access and falls back to bounded host
 staging. Use `peer` to require both directions or `staged` to exercise

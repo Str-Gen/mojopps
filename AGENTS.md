@@ -35,6 +35,9 @@ the checked-out dependencies match the pinned commits.
   With `--gpus 2` it also requires work on both devices. Validate exchange
   policies in `src/exchange.mojo` with the [native probes](bench/hardware.md).
   Run the differential scripts with `--backends gpu --gpus 2` on a pair.
+  Add `--gpu-routing compact` for the stable split in `partition.mojo`.
+  Run `python tests/compare_multi.py` for repeated and trailing scans,
+  collisions and host spill on both peer-capable and staged paths.
 
 ## Quick checks
 
