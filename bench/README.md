@@ -79,8 +79,10 @@ python bench/run.py build/large.pcap --backends gpu --require-gpu \
   --gpu-memory-mib 6200 --gpu-stripes 2 --threads 16 --io mmap
 ```
 
-The driver requires successful host routing on every input when stripes
-are requested. `--require-gpu` additionally rejects spill. Include counting
+Add `--gpu-decode device --io pread` in place of `--io mmap` to test
+device compaction and optionally `--gpus 2 --gpu-exchange peer` for two
+devices. The driver requires successful routing on every input when
+stripes are requested. `--require-gpu` additionally rejects spill. Include counting
 and repeated scans in elapsed time, use the unique record count for
 throughput, and report `route_visits` for the extra work. Check cache
 behavior separately before using this path on a storage device.

@@ -1,11 +1,12 @@
-"""Stable host partitioning for captures exceeding resident record limits."""
+"""Stable partitioning for captures exceeding resident record limits."""
 
 from std.math import ceildiv
 from std.sys import size_of
 from std.time import perf_counter
 from max.algorithm import parallelize
 from max.gpu.host import DeviceContext
-from backend import CPU, Staging
+from backend import CPU, GPU, Staging
+from device import DeviceStats
 from capture import Frame, Reader, Tick
 from exchange import Buffer
 from flywheel import FileWindows
@@ -57,12 +58,8 @@ struct Owner(Movable):
             self.used += count
 
 
-struct Router(Movable):
-    """Keep only one host batch, per-worker counts and the global histogram.
-
-    First count each hash range. Later scans gather only complete keys in
-    the current range pair. Every scan still sees every expiration event.
-    """
+struct Census(Movable):
+    """Exact counts for planning and the invariants checked after each pass."""
 
     var counts: List[Int]
     var records: Int
@@ -74,10 +71,87 @@ struct Router(Movable):
     var visits: Int
     var frame_s: Float64
     var decode_s: Float64
+    var indexed: Int
+    var stats: DeviceStats
+
+    def __init__(out self, buckets: Int, profile: Bool):
+        self.counts = List[Int](length=buckets, fill=0)
+        self.records = 0
+        self.events = 0
+        self.last = 0
+        self.end = 0
+        self.truncated = False
+        self.maximum = 0
+        self.visits = 0
+        self.frame_s = 0
+        self.decode_s = 0
+        self.indexed = 0
+        self.stats = DeviceStats()
+        self.stats.stages.enabled = profile
+
+    def verify(
+        self, reader: Reader, seen: Int, events: Int, left: Owner, right: Owner
+    ) raises:
+        if (
+            seen != self.records
+            or events != self.events
+            or left.used != left.capacity
+            or right.used != right.capacity
+            or reader.last != self.last
+            or reader.pos != self.end
+            or reader.truncated != self.truncated
+        ):
+            raise Error("Capture changed between routing passes")
+
+
+trait Distributor(Deinitable, Movable):
+    """Count first. A successful replay must deliver complete ordered keys."""
+
+    comptime ON_HOST: Bool
+
+    def scratch(self) -> Int:
+        ...
+
+    def count(
+        mut self, gpu: GPU, mut file: FileWindows, mut log: Census
+    ) raises:
+        ...
+
+    def route(
+        mut self,
+        gpu: GPU,
+        mut file: FileWindows,
+        mut log: Census,
+        a: Int,
+        b: Int,
+        mut left: Owner,
+        mut right: Owner,
+    ) raises:
+        ...
+
+
+@inline(.always)
+def bucket(p: Packet, size: UInt32) -> UInt32:
+    """Invalid frames advance the clock but never belong to a key range."""
+    if p.kind:
+        return UInt32((UInt64(p.fingerprint()) * UInt64(size)) >> 32)
+    return size
+
+
+struct Router(Distributor):
+    """Keep only one host batch, per-worker counts and the global histogram.
+
+    First count each hash range. Later scans gather only complete keys in
+    the current range pair. Every scan still sees every expiration event.
+    """
+
+    comptime ON_HOST = True
+
     var _frames: List[Frame]
     var _packets: List[Packet]
     var _buckets: List[UInt16]
     var _hist: List[Int]
+    var _size: Int
     var _pitch: Int
     var _workers: Int
     var _batch: Int
@@ -92,16 +166,6 @@ struct Router(Movable):
         interval: Int64,
         wire: Bool,
     ):
-        self.counts = List[Int](length=buckets, fill=0)
-        self.records = 0
-        self.events = 0
-        self.last = 0
-        self.end = 0
-        self.truncated = False
-        self.maximum = 0
-        self.visits = 0
-        self.frame_s = 0
-        self.decode_s = 0
         self._batch = batch
         self._workers = workers
         self._interval = interval
@@ -109,28 +173,32 @@ struct Router(Movable):
         self._frames = List[Frame](capacity=batch)
         self._packets = List[Packet](unsafe_uninit_length=batch)
         self._buckets = List[UInt16](unsafe_uninit_length=batch)
+        self._size = buckets
         self._pitch = max(16, buckets)
         self._hist = List[Int](length=self._pitch * workers, fill=0)
 
+    def scratch(self) -> Int:
+        return 0
+
     def _read(
-        mut self, mut file: FileWindows, mut reader: Reader
+        mut self, mut file: FileWindows, mut reader: Reader, mut log: Census
     ) raises -> Int:
         var start = perf_counter()
         var base = reader.pos
         reader.fill(
             file, self._frames, self._batch, self._interval, self._workers
         )
-        self.frame_s += perf_counter() - start
+        log.frame_s += perf_counter() - start
         var n = len(self._frames)
         if not n:
             return 0
-        self.maximum = max(n, self.maximum)
-        self.visits += n
+        log.maximum = max(n, log.maximum)
+        log.visits += n
         start = perf_counter()
         CPU().run[False](file, base, self._frames, self._packets, self._workers)
         var lanes = min(self._workers, ceildiv(n, 2048))
         var pitch = self._pitch
-        var size = len(self.counts)
+        var size = self._size
         var hist = self._hist.unsafe_ptr()
         var packets = self._packets.unsafe_ptr()
         var ids = self._buckets.unsafe_ptr()
@@ -143,34 +211,35 @@ struct Router(Movable):
                 row.unsafe_offset(b)[] = 0
             for i in range(w * n // lanes, (w + 1) * n // lanes):
                 var p = packets.unsafe_offset(i)[]
-                var b = size
-                if p.kind:
-                    b = Int((UInt64(p.fingerprint()) * UInt64(size)) >> 32)
+                var b = Int(bucket(p, UInt32(size)))
+                if b < size:
                     row.unsafe_offset(b)[] += 1
                 ids.unsafe_offset(i)[] = UInt16(b)
 
         parallelize(classify, lanes, lanes)
-        self.decode_s += perf_counter() - start
+        log.decode_s += perf_counter() - start
         return lanes
 
-    def count(mut self, mut file: FileWindows) raises:
+    def count(
+        mut self, gpu: GPU, mut file: FileWindows, mut log: Census
+    ) raises:
         var reader = Reader(file, self._wire)
         while reader.pos < file.size:
-            var lanes = self._read(file, reader)
+            var lanes = self._read(file, reader, log)
             for w in range(lanes):
-                for b in range(len(self.counts)):
-                    self.counts[b] += self._hist[w * self._pitch + b]
-            self.records += len(self._frames)
-            self.events += len(reader.ticks)
+                for b in range(self._size):
+                    log.counts[b] += self._hist[w * self._pitch + b]
+            log.records += len(self._frames)
+            log.events += len(reader.ticks)
             if reader.truncated:
                 break
-        self.last = reader.last
-        self.truncated = reader.truncated
-        self.end = reader.pos
+        log.last = reader.last
+        log.truncated = reader.truncated
+        log.end = reader.pos
 
     def _prefix(mut self, lanes: Int, bucket: Int) -> Int:
         var count = 0
-        if bucket < len(self.counts):
+        if bucket < self._size:
             for w in range(lanes):
                 var i = w * self._pitch + bucket
                 var n = self._hist[i]
@@ -196,7 +265,7 @@ struct Router(Movable):
         var ids = self._buckets.unsafe_ptr()
         var start = self._hist.unsafe_ptr()
         var pitch = self._pitch
-        var dual = b < len(self.counts)
+        var dual = b < self._size
 
         def pack(w: Int) {imm}:
             # SAFETY: prefix sums reserve disjoint ranges sorted by lane.
@@ -205,11 +274,11 @@ struct Router(Movable):
             var i = start.unsafe_offset(w * pitch + a)[]
             var j = start.unsafe_offset(w * pitch + b)[] if dual else 0
             for k in range(w * n // lanes, (w + 1) * n // lanes):
-                var bucket = Int(ids.unsafe_offset(k)[])
-                if bucket == a:
+                var slot = Int(ids.unsafe_offset(k)[])
+                if slot == a:
                     out0.unsafe_offset(i).unsafe_write(src.unsafe_offset(k)[])
                     i += 1
-                elif dual and bucket == b:
+                elif dual and slot == b:
                     out1.unsafe_offset(j).unsafe_write(src.unsafe_offset(k)[])
                     j += 1
 
@@ -224,9 +293,9 @@ struct Router(Movable):
             var k = 0
             for t in ticks:
                 while k < t.index:
-                    var bucket = Int(self._buckets[k])
-                    i += Int(bucket == a)
-                    j += Int(dual and bucket == b)
+                    var slot = Int(self._buckets[k])
+                    i += Int(slot == a)
+                    j += Int(dual and slot == b)
                     k += 1
                 if left.capacity:
                     left.ticks.append(Tick(i, t.ts))
@@ -244,7 +313,9 @@ struct Router(Movable):
 
     def route(
         mut self,
+        gpu: GPU,
         mut file: FileWindows,
+        mut log: Census,
         a: Int,
         b: Int,
         mut left: Owner,
@@ -254,24 +325,15 @@ struct Router(Movable):
         var seen = 0
         var events = 0
         while reader.pos < file.size:
-            var lanes = self._read(file, reader)
+            var lanes = self._read(file, reader, log)
             seen += len(self._frames)
             events += len(reader.ticks)
-            if events > self.events:
+            if events > log.events:
                 raise Error("Capture changed between routing passes")
             if lanes:
                 var start = perf_counter()
                 self._send(lanes, reader.ticks, a, b, left, right)
-                self.decode_s += perf_counter() - start
+                log.decode_s += perf_counter() - start
             if reader.truncated:
                 break
-        if (
-            seen != self.records
-            or events != self.events
-            or left.used != left.capacity
-            or right.used != right.capacity
-            or reader.last != self.last
-            or reader.pos != self.end
-            or reader.truncated != self.truncated
-        ):
-            raise Error("Capture changed between routing passes")
+        log.verify(reader, seen, events, left, right)

@@ -187,27 +187,38 @@ streaming CPU table. CPU memory usage still depends on the active flows.
 
 **Bounded GPU aggregation.** For a stable, seekable file that exceeds
 the packet store, try `--backend gpu --gpu-stripes N` (1 to 128). Each of
-one or two GPUs takes up to N complete hash ranges, one at a time. The
-host first decodes and counts them, then rereads the file for each
-nonempty round, uploading just the selected packets. A stripe retains
-capture order and sees all expiration scans. `--gpu-partitions` can still
-split the grouping work *within* a stripe. The two options control
-different allocations.
+one or two GPUs takes up to N complete hash ranges, one at a time. A
+counting pass finds the largest range before any output is published.
+Each nonempty round then rereads the file. A stripe retains capture order
+and sees all expiration scans. `--gpu-partitions` can still split the
+grouping work *within* a stripe. The two options control different
+allocations.
 
-This trades CPU time and repeated reads for a smaller device working set.
-Use memory-backed or local inputs where possible. Auto I/O selects mmap.
-The host needs batch storage, the scan history and space for spilled
-flows. The largest stripe and all scans must fit. If preflight fails, the
-ordinary windowed reader handles the file from the beginning with a
-streaming CPU table. Heavy keys and collision spill follow the usual rules.
-Stripes use host decoding and do not support UNSW, `--gpu-decode device`,
-compact or split routing, or explicit peer/staged exchange.
+- With `--gpu-decode auto` or `host`, the CPU counts and distributes the
+  packets. Auto I/O selects mmap. Both devices receive only their own
+  packets from the host.
+- With `--gpu-decode device`, the first GPU decodes and selects records.
+  Stable block ranks give each retained packet its position. The host
+  computes block offsets and projects scan events. A second GPU receives
+  only its compacted packets via the selected `--gpu-exchange` path.
+  Both GPUs reduce their own keys. Prefer a windowed input such as pread
+  for parallel device framing.
+
+This trades repeated reads for a smaller device working set. Prefer
+memory-backed or local inputs. The host needs batch storage, the scan
+history and space for spilled flows. The largest stripe, scratch buffers
+and all scans must fit. When preflight fails, the ordinary windowed
+reader handles the file from the beginning with a streaming CPU table.
+Heavy keys and collision spill follow the usual rules. Stripes do not
+support UNSW or compact/split routing. Explicit peer or staged exchange
+requires two GPUs and device decoding.
 
 In `--stats`, check `routed_files` against `files`. `gpu_stripes` gives the
 configured count for successful files (zero if none). `route_visits` includes
-the counting pass and all rereads of those files. `records` and
-`host_decoded` count each input record once. Check `gpu_packets` and
-`host_packets` separately to see where aggregation happened.
+the counting pass and all rereads of those files. `records` and the decode
+counters count each input record once. `gpu_indexed` describes device framing
+during the counting pass. Check `gpu_packets` and `host_packets` separately
+to see where aggregation happened.
 
 **Two devices.** Use `--backend gpu --gpus 2` to distribute a resident
 capture. Each bidirectional key

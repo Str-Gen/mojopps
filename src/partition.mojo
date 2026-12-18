@@ -97,6 +97,22 @@ def _scatter(
             j
         ) - rank
 
+    scatter_records[False](data, out0, out1, base, n, route)
+
+
+@inline(.always)
+def scatter_records[
+    filtered: Bool
+](
+    data: Bytes,
+    out0: MutableBytes,
+    out1: MutableBytes,
+    base: UInt32,
+    n: UInt32,
+    route: UInt32,
+):
+    """Call from every lane, including padding. A filter may drop records."""
+    var j = global_idx.x
     # Cooperate on one packet at a time in aligned vector pieces. In
     # particular, avoid issuing a separate peer store for every field.
     comptime vector = 4 * size_of[UInt32]()
@@ -108,7 +124,7 @@ def _scatter(
         var from_lane = lane // lanes + group * (WARP_SIZE // lanes)
         var record = j - lane + from_lane
         var position = warp.shuffle_idx(route, UInt32(from_lane))
-        if record < Int(n):
+        if record < Int(n) and (not filtered or position != UInt32.max):
             var index = Int(position & 0x7FFFFFFF)
             var target = out1 if position >> 31 else out0
             var src = data.unsafe_offset(

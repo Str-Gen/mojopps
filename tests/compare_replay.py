@@ -15,6 +15,7 @@ def verify(args, folder):
     fixture = folder / "test.pcap"
     csv = folder / "reference.csv"
     command = [args.exe, "--backend", "gpu", "--gpus", str(args.gpus), "--stats"]
+    command.extend(["--gpu-decode", args.gpu_decode, "--gpu-exchange", args.gpu_exchange])
     flags = [
         "-f", "rustiflow", "--expiration-check-interval", "0",
         "--active-timeout", "10", "--idle-timeout", "5", "--early-export", "2",
@@ -35,8 +36,20 @@ def verify(args, folder):
             stats = counters(p)
             compare(csv.read_text(), p.stdout, (idx, passes, workers))
             assert int(stats["gpu_stripes"]) == passes, stats
-            assert stats["records"] == stats["host_decoded"], stats
-            assert stats["peer_bytes"] == stats["staged_exchange_bytes"] == "0", stats
+            if args.gpu_decode == "device":
+                assert stats["host_decoded"] == stats["gpu1_decoded"] == "0", stats
+                assert stats["records"] == stats["gpu0_decoded"], stats
+                if args.gpus == 2:
+                    peer, staged = int(stats["peer_bytes"]), int(stats["staged_exchange_bytes"])
+                    assert not (peer and staged), stats
+                    assert peer + staged >= 64 * int(stats["gpu1_packets"]), stats
+                    if args.gpu_exchange == "peer":
+                        assert not staged, stats
+                    if args.gpu_exchange == "staged":
+                        assert not peer, stats
+            else:
+                assert stats["records"] == stats["host_decoded"], stats
+                assert stats["peer_bytes"] == stats["staged_exchange_bytes"] == "0", stats
             assert int(stats["records"]) * 2 <= int(stats["route_visits"]), stats
             assert int(stats["gpu_packets"]) + int(stats["host_packets"]) == int(stats["packets"])
             if idx in (1, 2):
@@ -109,6 +122,8 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--exe", type=Path, default=ROOT / "build/mojopps")
     cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
+    cli.add_argument("--gpu-decode", choices=["auto", "host", "device"], default="auto")
+    cli.add_argument("--gpu-exchange", choices=["auto", "staged", "peer"], default="auto")
     cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
     with tempfile.TemporaryDirectory() as tmp:
         verify(cli.parse_args(), Path(tmp))

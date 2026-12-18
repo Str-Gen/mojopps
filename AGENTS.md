@@ -50,6 +50,11 @@ the checked-out dependencies match the pinned commits.
   the largest owner before emitting anything. Keep the histograms and
   scatter in the same worker order, project every clock event, and keep
   sketch rank bits independent of the bits that choose an owner.
+  Repeat with `--gpu-decode device` to check `device_replay.mojo` and
+  both `--gpu-exchange peer` and `--gpu-exchange staged` on a pair.
+  Both implementations obey the same `Distributor` contract. The device
+  path must validate capacities before scattering, flush partial counters
+  before overflow and fence transfers before reusing batch scratch.
 
 ## Quick checks
 

@@ -36,7 +36,8 @@ from device import (
 )
 from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
 from partition import prepare, distribute
-from replay import Owner, Router
+from replay import Owner, Router, Census, Distributor
+from device_replay import DeviceRouter
 
 comptime HELP = """mojopps [options] [pcap] FILE...
   Multiple captures share one output header and close flows at each file boundary.
@@ -53,7 +54,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --gpu-routing mirror|compact|split   Owner routing policy for two devices
   --gpu-exchange auto|peer|staged   Transfer policy for two devices
   --gpu-memory-mib N             Resident flow budget, excluding I/O and context
-  --gpu-stripes N                Route keys on host in N bounded passes per device
+  --gpu-stripes N                Route keys in N bounded passes per device
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
   --window-mib N                 Staging window size, default 8 MiB
   --threads N                    Host workers (default physical cores)
@@ -244,13 +245,12 @@ struct Options(Movable):
             raise Error("--gpus 2 requires --backend gpu")
         if self.stripes and (
             self.backend != "gpu"
-            or self.decoder.device
             or self.compact
-            or self.exchange != "auto"
+            or (not self.decoder.device and self.exchange != "auto")
             or self.projection.schema == UNSW
         ):
             raise Error(
-                "GPU stripes require host routing and a supported GPU schema"
+                "Incompatible GPU stripe policy or unsupported GPU schema"
             )
         if self.compact and self.gpus != 2:
             raise Error("Split and compact routing require --gpus 2")
@@ -484,9 +484,10 @@ def parallel_capture[
 
 
 def replay_capture[
-    M: Metrics
+    R: Distributor, //, M: Metrics
 ](
     gpu: GPU,
+    var source: R,
     opt: Options,
     mut file: FileWindows,
     mut output: Output,
@@ -497,11 +498,11 @@ def replay_capture[
     """Preflight complete keys before any stripe may publish a result."""
     comptime stride = size_of[Packet]()
     var batch = min(opt.batch, file.size // 12 + 1)
-    var router = Router(
-        opt.stripes * opt.gpus, batch, opt.workers, opt.scan, opt.use_wire
-    )
+    var router = Census(opt.stripes * opt.gpus, opt.profile)
+    comptime if not R.ON_HOST:
+        batch = 0
     try:
-        router.count(file)
+        source.count(gpu, file, router)
     except:
         # The streaming reader handles the original error and valid prefix.
         return False
@@ -514,6 +515,8 @@ def replay_capture[
     # Reserve for the largest individual stripe even under complete skew.
     # An idle peer gets a single invalid record for the uniform launch.
     var spare = stride if opt.gpus == 1 else 0
+    if peak * stride + spare + source.scratch() > budget:
+        return False
     var (safe, _) = workspace[M](
         peak,
         min(1 << 30, peak * opt.gpus),
@@ -537,7 +540,7 @@ def replay_capture[
             continue
         var left = Owner(gpu.ctx, n0, batch, router.events)
         var right = Owner(other, n1, batch, router.events)
-        router.route(file, a, b, left, right)
+        source.route(gpu, file, router, a, b, left, right)
         var n = max(n0, n1)
         var space = budget - n * stride - spare
         var start = report.device.stages.now()
@@ -596,7 +599,10 @@ def replay_capture[
     report.visits = router.visits
     report.largest_batch = router.maximum
     report.records = router.records
-    report.staged = router.records
+    comptime if R.ON_HOST:
+        report.staged = router.records
+    report.indexed = router.indexed
+    report.device.add(router.stats)
     report.read_time = router.frame_s
     report.decode_time = router.decode_s
     if router.truncated:
@@ -643,7 +649,20 @@ def resident[
     if limit < 1:
         return False
     if opt.stripes:
-        return replay_capture[M](gpu, opt, file, output, report, budget, limit)
+        var batch = min(opt.batch, file.size // 12 + 1)
+        if opt.decoder.device:
+            var device = DeviceRouter(
+                batch, opt.workers, opt.scan, opt.use_wire, budget
+            )
+            return replay_capture[M](
+                gpu, device^, opt, file, output, report, budget, limit
+            )
+        var host = Router(
+            opt.stripes * opt.gpus, batch, opt.workers, opt.scan, opt.use_wire
+        )
+        return replay_capture[M](
+            gpu, host^, opt, file, output, report, budget, limit
+        )
     if (
         opt.split
         and opt.workers >= 2
@@ -800,7 +819,7 @@ def open_capture[
     # Avoid a second host copy on CPU. For accelerators Flywheel chooses
     # the transport when we attach the context.
     var mode = opt.io.copy()
-    if opt.stripes and mode == "auto":
+    if opt.stripes and not opt.decoder.device and mode == "auto":
         mode = "mmap"
     comptime if D == CPU:
         if mode == "auto":

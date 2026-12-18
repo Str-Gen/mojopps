@@ -99,15 +99,20 @@ def measure(args, backend, workers):
     if row.get("length_source", "captured") != getattr(args, "length_source", "captured"):
         raise RuntimeError("Unexpected packet length policy")
     if backend == "gpu":
+        policy = getattr(args, "gpu_decode", None)
         if args.gpu_stripes and (
             row.get("gpu_stripes") != args.gpu_stripes
             or row.get("routed_files") != row["files"]
-            or row["host_decoded"] != row["records"]
             or row["route_visits"] < row["records"]
-            or row["peer_bytes"] or row["staged_exchange_bytes"]
+            or (policy != "device" and (
+                row["host_decoded"] != row["records"]
+                or row["peer_bytes"] or row["staged_exchange_bytes"]
+            ))
+            or (policy == "device" and row["gpu0_decoded"] != row["records"])
+            or (args.gpu_exchange == "peer" and row["staged_exchange_bytes"])
+            or (args.gpu_exchange == "staged" and row["peer_bytes"])
         ):
-            raise RuntimeError("Host routing did not complete as requested")
-        policy = getattr(args, "gpu_decode", None)
+            raise RuntimeError("Bounded routing did not complete as requested")
         if policy == "device" and row["host_decoded"]:
             raise RuntimeError("Host decoder used despite device selection")
         if policy == "host" and row["host_decoded"] != row["records"]:

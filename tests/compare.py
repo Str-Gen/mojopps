@@ -249,6 +249,8 @@ def run(cmd, ok=True):
 
 def program(args, backend, schema=None):
     cmd = [args.exe, "--backend", backend]
+    if backend == "gpu" and args.gpu_decode:
+        cmd.extend(["--gpu-decode", args.gpu_decode])
     if backend == "gpu" and args.gpu_stripes and schema != "unsw-nb15":
         cmd.extend(["--gpu-stripes", str(args.gpu_stripes)])
     if backend == "gpu" and args.gpus == 2:
@@ -259,6 +261,7 @@ def program(args, backend, schema=None):
 
 
 def device_options(cli):
+    cli.add_argument("--gpu-decode", choices=["auto", "host", "device"])
     cli.add_argument("--gpu-stripes", type=int)
     cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
     cli.add_argument("--gpu-routing", choices=["mirror", "compact", "split"])
@@ -426,7 +429,9 @@ def check(args, folder):
         ["--gpus", "2"],
         ["--backend", "gpu", "--gpu-stripes", "0"],
         ["--backend", "gpu", "--gpu-stripes", "129"],
-        ["--backend", "gpu", "--gpu-stripes", "2", "--gpu-decode", "device"],
+        ["--backend", "gpu", "--gpu-stripes", "2", "--gpus", "2", "--gpu-routing", "split"],
+        ["--backend", "gpu", "--gpu-stripes", "2", "--gpus", "2", "--gpu-routing", "compact"],
+        ["--backend", "gpu", "--gpu-stripes", "2", "--gpus", "2", "--gpu-exchange", "peer"],
         ["--backend", "gpu", "--gpu-stripes", "2", "-f", "unsw-nb15"],
         ["--backend", "gpu", "--gpus", "0"],
         ["--backend", "gpu", "--gpus", "3"],
