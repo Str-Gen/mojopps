@@ -2,15 +2,13 @@
 
 from parquet import Output, RowBuffer
 
-from std.builtin.globals import global_constant
-from std.pathlib import Path
-from std.sys import argv, num_physical_cores, stderr, size_of
+from options import HELP, Options, Report
+from std.sys import argv, stderr, size_of
 from std.time import perf_counter
 from backend import (
     CPU,
     GPU,
     Decoder,
-    DecodePolicy,
     GPU_ENABLED,
     GPU_FP64,
     LANES,
@@ -21,17 +19,14 @@ from packet import Packet
 from schema import (
     BASIC,
     CIDDS,
-    RUSTIFLOW,
     NFSTREAM,
     CUSTOM,
     UNSW,
-    NAMES,
     header,
 )
-from session import Policy, Metrics, Totals, Flow, SHUTDOWN
+from session import Metrics, Totals, Flow, SHUTDOWN
 from features import Detailed, NFStream, ICMP
 from unsw import Unsw
-from export import Projection
 from table import Table
 from device import (
     MAX_OWNER,
@@ -40,7 +35,6 @@ from device import (
     aggregate,
     per_record,
     workspace,
-    DeviceStats,
     ReductionPlan,
     RecordSet,
     consume,
@@ -49,316 +43,6 @@ from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
 from partition import prepare, distribute
 from replay import Owner, Router, Census, Distributor, Leading
 from device_replay import DeviceRouter
-
-comptime HELP = """mojopps [options] [pcap] FILE...
-  Multiple captures share one output header and close flows at each file boundary.
-  --backend cpu|gpu              Default cpu
-  -f, --features NAME            rustiflow (default), basic, cidds, cic, nfstream, custom, unsw-nb15
-  -o, --output csv|parquet|print|none    Default print to stdout
-  --export-path PATH             Write output to PATH (overwrites it)
-  --no-header                    Suppress column names
-  --drop-contaminant-features    Use RustiFlow's clean projection
-  --io auto|mmap|uring|direct|pread      File transport (default auto)
-  --length-source captured|wire  Infer missing byte counts only with wire
-  --gpus 1|2                     Devices for resident GPU reduction (default 1)
-  --gpu-decode auto|host|device   Decoder for the resident GPU path
-  --gpu-routing mirror|compact|split   Owner routing policy for two devices
-  --gpu-exchange auto|peer|staged   Transfer policy for two devices
-  --gpu-memory-mib N             Resident flow budget, excluding I/O and context
-  --gpu-stripes N                Route keys in N bounded passes per device
-  --gpu-partitions N             Minimum key partitions (power of two, default auto)
-  --window-mib N                 Staging window size, default 8 MiB
-  --threads N                    Host workers (default physical cores)
-  --batch N                      Maximum records per window
-  --active-timeout S             Default 3600 seconds
-  --idle-timeout S               Default 120 seconds
-  --expiration-check-interval S   Default 60 seconds
-  --early-export S               Emit cumulative snapshots
-  --profile                      Serialize resident GPU stages and time them
-  --stats                        Write timings and counts to stderr"""
-
-
-struct Options(Movable):
-    var inputs: List[String]
-    var path: String
-    var backend: String
-    var gpus: Int
-    var exchange: String
-    var compact: Bool
-    var split: Bool
-    var use_wire: Bool
-    var decoder: DecodePolicy
-    var partitions: Int
-    var stripes: Int
-    var budget: Int
-    var io: String
-    var window: Int
-    var workers: Int
-    var batch: Int
-    var adaptive: Bool
-    var projection: Projection
-    var names: Bool
-    var stats: Bool
-    var profile: Bool
-    var policy: Policy
-    var scan: Int64
-
-    def __init__(out self, args: Span[StaticString, ImmStaticOrigin]) raises:
-        self.inputs = []
-        self.path = "/dev/stdout"
-        self.backend = "cpu"
-        self.gpus = 1
-        self.exchange = "auto"
-        self.compact = False
-        self.split = False
-        self.use_wire = False
-        self.decoder = DecodePolicy()
-        self.partitions = 1
-        self.stripes = 0
-        self.budget = Int.max
-        self.io = "auto"
-        self.window = 8
-        self.workers = min(256, max(1, num_physical_cores()))
-        self.batch = 0
-        self.projection = Projection(RUSTIFLOW, False, False, False)
-        self.names = True
-        self.stats = False
-        self.profile = False
-        self.policy = Policy(3601_000_000, 121_000_000, 0)
-        self.scan = 60_000_000
-        var i = 1
-        while i < len(args):
-            ref arg = args[i]
-            i += 1
-            if arg == "--profile":
-                self.profile = True
-                self.stats = True
-            elif arg == "--stats":
-                self.stats = True
-            elif arg == "--header" or arg == "--no-header":
-                self.names = arg == "--header"
-            elif arg == "--drop-contaminant-features":
-                self.projection.clean = True
-            elif arg == "--":
-                for j in range(i, len(args)):
-                    self.inputs.append(String(args[j]))
-                break
-            elif arg == "pcap" and not len(self.inputs) and i < len(args):
-                continue
-            elif not arg.startswith("-"):
-                self.inputs.append(String(arg))
-            else:
-                if i == len(args):
-                    raise Error(String("Missing value for ", arg))
-                ref v = args[i]
-                i += 1
-                match arg:
-                    case "--backend":
-                        self.backend = String(v)
-                    case "--io":
-                        self.io = String(v)
-                    case "--length-source":
-                        if v != "captured" and v != "wire":
-                            raise Error("Choose captured or wire for lengths")
-                        self.use_wire = v == "wire"
-                    case "--gpu-decode":
-                        self.decoder = DecodePolicy(v)
-                    case "--gpus":
-                        self.gpus = Int(v)
-                        if self.gpus != 1 and self.gpus != 2:
-                            raise Error("Choose one or two devices")
-                    case "--gpu-routing":
-                        if v != "mirror" and v != "compact" and v != "split":
-                            raise Error(
-                                "Choose mirror, compact or split for routing"
-                            )
-                        self.compact = v != "mirror"
-                        self.split = v == "split"
-                    case "--gpu-exchange":
-                        if v != "auto" and v != "staged" and v != "peer":
-                            raise Error(
-                                "Choose auto, peer or staged for exchange"
-                            )
-                        self.exchange = String(v)
-                    case "--gpu-memory-mib":
-                        var mib = Int(v)
-                        if mib < 1 or mib > (Int.max >> 20):
-                            raise Error("Invalid GPU memory budget")
-                        self.budget = mib << 20
-                    case "--gpu-stripes":
-                        self.stripes = Int(v)
-                        if self.stripes < 1 or self.stripes > 128:
-                            raise Error("Use 1 to 128 GPU stripes")
-                    case "--gpu-partitions":
-                        self.partitions = Int(v)
-                        if (
-                            self.partitions < 1
-                            or self.partitions > 128
-                            or self.partitions & (self.partitions - 1)
-                        ):
-                            raise Error(
-                                "Use a power of two from 1 to 128 for GPU"
-                                " partitions"
-                            )
-                    case "--window-mib":
-                        self.window = Int(v)
-                        if self.window < 1 or self.window > 1024:
-                            raise Error("Window size must be 1 to 1024 MiB")
-                    case "--threads":
-                        self.workers = Int(v)
-                    case "--batch":
-                        self.batch = Int(v)
-                        if self.batch < 1 or self.batch > 16777216:
-                            raise Error("Batch must be between 1 and 16777216")
-                    case "-f" | "--features":
-                        self.projection.schema = -1
-                        for j in range(comptime (len(NAMES))):
-                            if v == global_constant[NAMES]()[j]:
-                                self.projection.schema = j
-                        if self.projection.schema < 0:
-                            raise Error(String("Unknown feature set ", v))
-                    case "-o" | "--output":
-                        if (
-                            v != "csv"
-                            and v != "print"
-                            and v != "none"
-                            and v != "parquet"
-                        ):
-                            raise Error("Choose csv, parquet, print or none")
-                        self.projection.discard = v == "none"
-                        self.projection.binary = v == "parquet"
-                    case "--export-path":
-                        self.path = String(v)
-                    case "--active-timeout" | "--idle-timeout" | "--expiration-check-interval" | "--early-export":
-                        var seconds = Int64(Int(v))
-                        if seconds < 0 or seconds > 4294967295:
-                            raise Error("Seconds out of range")
-                        var us = seconds * 1_000_000
-                        if arg == "--active-timeout":
-                            self.policy.active = us + 1_000_000
-                        elif arg == "--idle-timeout":
-                            self.policy.idle = us + 1_000_000
-                        elif arg == "--early-export":
-                            if not us:
-                                raise Error("Invalid early export interval")
-                            self.policy.early = us
-                        else:
-                            self.scan = us
-                    case _:
-                        raise Error(String("Unknown option ", arg))
-        if not len(self.inputs):
-            raise Error("Missing input capture")
-        if (self.decoder.host or self.decoder.device) and self.backend != "gpu":
-            raise Error("--gpu-decode requires --backend gpu")
-        if self.use_wire and self.projection.schema == UNSW:
-            raise Error("UNSW uses its own payload visibility and length rules")
-        if self.gpus == 2 and self.backend != "gpu":
-            raise Error("--gpus 2 requires --backend gpu")
-        if self.stripes and (
-            self.backend != "gpu"
-            or self.compact
-            or (not self.decoder.device and self.exchange != "auto")
-            or self.projection.schema == UNSW
-        ):
-            raise Error(
-                "Incompatible GPU stripe policy or unsupported GPU schema"
-            )
-        if self.compact and self.gpus != 2:
-            raise Error("Split and compact routing require --gpus 2")
-        if self.exchange != "auto" and self.gpus != 2:
-            raise Error("--gpu-exchange requires --gpus 2")
-        if self.workers < 1 or self.workers > 256:
-            raise Error("Use 1 to 256 workers")
-        if (
-            self.policy.early
-            and self.policy.early >= self.policy.active - 1_000_000
-        ):
-            raise Error("Early export must precede the active timeout")
-        if self.projection.discard:
-            self.path = "/dev/null"
-            self.names = False
-        # Check every input, including hard links, before opening the output.
-        for path in self.inputs:
-            var a = Path(path).stat()
-            if Path(self.path).exists():
-                var b = Path(self.path).stat()
-                if a.st_ino == b.st_ino and a.st_dev == b.st_dev:
-                    raise Error("Cannot export over the input capture")
-        self.adaptive = self.backend == "cpu" and not self.batch
-        if not self.batch:
-            self.batch = 524288 if self.backend == "gpu" else min(
-                524288, 32768 * self.workers
-            )
-
-
-struct Report:
-    var records: Int
-    var largest_batch: Int
-    var partitions: Int
-    var decoded: Int
-    var rows: Int
-    var staged: Int
-    var indexed: Int
-    var stripes: Int
-    var routed_files: Int
-    var visits: Int
-    var split_records: Int
-    var decoded1: Int
-    var range1: Int
-    var clocks_s: Float64
-    var read_time: Float64
-    var decode_time: Float64
-    var reduced: Int
-    var device: DeviceStats
-
-    def __init__(out self):
-        self.records = 0
-        self.largest_batch = 0
-        self.partitions = 0
-        self.decoded = 0
-        self.rows = 0
-        self.staged = 0
-        self.indexed = 0
-        self.stripes = 0
-        self.routed_files = 0
-        self.visits = 0
-        self.split_records = 0
-        self.decoded1 = 0
-        self.range1 = 0
-        self.clocks_s = 0
-        self.read_time = 0
-        self.decode_time = 0
-        self.reduced = 0
-        self.device = DeviceStats()
-
-    def account(mut self, chunk: Fragment):
-        self.records += chunk.records
-        self.largest_batch = max(self.largest_batch, chunk.largest_batch)
-        self.staged += chunk.staged
-        self.indexed += chunk.indexed
-        self.read_time += chunk.read_time
-        self.decode_time += chunk.decode_time
-        self.device.stages.add(chunk.stages)
-
-    def add(mut self, other: Self):
-        self.records += other.records
-        self.largest_batch = max(self.largest_batch, other.largest_batch)
-        self.partitions = max(self.partitions, other.partitions)
-        self.decoded += other.decoded
-        self.rows += other.rows
-        self.staged += other.staged
-        self.indexed += other.indexed
-        self.stripes = max(self.stripes, other.stripes)
-        self.routed_files += other.routed_files
-        self.visits += other.visits
-        self.split_records += other.split_records
-        self.decoded1 += other.decoded1
-        self.range1 += other.range1
-        self.clocks_s += other.clocks_s
-        self.read_time += other.read_time
-        self.decode_time += other.decode_time
-        self.reduced += other.reduced
-        self.device.add(other.device)
 
 
 def parallel_capture[
