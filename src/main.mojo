@@ -16,7 +16,14 @@ from features import Detailed
 from unsw import Unsw
 from export import Projection
 from table import Table
-from device import aggregate, per_record, workspace, DeviceStats, ReductionPlan
+from device import (
+    size_hint,
+    aggregate,
+    per_record,
+    workspace,
+    DeviceStats,
+    ReductionPlan,
+)
 from framing import try_window
 
 comptime HELP = """mojopps [options] [pcap] FILE...
@@ -417,8 +424,17 @@ def resident[
     if report.records:
         var (remaining, _) = gpu.ctx.get_memory_info()
         var max_rows: Int
+        var hint_start = report.device.stages.now()
+        var hint = size_hint(
+            gpu.ctx,
+            packed,
+            report.records,
+            min(budget - len(packed), Int(remaining) * 7 // 8),
+        )
+        _ = report.device.stages.lap["sketch"](hint_start)
         report.partitions, max_rows = workspace[M](
             report.records,
+            hint,
             len(ticks),
             max(opt.partitions, opt.gpus),
             min(budget - len(packed), Int(remaining) * 7 // 8),
@@ -433,6 +449,8 @@ def resident[
                 len(packed),
                 "remaining",
                 remaining,
+                "hash_hint",
+                hint,
                 "partitions",
                 report.partitions,
                 file=stderr,
@@ -443,6 +461,7 @@ def resident[
             gpu,
             ReductionPlan(
                 report.records,
+                hint,
                 report.partitions,
                 max_rows,
                 reader.last,

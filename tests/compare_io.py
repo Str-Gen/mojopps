@@ -1,6 +1,7 @@
 """Cross windows, record headers, payloads, and unusually large pcapng blocks."""
 
 import argparse
+import itertools
 import struct
 import tempfile
 from pathlib import Path
@@ -182,6 +183,29 @@ def budgets(exe, folder):
     print("5 GPU workspace comparisons and fenced profiling passed")
 
 
+def sketch_collisions(exe, folder):
+    """Equal 32-bit fingerprints must not merge distinct IPv6 endpoints."""
+    fixture = folder / "sketch-collisions.pcap"
+    packets = []
+    # The fingerprint sums the four mixed words, so permutations preserve
+    # every hash bit. Address equality still tests all four ordered words.
+    src = itertools.permutations(range(0x20010DB8, 0x20010DBC))
+    dst = itertools.permutations(range(0x20010DC8, 0x20010DCC))
+    for i, (a, b) in enumerate(itertools.islice(itertools.product(src, dst), 160)):
+        data = bytearray(frame(222, proto=17, ipv6=True))
+        data[22:54] = struct.pack("!8I", *a, *b)
+        packets.append(record(i, data))
+    fixture.write_bytes(HEADER + b"".join(packets) * 2048)
+    cmd = [exe, "--stats", "-f", "basic", "--io", "pread", "--window-mib", "1"]
+    expected = run([*cmd, "--backend", "cpu", fixture])
+    actual = run([*cmd, "--backend", "gpu", fixture])
+    compare(expected.stdout, actual.stdout, "sketch collisions")
+    assert "gpu_packets 262144 " in actual.stderr, actual.stderr
+    assert "host_packets 65536 " in actual.stderr, actual.stderr
+    assert "rows 160 " in actual.stderr, actual.stderr
+    print("IPv6 sketch collision and bounded spill comparison passed")
+
+
 def sparse(exe, folder):
     """Keep record offsets valid when auto switches to mapped header reads."""
     fixture = folder / "sparse.pcap"
@@ -253,6 +277,7 @@ def check(args, folder):
         partitions(args.exe, folder)
         framing(args.exe, folder)
         budgets(args.exe, folder)
+        sketch_collisions(args.exe, folder)
         sparse(args.exe, folder)
 
 

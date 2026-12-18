@@ -1,6 +1,7 @@
 """Exact GPU grouping. Atomics assign space, never packet order."""
 
 from std.atomic import Atomic
+from std.bit import count_leading_zeros
 from max.gpu import global_idx
 from packet import Packet
 
@@ -9,6 +10,26 @@ comptime Output = MutPointer[UInt32, MutUntrackedOrigin]
 comptime Bytes = ImmPointer[UInt8, ImmUntrackedOrigin]
 comptime MutableBytes = MutPointer[UInt8, MutUntrackedOrigin]
 comptime MAX_RUN = 4096
+
+
+# A logarithmic distinct-key sketch informs allocation only. Neither a
+# matching fingerprint nor a sketch collision establishes flow identity.
+comptime SKETCH_BITS = 16
+comptime REGISTERS = 1 << SKETCH_BITS
+comptime MAX_RANK = 33 - SKETCH_BITS
+
+
+def sketch(data: Bytes, registers: Output, n: UInt32):
+    var i = global_idx.x
+    if i < Int(n):
+        var p = data.unsafe_bitcast[Packet]().unsafe_offset(i)[]
+        if p.kind:
+            var h = p.fingerprint()
+            var index = Int(h & (REGISTERS - 1))
+            var rank = count_leading_zeros(h | (1 << (SKETCH_BITS - 1))) + 1
+            Atomic[UInt32].max[ordering=.relaxed](
+                registers.unsafe_offset(index), rank
+            )
 
 
 def assign(

@@ -146,7 +146,11 @@ resident pass can address up to 2³⁰ records, keeping the one-based hash
 slots and their sentinels distinct in a 32-bit index. With `--stats`,
 `resident_budget` shows the initial byte and record limits. The
 `resident_records` line reports the actual count, allocated packet bytes,
-remaining free memory and number of passes before reduction.
+remaining free memory, hash capacity hint and number of passes before
+reduction. Large captures use a fixed-size sketch of bidirectional hashes
+to size the table. The hint can differ from the actual number of keys.
+Allocation bounds still assume every record may need its own group and
+TCP history entry. Only full endpoint comparisons determine membership.
 Use `--gpu-memory-mib N` to lower the resident flow budget. This excludes
 device context, driver caches and I/O buffers. `--gpu-partitions N` sets a
 minimum of 1 to 128 passes, in powers of two. Passes reuse one packet store.

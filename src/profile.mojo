@@ -15,6 +15,7 @@ comptime _STAGES = [
     "decode",
     "host_index",
     "stage",
+    "sketch",
     "reserve",
     "assign",
     "allocate_runs",

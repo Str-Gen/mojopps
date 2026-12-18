@@ -15,7 +15,17 @@ from exchange import Buffer
 from profile import Stages
 from partition import partition
 from features import Detailed
-from group import assign, allocate_runs, scatter, restore_order, gather, MAX_RUN
+from group import (
+    sketch,
+    REGISTERS,
+    MAX_RANK,
+    assign,
+    allocate_runs,
+    scatter,
+    restore_order,
+    gather,
+    MAX_RUN,
+)
 from table import Table
 from packet import Packet
 from history import Interval
@@ -100,6 +110,36 @@ def _slots(n: Int, partitions: Int) -> Int:
     return Int(next_power_of_two(UInt32(ceildiv(n, partitions) * 2)))
 
 
+def size_hint(
+    ctx: DeviceContext[], packets: Buffer, n: Int, available: Int
+) raises -> Int:
+    """Estimate a capacity hint using a conservative raw harmonic mean.
+
+    The sketch deliberately omits small-range and bias corrections. It
+    tends to overprovision. Underestimates can increase bounded-probe host
+    spill but never affect key comparisons or per-packet scratch bounds.
+    """
+    if n < 4 * REGISTERS or available < REGISTERS * size_of[UInt32]():
+        return n
+    var registers = ctx.enqueue_create_buffer[.uint32](REGISTERS)
+    registers.enqueue_fill(0)
+    ctx.enqueue_function[sketch](
+        packets,
+        registers,
+        UInt32(n),
+        grid_dim=ceildiv(n, BLOCK),
+        block_dim=BLOCK,
+    )
+    var host = List[UInt32](unsafe_uninit_length=REGISTERS)
+    ctx.enqueue_copy(host.unsafe_ptr(), registers)
+    ctx.synchronize()
+    # Fixed-point arithmetic. The largest numerator is 2**49.
+    var denominator = 0
+    for rank in host:
+        denominator += 1 << (MAX_RANK - Int(rank))
+    return min(n, ceildiv((REGISTERS * REGISTERS) << MAX_RANK, denominator))
+
+
 def per_record[M: Metrics]() -> Int:
     """Grouping indices, spill mask and worst-case interval history."""
     return (
@@ -112,7 +152,13 @@ def per_record[M: Metrics]() -> Int:
 def workspace[
     M: Metrics
 ](
-    n: Int, scans: Int, minimum: Int, available: Int, budget: Int, discard: Bool
+    n: Int,
+    hint: Int,
+    scans: Int,
+    minimum: Int,
+    available: Int,
+    budget: Int,
+    discard: Bool,
 ) -> Tuple[Int, Int]:
     """Choose disjoint hash passes and a safe result wave from actual layouts.
     """
@@ -127,7 +173,7 @@ def workspace[
     while parts <= 128:
         # Representatives, counts and starts. Limit the footprint of random
         # hash probes as well as respecting the total memory budget.
-        var table = 3 * _slots(n, parts) * size_of[UInt32]()
+        var table = 3 * _slots(hint, parts) * size_of[UInt32]()
         var left = available - fixed - table
         if left >= required * row and (table <= budget // 12 or parts == 128):
             return parts, MAX_ROWS if discard else min(MAX_ROWS, left // row)
@@ -140,6 +186,7 @@ struct ReductionPlan(TrivialRegisterPassable):
     """Bounds and flow policy shared by all owners of one capture."""
 
     var records: Int
+    var hint: Int
     var partitions: Int
     var max_rows: Int
     var last: Int64
@@ -543,7 +590,7 @@ def consume[
     var devices = 2 if gpu.partner else 1
     debug_assert(plan.partitions % devices == 0)
     var passes = plan.partitions // devices
-    var size = _slots(plan.records, plan.partitions)
+    var size = _slots(plan.hint, plan.partitions)
     for part in range(passes):
         var start = perf_counter()
         var first = Runs(
