@@ -3,10 +3,10 @@
 from max.algorithm import parallelize
 from std.bit import byte_swap, count_trailing_zeros
 from std.ffi import external_call
-from std.math import ceildiv
+from std.math import ceildiv, iota
 from std.memory import unsafe_memset
 from std.pathlib import Path
-from std.sys import argv, stderr, stdout
+from std.sys import argv, simd_width_of, stderr, stdout
 from std.time import perf_counter
 
 comptime QUANTILES = 16384
@@ -40,6 +40,7 @@ struct Plan(TrivialRegisterPassable):
     var mode: Int
     var paired: Bool
     var seed: UInt32
+    var payload: Int
 
     def position(self, i: Int) -> Tuple[Int, Int]:
         """Map a global ordinal to a key and the number of earlier visits."""
@@ -166,6 +167,41 @@ def store[dt: DType](p: MutPointer[UInt8, _], index: Int, x: Scalar[dt]):
     ](x)
 
 
+@inline(.always)
+def _random[
+    lanes: Int
+](var x: SIMD[DType.uint64, lanes]) -> SIMD[DType.uint64, lanes]:
+    # SplitMix64. This is reproducible synthetic data, with no security use.
+    x *= UInt64(0x9E3779B97F4A7C15)
+    x = (x ^ (x >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> 27)) * UInt64(0x94D049BB133111EB)
+    return x ^ (x >> 31)
+
+
+def random_payload(
+    data: MutPointer[UInt8, _], size: Int, index: Int, seed: UInt32
+):
+    """Reserve 2,048 words per record, independent of snap length and scheduling.
+    """
+    comptime lanes = simd_width_of[DType.uint64]()
+    var first = UInt64(index) * 2048 + UInt64(seed) + 1
+    var i = 0
+    # SAFETY: emit reserved exactly size bytes here. Record boundaries
+    # are byte aligned. A short tail never overwrites the next record.
+    while i + 8 * lanes <= size:
+        var values = _random(iota[DType.uint64, lanes](first + UInt64(i // 8)))
+        data.unsafe_offset(i).unsafe_bitcast[UInt64]().unsafe_store[
+            width=lanes, alignment=1
+        ](values)
+        i += 8 * lanes
+    while i < size:
+        var word = _random[1](first + UInt64(i // 8))
+        var width = min(size - i, 8)
+        for b in range(width):
+            data.unsafe_offset(i + b)[] = UInt8(word >> UInt64(8 * b))
+        i += width
+
+
 def emit(
     p: MutPointer[UInt8, _],
     r: Record,
@@ -237,7 +273,10 @@ def emit(
     var payload = Int(r.cap) - copied
     if payload:
         var data = frame.unsafe_offset(copied)
-        unsafe_memset(data, 0xA5, payload)
+        if plan.payload == 2:
+            random_payload(data, payload, index, plan.seed)
+            return
+        unsafe_memset(data, UInt8(0 if plan.payload == 1 else 0xA5), payload)
         if plan.mode == 6:
             # Model complete messages. Undeclared padding after a response
             # would become a malformed prefix of the next message.
@@ -358,10 +397,10 @@ def generate(
 
 def main() raises:
     var args = argv()
-    if (len(args) != 9 and len(args) != 11) or stdout.isatty():
+    if not 9 <= len(args) <= 12 or stdout.isatty():
         raise Error(
             "traffic MODEL|- RECORDS FLOWS SNAP MODE paired|sampled SEED"
-            " WORKERS [FIRST STOP] > file.pcap"
+            " WORKERS [FIRST STOP] [fill|zero|random] > file.pcap"
         )
     var n = Int(args[2])
     var flows = Int(args[3])
@@ -373,8 +412,19 @@ def main() raises:
     var paired = args[6] == "paired"
     var seed = Int(args[7])
     var workers = Int(args[8])
-    var first = Int(args[9]) if len(args) == 11 else 0
-    var stop = Int(args[10]) if len(args) == 11 else n
+    var first = Int(args[9]) if len(args) >= 11 else 0
+    var stop = Int(args[10]) if len(args) >= 11 else n
+    var payload = 0
+    if len(args) == 10 or len(args) == 12:
+        var pattern = args[len(args) - 1]
+        if pattern == "zero":
+            payload = 1
+        elif pattern == "random":
+            payload = 2
+        elif pattern != "fill":
+            raise Error("Expected fill, zero or random payload")
+        if mode == 6 and payload:
+            raise Error("The apps family supplies its own messages")
     # In the fastest simulated clock (bursts), a new two-second epoch
     # starts every 65,536 packets. Bound pcap seconds and all byte totals.
     comptime epochs = (0xFFFFFFFF - 1_700_000_000) // 2 + 1
@@ -398,7 +448,7 @@ def main() raises:
         if len(model) != 48 + 24 * QUANTILES:
             raise Error("Invalid size for traffic model")
     generate(
-        Plan(n, flows, snap, mode, paired, UInt32(seed)),
+        Plan(n, flows, snap, mode, paired, UInt32(seed), payload),
         Span(model),
         workers,
         first,

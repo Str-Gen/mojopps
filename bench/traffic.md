@@ -45,6 +45,21 @@ records at those global ordinals, including the same timestamps, lengths
 and direction history. The byte and record totals describe the emitted
 interval. Independent processing of these shards would reset flow state.
 
+An optional final argument selects payload bytes. The default `fill` repeats
+`0xa5`. Use `zero` for runs of padding or `random` for deterministic SplitMix64
+words. The latter reserves 2,048 words per record, starting at counter
+`2048 * ordinal + seed + 1`. Record ordinals are global even when writing
+a shard. This lets a framing benchmark vary the number of plausible record
+starts inside the payload while keeping every header and length unchanged.
+These patterns model byte content only. The `apps` workload has its own
+messages and accepts only `fill`.
+
+```sh
+set -C
+build/traffic build/backbone.bin 10000000 100000 0 interleaved sampled 42 16 random >build/random.pcap
+build/traffic build/backbone.bin 10000000 100000 96 interleaved sampled 42 16 0 1000 random >build/prefix.pcap
+```
+
 ```sh
 # Inspect just the 34 records straddling a 32-bit ordinal.
 build/traffic - 4294967313 2097152 -1 interleaved sampled 42 4 \

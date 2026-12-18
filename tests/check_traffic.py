@@ -7,10 +7,11 @@ import subprocess
 from pathlib import Path
 
 
-def generate(args, mode, snap, threads, count, flows, direction="sampled", interval=None):
+def generate(args, mode, snap, threads, count, flows, direction="sampled", interval=None,
+             payload=None):
     output = subprocess.run(
         [args.exe, args.model, str(count), str(flows), str(snap), mode, direction,
-         "42", str(threads), *map(str, interval or ())],
+         "42", str(threads), *map(str, interval or ()), *([payload] if payload else [])],
         capture_output=True, check=True,
     )
     fields = output.stderr.decode().strip().splitlines()[-1].split()
@@ -85,7 +86,47 @@ def long_flows(args):
         assert proc.returncode and not proc.stdout and b"Invalid traffic" in proc.stderr
 
 
+def payloads(args):
+    """Worker count, snap length and shards must not change any retained byte."""
+    def word(counter):
+        mask = (1 << 64) - 1
+        x = (counter * 0x9E3779B97F4A7C15) & mask
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask
+        return (x ^ (x >> 31)).to_bytes(8, "little")
+
+    start = (1 << 32) - 11
+    end = start + 37
+    for kind in ("fill", "zero", "random"):
+        def capture(snap, workers, first=start, stop=end):
+            output, _ = generate(args, "mtu", snap, workers, end, 1001,
+                                 interval=(first, stop), payload=kind)
+            return list(parse(output))
+
+        full = capture(0, 1)
+        assert capture(0, 3, start + 5, end - 2) == full[5:-2]
+        for i, (_, _, frame) in enumerate(full, start):
+            proto, pos, _ = transport(frame)
+            data = frame[pos + (20 if proto == 6 else 8):]
+            if kind == "random":
+                expected = b"".join(word(i * 2048 + 43 + j) for j in range(190))
+                assert data == expected[:len(data)]
+            else:
+                assert data == (b"\x00" if kind == "zero" else b"\xa5") * len(data)
+        for snap in (42, 63, 74, 75, 96, 129, 511, 1513):
+            assert capture(snap, 2) == [(t, size, f[:snap]) for t, size, f in full]
+        single = generate(args, "interleaved", 128, 1, 8195, 101, payload=kind)
+        assert single == generate(args, "interleaved", 128, 7, 8195, 101, payload=kind)
+        if kind == "fill":
+            assert single == generate(args, "interleaved", 128, 1, 8195, 101)
+    for mode, pattern in (("apps", "random"), ("apps", "zero"), ("mtu", "invalid")):
+        result = subprocess.run([args.exe, "-", "101", "11", "0", mode, "paired",
+                                 "42", "1", pattern], capture_output=True)
+        assert result.returncode and not result.stdout
+
+
 def main(args):
+    payloads(args)
     long_flows(args)
     modes = ("interleaved", "churn", "tail", "elephant", "minimum", "mtu",
              "apps", "history", "bursts")
