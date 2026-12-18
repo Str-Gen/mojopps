@@ -39,7 +39,7 @@ def _index[name: StaticString]() -> Int:
     return -1
 
 
-struct Stages:
+struct Stages(Movable):
     """Accumulate serialized phase times separately from overlapping runs.
 
     No fence or clock read occurs in this type without --profile. Index

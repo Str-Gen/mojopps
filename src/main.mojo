@@ -6,8 +6,8 @@ from std.builtin.globals import global_constant
 from std.pathlib import Path
 from std.sys import argv, num_physical_cores, stderr, size_of
 from std.time import perf_counter
-from backend import Staging, CPU, GPU, Decoder, GPU_ENABLED, GPU_FP64, LANES
-from capture import Reader, Frame, Tick, MAX_SNAP
+from backend import CPU, GPU, Decoder, GPU_ENABLED, GPU_FP64, LANES
+from capture import Reader, Frame, MAX_SNAP
 from flywheel import FileWindows
 from packet import Packet
 from schema import BASIC, CIDDS, RUSTIFLOW, UNSW, NAMES, header
@@ -24,7 +24,7 @@ from device import (
     DeviceStats,
     ReductionPlan,
 )
-from framing import try_window
+from ingest import Fragment, ReadPlan
 
 comptime HELP = """mojopps [options] [pcap] FILE...
   Multiple captures share one output header and close flows at each file boundary.
@@ -256,6 +256,15 @@ struct Report:
         self.reduced = 0
         self.device = DeviceStats()
 
+    def account(mut self, chunk: Fragment):
+        self.records += chunk.records
+        self.largest_batch = max(self.largest_batch, chunk.largest_batch)
+        self.staged += chunk.staged
+        self.indexed += chunk.indexed
+        self.read_time += chunk.read_time
+        self.decode_time += chunk.decode_time
+        self.device.stages.add(chunk.stages)
+
     def add(mut self, other: Self):
         self.records += other.records
         self.largest_batch = max(self.largest_batch, other.largest_batch)
@@ -305,122 +314,15 @@ def resident[
         )
     if limit < 1:
         return False
-    var packed = gpu.ctx.enqueue_create_buffer[DType.uint8](stride)
-    var reader = Reader(file)
-    var ticks = List[Tick]()
-    var storage = Staging[Frame](gpu.ctx, min(limit, opt.batch))
-    ref frames = storage.data
-    var staging = List[Packet]()
-    var dense = False
-    while reader.pos < file.size:
-        var base = reader.pos
-        var now = perf_counter()
-        if dense:
-            if report.device.stages.enabled:
-                file.select(base)
-                _ = report.device.stages.lap["read"](now)
-            var upload = report.device.stages.now()
-            file.prefetch(base)
-            _ = report.device.stages.wait["prefetch"](gpu.ctx, upload)
-            if reader.can_segment() and opt.scan:
-                var count = try_window(
-                    gpu.ctx,
-                    file,
-                    reader,
-                    packed,
-                    min(limit, opt.batch),
-                    report.records,
-                    opt.scan,
-                    ticks,
-                    report.device.stages,
-                )
-                if count:
-                    report.indexed += count
-                    report.records += count
-                    report.largest_batch = max(report.largest_batch, count)
-                    report.decode_time += perf_counter() - now
-                    continue
-        var host_start = report.device.stages.now()
-        try:
-            reader.fill(
-                file, frames, min(opt.batch, limit), opt.scan, opt.workers
-            )
-        except:
-            # Replay on the streaming path to export the valid prefix.
-            return False
-        _ = report.device.stages.lap["host_index"](host_start)
-        report.read_time += perf_counter() - now
-        if report.records + len(frames) > limit:
-            return False
-        if len(frames):
-            for tick in reader.ticks:
-                ticks.append(Tick(tick.index + report.records, tick.ts))
-            now = perf_counter()
-            var needed = report.records + len(frames)
-            if needed * stride > len(packed):
-                # Estimate from validated records, grow geometrically if
-                # later records are shorter. Never trust a sampled count.
-                var estimate = file.size // max(1, reader.pos // needed)
-                # Avoid filling the device only to replay a clearly oversized
-                # file. The estimate affects scheduling, never record validity.
-                if estimate > limit + limit // 4:
-                    if needed >= 65536 or reader.pos >= 8 << 20:
-                        return False
-                    estimate = min(estimate, 65536)
-                # Resize only if both allocations fit. A good first estimate
-                # no longer reserves a duplicate of the whole capture.
-                var room = min(limit, (budget - len(packed)) // stride)
-                if room < needed:
-                    return False
-                var capacity = min(
-                    room,
-                    max(
-                        needed,
-                        max(
-                            2 * len(packed) // stride, estimate + estimate // 8
-                        ),
-                    ),
-                )
-                var larger = gpu.ctx.enqueue_create_buffer[DType.uint8](
-                    capacity * stride
-                )
-                if report.records:
-                    var used = report.records * stride
-                    gpu.ctx.enqueue_copy(
-                        larger.create_sub_buffer[DType.uint8](0, used),
-                        packed.create_sub_buffer[DType.uint8](0, used),
-                    )
-                packed = larger^
-            var dst = packed.create_sub_buffer[DType.uint8](
-                report.records * size_of[Packet](),
-                len(frames) * size_of[Packet](),
-            )
-            # SAFETY: the window is validated and the copy finishes before refill.
-            var host_count = gpu.stage(
-                file,
-                base,
-                frames,
-                dst,
-                staging,
-                opt.workers,
-            )
-            _ = report.device.stages.lap["stage"](now)
-            dense = host_count == 0
-            if (
-                not report.records
-                and host_count >= 1024
-                and opt.io == "auto"
-                and reader.pos < file.size
-            ):
-                # The host can skip payload pages when gathering sparse
-                # headers. Reuse this descriptor and the current position.
-                file.use_mapping()
-            report.staged += host_count
-            report.records += len(frames)
-            report.largest_batch = max(report.largest_batch, len(frames))
-            report.decode_time += perf_counter() - now
-        if reader.truncated:
-            break
+    var chunk = Fragment(gpu.ctx, opt.profile)
+    var inputs = ReadPlan(
+        limit, budget, opt.batch, opt.workers, opt.scan, opt.io == "auto"
+    )
+    if not chunk.read(gpu, file, inputs, 0, file.size):
+        return False
+    report.account(chunk)
+    ref packed = chunk.packets
+    ref ticks = chunk.ticks
     if report.records:
         var (remaining, _) = gpu.ctx.get_memory_info()
         var max_rows: Int
@@ -464,7 +366,7 @@ def resident[
                 hint,
                 report.partitions,
                 max_rows,
-                reader.last,
+                chunk.last,
                 opt.policy,
                 opt.projection,
                 opt.workers,
@@ -476,9 +378,9 @@ def resident[
             opt.compact,
             min(budget - len(packed), Int(remaining) * 7 // 8),
         )
-    if reader.truncated:
+    if chunk.truncated:
         print(
-            "Warning: truncated final record at offset", reader.pos, file=stderr
+            "Warning: truncated final record at offset", chunk.end, file=stderr
         )
     return True
 
