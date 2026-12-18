@@ -17,6 +17,7 @@ from unsw import Unsw
 from export import Projection
 from table import Table
 from device import aggregate
+from framing import try_window
 
 comptime HELP = """mojopps [options] [pcap] FILE...
   Multiple captures share one output header and close flows at each file boundary.
@@ -186,6 +187,7 @@ struct Report:
     var decoded: Int
     var rows: Int
     var staged: Int
+    var indexed: Int
     var read_time: Float64
     var decode_time: Float64
     var reduced: Int
@@ -197,6 +199,7 @@ struct Report:
         self.decoded = 0
         self.rows = 0
         self.staged = 0
+        self.indexed = 0
         self.read_time = 0
         self.decode_time = 0
         self.reduced = 0
@@ -208,6 +211,7 @@ struct Report:
         self.decoded += other.decoded
         self.rows += other.rows
         self.staged += other.staged
+        self.indexed += other.indexed
         self.read_time += other.read_time
         self.decode_time += other.decode_time
         self.reduced += other.reduced
@@ -242,11 +246,24 @@ def resident[
     while reader.pos < file.size:
         var base = reader.pos
         var now = perf_counter()
+        if dense:
+            file.prefetch(base)
+            if reader.can_segment() and opt.scan:
+                var count = try_window(
+                    gpu.ctx,
+                    file,
+                    reader,
+                    packed,
+                    min(limit, opt.batch),
+                    report.records,
+                )
+                if count:
+                    report.indexed += count
+                    report.records += count
+                    report.largest_batch = max(report.largest_batch, count)
+                    report.decode_time += perf_counter() - now
+                    continue
         try:
-            # For short packets, overlap the next raw transfer with
-            # independent record indexing on the CPU.
-            if dense:
-                file.prefetch(base)
             reader.fill(
                 file, frames, min(opt.batch, limit), opt.scan, opt.workers
             )
@@ -462,6 +479,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             file.method,
             "transfer",
             file.transfer_kind(),
+            "gpu_indexed",
+            report.indexed,
             "gpu_packets",
             report.reduced,
             "gpu_partitions",

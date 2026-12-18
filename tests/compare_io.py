@@ -95,6 +95,61 @@ def partitions(exe, folder):
     print("8 GPU partition comparisons passed")
 
 
+def framing(exe, folder):
+    """Test exact joins, decoy headers, clocks, empty records and truncated tails."""
+    fixture = folder / "framing.pcap"
+    fake = record(5, b"x") + record(6, b"y")
+    frames = [frame(300 + i, proto=17, payload=b"x" * 70) for i in range(31)]
+    regular = b"".join(record(i, frames[i % 31]) for i in range(8192))
+    assert len(regular) == WINDOW
+    # Legal record headers inside UDP data, at many unrelated alignments.
+    bait = frame(441, proto=17, payload=b"x" * 6 + fake + b"!" * 14)
+    decoy = b"".join(record(i, bait) for i in range(12000))
+    # A clock jump in a different key still expires idle connections.
+    jump = b"".join(record(i + 150_000_000, frame(901, proto=17)) for i in range(13000))
+    options = [
+        exe,
+        "--stats",
+        "-f",
+        "basic",
+        "--window-mib",
+        "1",
+        "--io",
+        "pread",
+        "--active-timeout",
+        "120",
+        "--idle-timeout",
+        "30",
+        "--early-export",
+        "10",
+    ]
+    for label, middle in [
+        ("dense", regular),
+        ("decoys", decoy),
+        ("timeout", jump),
+        ("empty", record(5, b"") * 67000),
+        ("jumbo", record(37, frames[0].ljust(9000, b"z")) * 128),
+        ("cut", regular[:-1]),
+    ]:
+        tail = b"" if label == "cut" else regular
+        fixture.write_bytes(HEADER + regular + middle + tail)
+        expected = run([*options, "--backend", "cpu", fixture])
+        actual = run([*options, "--backend", "gpu", fixture])
+        compare(expected.stdout, actual.stdout, label)
+        assert ("truncated" in actual.stderr) == (label == "cut"), actual.stderr
+        if label == "dense":
+            assert "gpu_indexed 16384 " in actual.stderr, actual.stderr
+    # Reject an invalid length or fraction without losing or duplicating the prefix.
+    for frac, length in [(0, 262145), (1_000_000, 32)]:
+        bad = struct.pack("<IIII", 1, frac, length, length) + bytes(32)
+        fixture.write_bytes(HEADER + regular * 2 + bad + regular)
+        expected = run([*options, "--backend", "cpu", fixture], False)
+        actual = run([*options, "--backend", "gpu", fixture], False)
+        assert len(expected.stdout.splitlines()) == 32
+        compare(expected.stdout, actual.stdout, (frac, length))
+    print("8 accelerator framing comparisons passed")
+
+
 def check(args, folder):
     data = classic()
     cases = [
@@ -141,6 +196,7 @@ def check(args, folder):
     print(total, "windowed capture comparisons passed")
     if "gpu" in args.backends:
         partitions(args.exe, folder)
+        framing(args.exe, folder)
 
 
 if __name__ == "__main__":

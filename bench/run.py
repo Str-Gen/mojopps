@@ -46,6 +46,7 @@ def measure(args, backend, workers):
         "rows",
         "lanes",
         "host_decoded",
+        "gpu_indexed",
         "gpu_packets",
         "gpu_partitions",
         "gpu_fp64",

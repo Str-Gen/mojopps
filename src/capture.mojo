@@ -65,6 +65,30 @@ struct Interface(TrivialRegisterPassable):
         return Int64(sec) * 1_000_000 + Int64(frac)
 
 
+def plausible(data: ImmPointer[UInt8, _], var pos: Int, size: Int) -> Bool:
+    """Find a possible restart in classic little-endian microsecond data.
+
+    Two plausible records filter padding and payloads. Only exact agreement
+    with the previous segment's end can establish a boundary.
+    """
+    for _ in range(2):
+        if pos + 16 > size:
+            return False
+        var cap = word(data, pos + 8, False)
+        var wire = word(data, pos + 12, False)
+        if (
+            not cap
+            or cap > wire
+            or wire > MAX_SNAP
+            or word(data, pos + 4, False) >= 1_000_000
+        ):
+            return False
+        pos += 16 + Int(cap)
+        if pos == size:
+            return True
+    return True
+
+
 struct Segment(Movable):
     """Speculative classic-pcap index for an independent byte range."""
 
@@ -91,30 +115,12 @@ struct Segment(Movable):
         self.frames.clear()
         self.latest = -9223372036854775807
         var pos = begin
-        # A candidate need not be unique. Only the exact end of the
-        # preceding validated segment can certify a starting offset.
         if pos:
-            while pos < stop and pos + 16 <= size:
-                # Require two plausible records. Zero padding after a
-                # payload can otherwise mimic a timestamp and size.
-                var nxt = pos
-                for _ in range(2):
-                    if nxt + 16 > size:
-                        break
-                    var cap = word(data, nxt + 8, False)
-                    var wire = word(data, nxt + 12, False)
-                    if (
-                        not cap
-                        or cap > wire
-                        or wire > MAX_SNAP
-                        or word(data, nxt + 4, False) >= 1_000_000
-                    ):
-                        break
-                    nxt += 16 + Int(cap)
-                else:
-                    break
-                if nxt == size:
-                    break
+            while (
+                pos < stop
+                and pos + 16 <= size
+                and not plausible(data, pos, size)
+            ):
                 pos += 1
         self.start = pos
         while pos < stop and pos + 16 <= size and len(self.frames) < budget:
@@ -174,6 +180,9 @@ struct Reader(Movable):
         self.next_scan = -9223372036854775807
         self.last = 0
         self.truncated = False
+
+    def can_segment(self) -> Bool:
+        return self.header == 16 and not (self.ng or self.nano or self.big)
 
     def _interface(mut self, p: ImmPointer[UInt8, _], end: Int) raises:
         if end < 16:
@@ -357,8 +366,7 @@ struct Reader(Movable):
             workers > 1
             and capacity >= 2048
             and file.limit - base >= 131072
-            and not (self.ng or self.nano or self.big)
-            and self.header == 16
+            and self.can_segment()
         ):
             if self._index(
                 data,
