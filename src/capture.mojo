@@ -86,13 +86,15 @@ struct Interface(TrivialRegisterPassable):
         return Int64(sec) * 1_000_000 + Int64(frac)
 
 
-def plausible(data: ImmPointer[UInt8, _], var pos: Int, size: Int) -> Bool:
+def plausible[
+    records: Int = 2
+](data: ImmPointer[UInt8, _], var pos: Int, size: Int) -> Bool:
     """Find a possible restart in classic little-endian microsecond data.
 
-    Two plausible records filter padding and payloads. Only exact agreement
+    Consecutive headers filter padding and payloads. Only exact agreement
     with the previous segment's end can establish a boundary.
     """
-    for _ in range(2):
+    for _ in range(records):
         if pos + 16 > size:
             return False
         var cap = word(data, pos + 8, False)

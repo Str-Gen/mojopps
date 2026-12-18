@@ -8,6 +8,7 @@ the checked-out dependencies match the pinned commits.
 ## Code map
 
 - `src/main.mojo` selects the backend, output schema and memory plan.
+  `options.mojo` parses the command line and aggregates file statistics.
   `capture.mojo` frames the input. `framing.mojo` accelerates a subset of
   classic pcap. The CPU and GPU both use `packet.mojo` to decode packets.
 - `session.mojo`, `features.mojo` and `history.mojo` hold shared flow logic.
@@ -61,6 +62,16 @@ the checked-out dependencies match the pinned commits.
   The leading pair retained during device counting needs exact checks
   against the histogram. Charge its full allocation to the budget, even
   when the valid prefix is smaller. On rejection replay from byte zero.
+
+- Run `python tests/compare_tiled.py` and add `--gpus 2 --gpu-exchange peer`
+  or `--gpus 2 --gpu-exchange staged` on a pair. Add `--tiled` to
+  `tests/compare_parquet.py` for the six GPU schemas. In `tiled.mojo`,
+  keep the global scan threshold across tiles. Only a final file boundary
+  can force shutdown. Every `Cursor` in `continuation.mojo` owns its state
+  and intervals across tile launches. Probe immutable old representatives
+  only. Each new representative is unique within a grouped tile. Include
+  promotions, temporary stores and result arrays in `ledger.mojo` memory
+  accounting. Reject a speculative file before the first published row.
 
 ## Quick checks
 

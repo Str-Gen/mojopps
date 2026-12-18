@@ -140,7 +140,7 @@ while the batch and partition counts report maxima.
 | `gpu_compacted` | Input records split into two stable owner sequences |
 | `peer_bytes`, `staged_exchange_bytes` | Logical payload by inter-device transport |
 | `exchange_s`, `group_s`, `publish_s` | Wall time in exchange, grouping through count retrieval, and reduction through publication |
-| `gpu_partitions` | Disjoint key passes over the device packet buffer, zero on streaming inputs |
+| `gpu_partitions` | Disjoint key passes over the device packet buffer, zero with the CPU flow table |
 | `lanes`, `workers`, `max_batch` | Compiled UInt32 SIMD width, host worker count and largest actual batch |
 | `seconds`, `Mpps` | Time from opening the input to closing the output, and millions of decoded packets per second |
 | `frame_s`, `decode_s` | Host framing and decode stages, including transfers and device indexing in the latter |
@@ -234,6 +234,50 @@ the counting pass and all rereads of those files. `records` and the decode
 counters count each input record once. `gpu_indexed` describes device framing
 during the counting pass. Check `gpu_packets` and `host_packets` separately
 to see where aggregation happened.
+
+**Single-pass GPU state.** For large classic little-endian microsecond
+pcaps with a known upper bound on distinct flows, try the following.
+
+```sh
+build/mojopps --backend gpu --gpu-stream-keys 1000000 --gpu-tile-mib 256 \
+  --window-mib 16 --gpu-memory-mib 6200 --stats --output csv \
+  --export-path flows.csv capture.pcap
+```
+
+This opt-in path keeps one state per complete bidirectional key on its
+owning device. Each input tile reuses the table and discards its temporary
+packet store. A capture clock update reaches even a flow absent from that
+tile. Add `--gpus 2` to read two adjacent ranges concurrently and route
+them in capture order. The per-reader tile target must be a multiple of
+the window size. Omit it to derive a target from the remaining budget.
+Automatic I/O uses positioned reads. Use a positive scan interval and at
+least one host worker per device. This path selects device decoding and
+split routing on a pair. It cannot combine with mmap, stripes, extra hash
+partitions or UNSW.
+
+Size the table for the maximum number of *distinct keys per device per
+file*, including closed flows. Leave room for ownership skew. CSV and
+Parquet reserve two output slots per key in a shared per-device arena.
+Count-only execution accumulates tile totals without reserving any rows.
+With `--stats`, `stream_fixed` gives the permanent device bytes per owner
+and `tile_limit` bounds records per reader. Check that `stream_files`
+equals `files`. The counters include completed tiles, peak keys on one
+owner and promotions to full TCP history storage.
+
+For a two-device input the second range starts at a speculative record
+boundary. If the preceding reader disagrees, the new reader discards
+that range and rereads it from the exact position. Check `stream_repairs`
+for such retries and `discarded_records` for their discarded decoded
+prefixes. Normal record counters count each record once.
+
+The transaction publishes rows only after the final tile. A malformed
+range, insufficient capacity, excessive collision chain or more than
+4,096 packets of one key in one tile can cause a retry using the ordinary
+streaming CPU table. A `stream_rejected` line reports the reason and the
+number of completed tiles. State codes 1, 2 and 3 indicate the key table,
+TCP history pool and output arena respectively. Increase the key limit
+for the first two, or use stripes for captures with frequent exports.
+An output error after publication begins propagates directly.
 
 **Two devices.** Use `--backend gpu --gpus 2` to distribute a resident
 capture. Each bidirectional key

@@ -26,6 +26,8 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --gpu-exchange auto|peer|staged   Transfer policy for two devices
   --gpu-memory-mib N             Resident flow budget, excluding I/O and context
   --gpu-stripes N                Route keys in N bounded passes per device
+  --gpu-stream-keys N            Keep state for N distinct keys per GPU across tiles
+  --gpu-tile-mib N               Target per-reader tile, a multiple of --window-mib
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
   --window-mib N                 Staging window size, default 8 MiB
   --threads N                    Host workers (default physical cores)
@@ -50,6 +52,8 @@ struct Options(Movable):
     var decoder: DecodePolicy
     var partitions: Int
     var stripes: Int
+    var stream_keys: Int
+    var tile: Int
     var budget: Int
     var io: String
     var window: Int
@@ -75,6 +79,8 @@ struct Options(Movable):
         self.decoder = DecodePolicy()
         self.partitions = 1
         self.stripes = 0
+        self.stream_keys = 0
+        self.tile = 0
         self.budget = Int.max
         self.io = "auto"
         self.window = 8
@@ -86,6 +92,7 @@ struct Options(Movable):
         self.profile = False
         self.policy = Policy(3601_000_000, 121_000_000, 0)
         self.scan = 60_000_000
+        var routing = False
         var i = 1
         while i < len(args):
             ref arg = args[i]
@@ -128,6 +135,7 @@ struct Options(Movable):
                         if self.gpus != 1 and self.gpus != 2:
                             raise Error("Choose one or two devices")
                     case "--gpu-routing":
+                        routing = True
                         if v != "mirror" and v != "compact" and v != "split":
                             raise Error(
                                 "Choose mirror, compact or split for routing"
@@ -149,6 +157,16 @@ struct Options(Movable):
                         self.stripes = Int(v)
                         if self.stripes < 1 or self.stripes > 128:
                             raise Error("Use 1 to 128 GPU stripes")
+                    case "--gpu-stream-keys":
+                        self.stream_keys = Int(v)
+                        if self.stream_keys < 1 or self.stream_keys > 1 << 26:
+                            raise Error(
+                                "Use 1 to 67108864 stream keys per owner"
+                            )
+                    case "--gpu-tile-mib":
+                        self.tile = Int(v)
+                        if self.tile < 1 or self.tile > 65536:
+                            raise Error("Use a tile of 1 to 65536 MiB")
                     case "--gpu-partitions":
                         self.partitions = Int(v)
                         if (
@@ -214,6 +232,30 @@ struct Options(Movable):
             raise Error("UNSW uses its own payload visibility and length rules")
         if self.gpus == 2 and self.backend != "gpu":
             raise Error("--gpus 2 requires --backend gpu")
+        if self.tile and (not self.stream_keys or self.tile % self.window):
+            raise Error("Use --gpu-stream-keys and a window-aligned GPU tile")
+        if self.stream_keys:
+            if (
+                self.backend != "gpu"
+                or self.decoder.host
+                or self.stripes
+                or self.projection.schema == UNSW
+                or self.partitions != 1
+                or (routing and not self.split)
+                or self.io == "mmap"
+                or not self.scan
+                or self.workers < self.gpus
+            ):
+                raise Error(
+                    "Incompatible GPU streaming policy or unsupported GPU"
+                    " schema"
+                )
+            self.decoder = DecodePolicy("device")
+            if self.gpus == 2:
+                self.split = True
+                self.compact = True
+            if self.io == "auto":
+                self.io = "pread"
         if self.stripes and (
             self.backend != "gpu"
             or self.compact
@@ -260,6 +302,12 @@ struct Report:
     var staged: Int
     var indexed: Int
     var stripes: Int
+    var stream_files: Int
+    var stream_tiles: Int
+    var stream_peak_keys: Int
+    var stream_promoted: Int
+    var stream_repairs: Int
+    var discarded_records: Int
     var routed_files: Int
     var visits: Int
     var split_records: Int
@@ -280,6 +328,12 @@ struct Report:
         self.staged = 0
         self.indexed = 0
         self.stripes = 0
+        self.stream_files = 0
+        self.stream_tiles = 0
+        self.stream_peak_keys = 0
+        self.stream_promoted = 0
+        self.stream_repairs = 0
+        self.discarded_records = 0
         self.routed_files = 0
         self.visits = 0
         self.split_records = 0
@@ -293,6 +347,8 @@ struct Report:
 
     def account(mut self, chunk: Fragment):
         self.records += chunk.records
+        self.stream_repairs += Int(chunk.repaired)
+        self.discarded_records += chunk.discarded
         self.largest_batch = max(self.largest_batch, chunk.largest_batch)
         self.staged += chunk.staged
         self.indexed += chunk.indexed
@@ -309,6 +365,14 @@ struct Report:
         self.staged += other.staged
         self.indexed += other.indexed
         self.stripes = max(self.stripes, other.stripes)
+        self.stream_files += other.stream_files
+        self.stream_tiles += other.stream_tiles
+        self.stream_peak_keys = max(
+            self.stream_peak_keys, other.stream_peak_keys
+        )
+        self.stream_promoted += other.stream_promoted
+        self.stream_repairs += other.stream_repairs
+        self.discarded_records += other.discarded_records
         self.routed_files += other.routed_files
         self.visits += other.visits
         self.split_records += other.split_records

@@ -43,6 +43,7 @@ from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
 from partition import prepare, distribute
 from replay import Owner, Router, Census, Distributor, Leading
 from device_replay import DeviceRouter
+from tiled import tiled_capture
 
 
 def parallel_capture[
@@ -371,6 +372,8 @@ def resident[
         )
     if limit < 1:
         return False
+    if opt.stream_keys:
+        return tiled_capture[M](gpu, opt, path, file, output, report, budget)
     if opt.stripes:
         var batch = min(opt.batch, file.size // 12 + 1)
         if opt.decoder.device:
@@ -629,6 +632,18 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             "wire" if opt.use_wire else "captured",
             "gpu_stripes",
             report.stripes,
+            "stream_files",
+            report.stream_files,
+            "stream_tiles",
+            report.stream_tiles,
+            "stream_peak_keys",
+            report.stream_peak_keys,
+            "stream_promoted",
+            report.stream_promoted,
+            "stream_repairs",
+            report.stream_repairs,
+            "discarded_records",
+            report.discarded_records,
             "routed_files",
             report.routed_files,
             "route_visits",

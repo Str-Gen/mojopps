@@ -53,8 +53,11 @@ def command(args, backend, workers, *, discard=True):
                 cmd.extend(["--gpu-routing", args.gpu_routing])
             if args.gpu_exchange:
                 cmd.extend(["--gpu-exchange", args.gpu_exchange])
-        for flag in ("io", "batch", "window_mib", "gpu_partitions", "gpu_memory_mib", "gpu_stripes"):
-            option = getattr(args, flag)
+        for flag in (
+            "io", "batch", "window_mib", "gpu_partitions", "gpu_memory_mib",
+            "gpu_stripes", "gpu_stream_keys", "gpu_tile_mib",
+        ):
+            option = getattr(args, flag, None)
             if option is not None and (not flag.startswith("gpu_") or backend == "gpu"):
                 cmd.extend(["--" + flag.replace("_", "-"), str(option)])
     cmd.extend(["--output", args.output])
@@ -91,7 +94,13 @@ def measure(args, backend, workers):
     for key in ("seconds", "frame_s", "decode_s", "Mpps"):
         row[key] = float(row[key])
     # Historical binaries do not emit the per-device counters.
-    for key in ("gpu_stripes", "routed_files", "route_visits", "gpu0_packets", "gpu1_packets", "gpu_compacted", "range1_records", "gpu0_decoded", "gpu1_decoded", "split_records", "host_packets", "peer_bytes", "staged_exchange_bytes"):
+    for key in (
+        "gpu_stripes", "routed_files", "route_visits", "gpu0_packets",
+        "gpu1_packets", "gpu_compacted", "range1_records", "gpu0_decoded",
+        "gpu1_decoded", "split_records", "host_packets", "peer_bytes",
+        "staged_exchange_bytes", "stream_files", "stream_tiles",
+        "stream_peak_keys", "stream_promoted", "stream_repairs", "discarded_records",
+    ):
         if key in row:
             row[key] = int(row[key])
     for key in ("exchange_s", "group_s", "publish_s", "clocks_s"):
@@ -107,6 +116,21 @@ def measure(args, backend, workers):
         raise RuntimeError("Unexpected packet length policy")
     if backend == "gpu":
         policy = getattr(args, "gpu_decode", None)
+        if getattr(args, "gpu_stream_keys", None):
+            if (
+                row.get("stream_files") != row["files"]
+                or row["stream_tiles"] < row["files"]
+                or row["stream_peak_keys"] > args.gpu_stream_keys
+                or row["host_decoded"] or row["host_packets"]
+                or row["gpu_packets"] != row["packets"]
+                or (args.gpu_exchange == "peer" and row["staged_exchange_bytes"])
+                or (args.gpu_exchange == "staged" and row["peer_bytes"])
+            ):
+                raise RuntimeError(f"Persistent GPU processing failed: {row}")
+            if args.gpus == 2:
+                check_split(row, "device")
+                if min(row["gpu0_packets"], row["gpu1_packets"]) <= 0:
+                    raise RuntimeError("One owner did no aggregation")
         if args.gpu_stripes and (
             row.get("gpu_stripes") != args.gpu_stripes
             or row.get("routed_files") != row["files"]
@@ -153,6 +177,10 @@ def bench(args):
         raise ValueError("Select each backend once")
     if args.gpus and "gpu" not in targets:
         raise ValueError("--gpus needs a GPU benchmark")
+    if args.gpu_tile_mib and not args.gpu_stream_keys:
+        raise ValueError("A tile size requires --gpu-stream-keys")
+    if args.gpu_stream_keys and "gpu" not in targets:
+        raise ValueError("Persistent state requires a GPU benchmark")
     if args.gpu_stripes and "gpu" not in targets:
         raise ValueError("--gpu-stripes needs a GPU benchmark")
     if args.gpu_decode and "gpu" not in targets:
@@ -235,6 +263,8 @@ def bench(args):
                     "gpu_memory_mib": args.gpu_memory_mib,
                     "gpu_partitions": args.gpu_partitions,
                     "gpu_stripes": args.gpu_stripes,
+                    "gpu_stream_keys": args.gpu_stream_keys,
+                    "gpu_tile_mib": args.gpu_tile_mib,
                     "samples": runs,
                 },
                 f,
@@ -260,6 +290,8 @@ if __name__ == "__main__":
     cli.add_argument("--profile", action="store_true", help="Fence and time individual GPU stages")
     cli.add_argument("--gpu-partitions", type=int)
     cli.add_argument("--gpu-stripes", type=int)
+    cli.add_argument("--gpu-stream-keys", type=int)
+    cli.add_argument("--gpu-tile-mib", type=int)
     cli.add_argument("--gpu-memory-mib", type=int)
     cli.add_argument(
         "--backends", choices=["cpu", "gpu", "rust"], nargs="+", default=["cpu", "gpu", "rust"]

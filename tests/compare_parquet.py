@@ -127,12 +127,36 @@ def check(args, folder):
         for schema in SCHEMAS:
             for clean in (False, True):
                 case(fixture, schema, clean, group_sizes=[8192, 17])
+    if args.tiled:
+        from compare_multi import counters, split_input
+
+        fixture.write_bytes(split_input())
+        opts = [
+            "--expiration-check-interval", "5", "--active-timeout", "18",
+            "--idle-timeout", "4", "--early-export", "3", "--output", "parquet",
+        ]
+        for schema in SCHEMAS[:-1]:
+            for clean in (False, True):
+                flags = [*opts, "-f", schema]
+                if clean:
+                    flags.append("--drop-contaminant-features")
+                run([args.rust, "--threads", "1", *flags, "--export-path", ref, "pcap", fixture])
+                result = run([
+                    *program(args, "gpu", schema), "--gpu-stream-keys", "16384", "--stats",
+                    "--gpu-tile-mib", "1", "--window-mib", "1", "--threads", "4",
+                    *flags, "--export-path", actual, fixture,
+                ])
+                stats = counters(result)
+                assert stats["stream_files"] == "1" and int(stats["stream_tiles"]) >= 2, stats
+                verify(pq.read_table(ref), cross_read(actual), ("tiled", schema, clean))
+                count += 1
     print(f"{count} typed Parquet comparisons passed")
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     device_options(cli)
+    cli.add_argument("--tiled", action="store_true", help="Also test bounded GPU state across tiles")
     cli.add_argument("--exe", type=Path, default=ROOT / "build/mojopps")
     cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
     cli.add_argument("--backends", nargs="+", default=["cpu"])

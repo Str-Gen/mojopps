@@ -62,7 +62,7 @@ python bench/sweep.py build/outsize.pcap build/variants.json \
 
 Set `exe` per entry to compare different binaries. Other per-entry keys
 are `io`, `batch`, `threads`, `window_mib`, `gpu_partitions`,
-`gpu_memory_mib`, `gpu_stripes`, `gpus`, `gpu_routing`, `gpu_decode` and `gpu_exchange`. Keep both
+`gpu_memory_mib`, `gpu_stripes`, `gpu_stream_keys`, `gpu_tile_mib`, `gpus`, `gpu_routing`, `gpu_decode` and `gpu_exchange`. Keep both
 devices visible in single and dual trials when comparing startup costs.
 With `--gpu-routing split`, both this sweep and `run.py --require-gpu`
 require successful parallel input on every file. For `--gpu-decode auto`
@@ -250,3 +250,18 @@ materialization, readback and formatting to an already open null sink.
 Both exclude process and device startup, reading, decoding, the initial
 distinct-key sketch, owner routing and file open/close. Report these as
 resident aggregation rates. They do not measure capture ingestion.
+
+### Persistent GPU state
+
+```sh
+python bench/run.py capture.pcap --backends gpu --require-gpu --runs 5 \
+    --gpu-memory-mib 6200 --gpu-stream-keys 1000000 --gpu-tile-mib 256 \
+    --window-mib 16 --threads 16 --io pread
+```
+
+When a key limit is supplied both benchmark scripts require successful
+streaming on every file, complete device decoding and complete aggregation.
+A two-GPU run must also report both readers, both owners and the requested
+exchange method. Record `stream_tiles`, `stream_peak_keys` and `stream_promoted`
+along with the configured key bound. The tile argument sets a target per
+reader. Compare against a stripe count that fits the same budget.

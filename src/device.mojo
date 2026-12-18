@@ -256,7 +256,13 @@ struct Runs(Movable):
         slots.enqueue_fill(0)
         self.counts.enqueue_fill(0)
         self.totals.enqueue_fill(0)
+        self.packets = 0
+        self.distinct = 0
+        self.spilled = 0
         start = stages.wait["reserve"](ctx, start)
+        if not n:
+            # Empty persistent owners can still have pending expirations.
+            return
         ctx.enqueue_function[assign](
             packets,
             slots,
@@ -295,9 +301,6 @@ struct Runs(Movable):
             block_dim=BLOCK,
         )
         _ = stages.wait["scatter"](ctx, start)
-        self.packets = 0
-        self.distinct = 0
-        self.spilled = 0
 
     def finish(mut self, ctx: DeviceContext[], mut stages: Stages) raises:
         var start = stages.now()

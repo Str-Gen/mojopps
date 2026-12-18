@@ -496,6 +496,7 @@ def distribute(
     packets1: Buffer,
     var a: Routes,
     var b: Routes,
+    allow_empty: Bool = False,
 ) raises -> Optional[Split]:
     """Pack local keys directly and exchange only the two remote prefixes.
 
@@ -504,9 +505,13 @@ def distribute(
     """
     var n0 = a.left() + b.left()
     var n1 = a.right() + b.right()
-    if min(n0, n1) < 1 or max(n0, n1) > 1 << 30:
+    if (not allow_empty and min(n0, n1) < 1) or max(n0, n1) > 1 << 30:
         return None
-    var stores = _reuse(ctx, partner, packets0, packets1, a, b)
+    # A streaming tile may have no packets on one side. It still
+    # supplies clock events and can close that owner's earlier flows.
+    var stores: Optional[Stores] = None
+    if n0 and n1:
+        stores = _reuse(ctx, partner, packets0, packets1, a, b)
     if not stores:
         stores = _separate(ctx, partner, packets0, packets1, a, b)
     if not stores:

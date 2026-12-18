@@ -1,0 +1,155 @@
+"""Exercise cross-tile state, capture clocks and atomic GPU publication."""
+
+import argparse
+import random
+import struct
+import tempfile
+from pathlib import Path
+
+from compare import HEADER, REFERENCE, ROOT, SCHEMAS, compare, frame, record, run
+from compare_io import collisions, ng
+from compare_multi import counters, split_input
+
+
+def history(keys=3):
+    """Wrap, promote both directions, overflow the 1024-range cap and revisit."""
+    headers = [frame(k, proto=17) for k in range(500, 787)]
+    block = bytearray(HEADER)
+    for i in range(65536):
+        index, side = divmod(i, 2)
+        if i % 16 < 2:
+            packet = frame(
+                4000 + (index // 8) % keys, side, payload=b"abc",
+                seq=(0xFFFFFF00 + (index // (8 * keys)) * 7) % (1 << 32),
+            )
+        elif i % 16 == 2:
+            packet = frame(4000, seq=0xFFFFFF00, payload=b"abc")
+        else:
+            packet = headers[i % len(headers)]
+        block.extend(record(i * 3, packet.ljust(112, b"\0")))
+    return block
+
+
+def absent(seed):
+    """A missing key can expire on an invalid frame in a different tile."""
+    rng = random.Random(seed)
+    data = bytearray(HEADER)
+    frames = [frame(1300 + i // 2, i % 2, proto=17) for i in range(512)]
+    for i in range(65536):
+        t = i * 31
+        if i in (0, 100, 55000):
+            packet = frame(700, i > 0, seq=19, payload=b"state")
+        elif i in (16384, 16385, 32768, 65535):
+            t = {16384: 8, 16385: 10, 32768: 15, 65535: 28}[i] * 1_000_000
+            packet = b""
+        else:
+            packet = rng.choice(frames)
+        data.extend(record(t, packet.ljust(112, b"\0")))
+    return data
+
+
+def verify(args, folder):
+    fixture = folder / "test.pcap"
+    csv = folder / "reference.csv"
+    command = [
+        args.exe, "--backend", "gpu", "--gpus", str(args.gpus), "--stats",
+        "--threads", "4", "--window-mib", "1", "--gpu-tile-mib", "1",
+        "--gpu-exchange", args.gpu_exchange,
+    ]
+    clocks = [
+        "--expiration-check-interval", "5", "--active-timeout", "18",
+        "--idle-timeout", "4", "--early-export", "3",
+    ]
+    successes = 0
+
+    def prove(data, label, flags=(), keys=16384, *, fallback=None, rust=False, extra=()):
+        nonlocal successes
+        fixture.write_bytes(data)
+        if rust:
+            run([
+                args.rust, "--threads", "1", "--header", "--output", "csv",
+                "--export-path", csv, *flags, "pcap", fixture,
+            ])
+            expected = csv.read_text()
+        else:
+            expected = run([args.exe, "--backend", "cpu", *flags, fixture]).stdout
+        result = run([*command, "--gpu-stream-keys", str(keys), *extra, *flags, fixture])
+        compare(expected, result.stdout, label)
+        stats = counters(result)
+        if fallback:
+            assert f"stream_rejected {fallback}" in result.stderr, result.stderr
+            assert stats["stream_files"] == stats["gpu_packets"] == "0", stats
+        else:
+            assert stats["stream_files"] == "1" and int(stats["stream_tiles"]) >= 2, result.stderr
+            assert stats["packets"] == stats["gpu_packets"] and int(stats["packets"]) > 0, stats
+            assert stats["host_packets"] == stats["host_decoded"] == "0", stats
+            if args.gpus == 2:
+                for k in ("gpu0_packets", "gpu1_packets", "gpu0_decoded", "gpu1_decoded"):
+                    assert int(stats[k]) > 0, stats
+                peer, staged = int(stats["peer_bytes"]), int(stats["staged_exchange_bytes"])
+                assert (peer > 0) != (staged > 0), stats
+                if args.gpu_exchange != "auto":
+                    assert (peer > 0) == (args.gpu_exchange == "peer"), stats
+        successes += 1
+        return stats
+
+    samples = split_input()
+    for feature in SCHEMAS[:-1]:
+        for clean in ([], ["--drop-contaminant-features"]):
+            prove(samples, (feature, clean), ["-f", feature, *clocks, *clean], rust=True)
+    for seed in (17, 1337):
+        prove(absent(seed), ("absent", seed), ["-f", "rustiflow", *clocks], rust=True)
+    long_history = history()
+    stats = prove(long_history, "wide history", ["-f", "rustiflow"], rust=True)
+    assert int(stats["stream_promoted"]) == 3, stats
+    counted = run([*command, "--gpu-stream-keys", "16384", "-o", "none", fixture, fixture])
+    count_stats = counters(counted)
+    assert count_stats["stream_files"] == "2", count_stats
+    assert int(count_stats["rows"]) == 2 * int(stats["rows"]), count_stats
+    prove(samples, "output overflow", ["-f", "basic", *clocks], 96, fallback="state code 3")
+    prove(history(97), "history overflow", keys=512, fallback="state code 2")
+    prove(long_history, "memory budget", fallback="budget", extra=["--gpu-memory-mib", "2"])
+    # Each tile fits. Only the accumulated cardinality exceeds the limit.
+    fresh = HEADER + b"".join(
+        record(i, frame(6400 + i // 128, proto=17).ljust(112, b"\0"))
+        for i in range(8 * 8192)
+    )
+    prove(fresh, "key overflow", keys=160, fallback="state code 1")
+    prove(ng(), "pcapng", fallback="boundary")
+    # The first seven windows are valid. A retry must reproduce the
+    # valid prefix only once, even after earlier tiles generated exports.
+    for offset in ((6 << 20) + 24, (7 << 20) + 24 + 128 * 31, -1):
+        data = samples.copy()
+        if offset < 0:
+            data.pop()
+        else:
+            struct.pack_into("<I", data, offset + 4, 1_000_000)
+        fixture.write_bytes(data)
+        expected = run([args.exe, "--backend", "cpu", *clocks, fixture], offset < 0)
+        got = run([*command, "--gpu-stream-keys", "16384", *clocks, fixture], offset < 0)
+        compare(expected.stdout, got.stdout, ("prefix", offset))
+        assert ("truncated" in got.stderr) == (offset < 0), got.stderr
+        assert "stream_rejected" in got.stderr, got.stderr
+        successes += 1
+    if args.gpus == 2:
+        fake = samples.copy()
+        mark = 5 << 20
+        fake[mark:mark + 24] = record(73, bytes(8))
+        stats = prove(fake, "false restart", ["-f", "rustiflow", *clocks], rust=True)
+        assert stats["stream_repairs"] == "1" and int(stats["discarded_records"]) > 0, stats
+    else:
+        prove(collisions(), "probe bound", keys=512, fallback="spill")
+    for option in (["--gpu-decode", "host"], ["--gpu-stripes", "2"],
+                   ["--io", "mmap"], ["--gpu-stream-keys", "0"], ["-f", "unsw-nb15"]):
+        run([*command, "--gpu-stream-keys", "64", *option, fixture], False)
+    print(f"{successes} streaming comparisons passed")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--exe", type=Path, default=ROOT / "build/mojopps")
+    cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
+    cli.add_argument("--gpu-exchange", choices=["auto", "staged", "peer"], default="auto")
+    cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
+    with tempfile.TemporaryDirectory() as tmp:
+        verify(cli.parse_args(), Path(tmp))

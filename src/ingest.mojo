@@ -38,6 +38,8 @@ struct Fragment(Movable):
     var last: Int64
     var next_scan: Int64
     var truncated: Bool
+    var repaired: Bool
+    var discarded: Int
     var records: Int
     var largest_batch: Int
     var staged: Int
@@ -53,6 +55,8 @@ struct Fragment(Movable):
         self.last = 0
         self.next_scan = 0
         self.truncated = False
+        self.repaired = False
+        self.discarded = 0
         self.records = 0
         self.largest_batch = 0
         self.staged = 0
@@ -68,6 +72,7 @@ struct Fragment(Movable):
         plan: ReadPlan,
         first: Int,
         stop: Int,
+        next_scan: Int64 = Int64.max,
     ) raises -> Bool:
         """Read complete records whose headers start before the aligned stop."""
         comptime stride = size_of[Packet]()
@@ -79,9 +84,9 @@ struct Fragment(Movable):
                 return False
         if first:
             reader.pos = first
-            # The predecessor's scan threshold is unknown until both reads
-            # complete. Resolve it from the validated timestamps at the join.
-            reader.next_scan = Int64.max
+            # A resumed prefix has an exact threshold. The speculative
+            # second range suppresses scans until both reads have joined.
+            reader.next_scan = next_scan
         var storage = Staging[Frame](gpu.ctx, min(limit, plan.batch))
         ref frames = storage.data
         var staging = List[Packet]()
@@ -278,11 +283,11 @@ def resolve_clocks(
     return True
 
 
-def _candidate(mut file: FileWindows, mark: Int) raises -> Int:
+def _candidate[records: Int](mut file: FileWindows, mark: Int) raises -> Int:
     file.select(mark)
     var data = file.view(mark)
     for i in range(min(len(data), MAX_SNAP + 16)):
-        if plausible(data.unsafe_ptr(), i, len(data)):
+        if plausible[records](data.unsafe_ptr(), i, len(data)):
             return mark + i
     return -1
 
@@ -295,17 +300,24 @@ def read_pair(
     mark: Int,
     mut left: Fragment,
     mut right: Fragment,
+    begin: Int = 0,
+    stop: Int = Int.max,
+    next_scan: Int64 = Int64.max,
+    repair: Bool = False,
 ) raises -> Bool:
     """Read two ranges on independent streams, without publishing any rows.
 
     The first range stops after the record spanning the window-aligned
     mark. A possible restart for the second must agree *exactly* with
-    that position. Any ambiguity lets the ordinary checked reader retry.
+    that position. When a table spans tiles the verified left prefix
+    lets us recover the second range without rereading the whole file.
     """
     if first.size != second.size or not plan.scan or not mark:
         return False
-    var start = _candidate(second, mark)
-    if start < 0:
+    var start = _candidate[4](second, mark) if repair else _candidate[2](
+        second, mark
+    )
+    if start < 0 and not repair:
         return False
     var a = Pointer(to=left)
     var b = Pointer(to=right)
@@ -314,31 +326,47 @@ def read_pair(
     var other = GPU(gpu.partner.value().ctx)
     var flags = List[Int](length=2, fill=0)
     var done = flags.unsafe_ptr()
-    var end = second.size
+    var end = min(second.size, stop)
 
     def load(i: Int) {imm}:
         # SAFETY: each worker borrows its own descriptor and fragment.
         # Neither the pointers nor either context escape the join.
         try:
             if i:
+                if start < 0:
+                    return
                 done.unsafe_offset(i)[] = Int(
                     b[].read(other, input1[], plan, start, end)
                 )
             else:
-                done[] = Int(a[].read(gpu, input0[], plan, 0, mark))
+                done[] = Int(
+                    a[].read(gpu, input0[], plan, begin, mark, next_scan)
+                )
         except:
             # A speculative failure is retried on the ordinary path.
             # That reader reports the original error and its valid prefix.
             pass
 
     parallelize(load, 2, 2)
-    if not flags[0] or not flags[1]:
-        return False
     if (
-        left.truncated
-        or right.truncated
-        or left.end != start
-        or right.end != end
+        not flags[0]
+        or left.truncated
+        or left.end < mark
+        or left.end >= end
+        or not left.records
     ):
         return False
-    return left.records > 0 and right.records > 0
+    if left.end != start:
+        if not repair:
+            return False
+        # The candidate can lie *inside* a packet, even when several
+        # plausible headers follow. Drop the whole speculative fragment.
+        var discarded = right.records
+        right = Fragment(other.ctx, right.stages.enabled)
+        right.repaired = True
+        right.discarded = discarded
+        if not right.read(other, second, plan, left.end, end):
+            return False
+    elif not flags[1]:
+        return False
+    return not right.truncated and right.end >= end and right.records > 0
