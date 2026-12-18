@@ -116,6 +116,7 @@ def try_window(
         grid_dim=ceildiv(segments, THREADS),
         block_dim=THREADS,
     )
+    file.prepare_next()
     ctx.enqueue_copy(host.unsafe_ptr(), meta)
     ctx.synchronize()
     var total = 0
