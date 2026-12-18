@@ -5,7 +5,7 @@ from max.algorithm import parallelize
 from flywheel import FileWindows
 
 comptime MAX_SNAP = 262144
-comptime MAX_WINDOW = 128 * 1024 * 1024
+comptime MAX_WINDOW = 512 * 1024 * 1024
 comptime SECTION = 0x0A0D0D0A
 
 

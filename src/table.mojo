@@ -2,6 +2,9 @@
 
 from parquet import Output, RowBuffer
 from std.hash import Hasher
+from std.sys import size_of
+from std.bit import next_power_of_two
+from std.math import ceildiv
 from max.algorithm import parallelize
 from packet import Packet
 from history import History
@@ -172,10 +175,14 @@ struct Table[M: Metrics](Movable):
         self.workers = workers
         self.pending = []
         self.watermark = Int64.min
-        # Detailed flow state spans many cache lines. More shards keep
-        # its working set smaller during each ordered traversal.
-        comptime per_worker = 8 if Self.M == Detailed else 2
-        var count = min(512, workers * per_worker) if workers > 1 else 1
+        # A shard holding larger entries needs fewer keys to fill a cache.
+        # Split in proportion to entry size, rounded to whole packet slots.
+        comptime per_worker = Int(
+            next_power_of_two(
+                UInt32(ceildiv(size_of[Entry[Self.M]](), size_of[Packet]()))
+            )
+        )
+        var count = min(1024, workers * per_worker) if workers > 1 else 1
         self.shards = List[Shard[Self.M]](
             length=count,
             fill_with=lambda i {policy, output}: Shard[Self.M](policy, output),
@@ -183,6 +190,19 @@ struct Table[M: Metrics](Movable):
         self.routes = List[List[UInt64]](
             length=count * workers, fill_with=lambda i: List[UInt64]()
         )
+
+    def batch_hint(self, initial: Int) -> Int:
+        # Revisit a key several times per traversal when the open table
+        # outgrows cache. Keep batch storage comparable to live flow state,
+        # including a speculative frame, the checked frame and a route.
+        comptime cost = size_of[Packet]() + 2 * size_of[Frame]() + size_of[
+            UInt64
+        ]()
+        var live = 0
+        for i in range(len(self.shards)):
+            live += len(self.shards[i].live)
+        var hint = live * size_of[Entry[Self.M]]() // cost
+        return min(initial * 8, max(initial, hint))
 
     def batch(
         mut self,

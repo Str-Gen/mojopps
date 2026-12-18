@@ -45,6 +45,7 @@ struct Options(Movable):
     var window: Int
     var workers: Int
     var batch: Int
+    var adaptive: Bool
     var projection: Projection
     var names: Bool
     var stats: Bool
@@ -157,6 +158,7 @@ struct Options(Movable):
                 var b = Path(self.path).stat()
                 if a.st_ino == b.st_ino and a.st_dev == b.st_dev:
                     raise Error("Cannot export over the input capture")
+        self.adaptive = self.backend == "cpu" and not self.batch
         if not self.batch:
             self.batch = 524288 if self.backend == "gpu" else min(
                 524288, 32768 * self.workers
@@ -165,6 +167,7 @@ struct Options(Movable):
 
 struct Report:
     var records: Int
+    var largest_batch: Int
     var decoded: Int
     var rows: Int
     var staged: Int
@@ -174,6 +177,7 @@ struct Report:
 
     def __init__(out self):
         self.records = 0
+        self.largest_batch = 0
         self.decoded = 0
         self.rows = 0
         self.staged = 0
@@ -183,6 +187,7 @@ struct Report:
 
     def add(mut self, other: Self):
         self.records += other.records
+        self.largest_batch = max(self.largest_batch, other.largest_batch)
         self.decoded += other.decoded
         self.rows += other.rows
         self.staged += other.staged
@@ -275,6 +280,7 @@ def resident[
             dense = host_count == 0
             report.staged += host_count
             report.records += len(frames)
+            report.largest_batch = max(report.largest_batch, len(frames))
             report.decode_time += perf_counter() - now
         if reader.truncated:
             break
@@ -330,10 +336,23 @@ def stream[
             decoder.run[M == Unsw](file, base, frames, packets, opt.workers)
             report.decode_time += perf_counter() - split
             report.records += len(frames)
+            report.largest_batch = max(report.largest_batch, len(frames))
             # Only the application profile reads validated TCP payloads.
             var raw = file.view(base)
             table.batch(packets, len(frames), reader.ticks, Span(frames), raw)
             table.flush(output)
+            if (
+                opt.adaptive
+                and len(frames) == capacity
+                and capacity < 8 * opt.batch
+            ):
+                # Grow geometrically, and only with enough input left to
+                # amortize reallocating the frame and packet workspaces.
+                var typical = max(1, reader.pos // report.records)
+                var remaining = (file.size - reader.pos) // typical
+                var hint = min(remaining // 4, table.batch_hint(opt.batch))
+                while 2 * capacity <= hint:
+                    capacity *= 2
         if err or reader.truncated:
             break
     report.decoded, report.rows = table.close(reader.last, output)
@@ -429,6 +448,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             opt.workers,
             "lanes",
             LANES,
+            "max_batch",
+            report.largest_batch,
             "files",
             len(opt.inputs),
             "records",
