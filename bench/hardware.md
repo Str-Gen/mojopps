@@ -109,3 +109,45 @@ Repeat with `--gpu-exchange staged`. Verify `split_records`, both device
 packet counts and exchange bytes. Racecheck covers shared-memory hazards
 inside kernels. Check inter-stream and host ordering separately with the
 differential suite.
+
+## Inspecting a separate process
+
+The production executable does not depend on NVML, Python or a profiler.
+Collect telemetry on a separate repetition. On Linux the audit needs
+glibc's loader and binutils.
+
+```sh
+uv run --script bench/telemetry.py --devices 0 1 --interval-ms 50 \
+  --jsonl build/devices.jsonl -- build/mojopps --stats --backend gpu \
+  --gpus 2 --gpu-routing split --threads 32 --io pread --window-mib 24 \
+  --output csv --export-path /dev/null build/outsize.pcap
+python bench/audit.py build/mojopps --backend gpu --gpus 2 \
+  --gpu-routing split --stats --threads 32 --io pread --window-mib 24 \
+  --output parquet --export-path /dev/null build/outsize.pcap
+```
+
+Use the **physical** NVML device numbers. The JSONL header records used
+bytes before launch. The last line has the exit code and elapsed seconds.
+All measurements are device wide. Sampled peaks can miss brief allocations
+and include other users of the device. Keep the baseline visible.
+Use the instantaneous samples for peak memory, power and clock range.
+Weight interval metrics by `dt` and report coverage. A missing metric
+means unavailable. The sampler leaves the device settings unchanged and
+spaces GPM samples by at least 120 ms to avoid repeating stale counters.
+Some devices cannot supply GPM.
+
+[NVML GPM](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlGpmEnums.html)
+reports PCIe and NVLink rates in MiB/s. Convert to decimal GB/s using
+`2**20 / 1e9`. Metric 10 estimates DRAM throughput as a percentage of
+the theoretical maximum. Where the reported clock represents two
+transfers per cycle, estimate GB/s from `dram_bandwidth_pct / 100 *
+2 * mem_mhz * memory_bus_bits / 8000`. Use the separate
+`controller_active_pct` only for time spent active. Compare these
+samples with the validated bytes per elapsed second of a matching
+microbenchmark.
+
+The audit checks ELF dynamic dependencies and symbol names, runs the
+supplied workload and lists library basenames observed at initialization.
+It exits nonzero on a suspect dependency or a failed workload. Run it on
+each distinct path. Check source and code generation separately for
+static dependencies, stripped symbols and unexercised dispatch branches.
