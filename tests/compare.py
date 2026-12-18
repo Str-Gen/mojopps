@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "rf-offline-processing"
 DATA = REFERENCE / "rustiflow/tests/data"
-SCHEMAS = ("basic", "cidds", "cic", "rustiflow", "nfstream", "custom")
+SCHEMAS = ("basic", "cidds", "cic", "rustiflow", "nfstream", "custom", "unsw-nb15")
 HEADER = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
 
 
@@ -48,7 +48,7 @@ def frame(
         data = bytes([flags, 0]) + bytes(6)
     data = ext + data + payload
     if ipv6:
-        ip = struct.pack("!HHIHBB", 0x86DD, 0x6000, 0, len(data), proto, 60)
+        ip = struct.pack("!HIHBB", 0x86DD, 0x60000000, len(data), proto, 60)
     else:
         ip = struct.pack("!HBBHHHBBH", 0x0800, 69, 0, len(data) + 20, 0, frag, 62, proto, 0)
     return bytes(12) + ip + a + b + data
@@ -96,6 +96,53 @@ def adversarial():
     # Unsupported frames advance the global expiration clock too.
     packets.extend([(131_000_000, bytes(42)), (123_000_000, frame(1234, proto=17))])
     return HEADER + b"".join(record(t, p) for t, p in packets)
+
+
+def application():
+    packets = []
+
+    def add(t, *args, **kw):
+        packets.append(record(t, frame(*args, **kw)))
+
+    add(2_000_000, 80, flags=2, seq=100)
+    add(2_050_000, 53, proto=17)
+    add(2_125_000, 80, True, 18, 200, 101)
+    add(2_250_000, 80, False, 16, 101, 201, b"HE")
+    suffix = b"AD / HTTP/1.1\r\n\r\nGET /index HTTP/1.1\r\n\r\n"
+    add(2_375_000, 80, False, 16, 103, 201, suffix)
+    add(2_500_000, 80, False, 16, 103, 201, suffix)
+    reply = (
+        b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n"
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n"
+    )
+    for pos in range(0, len(reply), 13):
+        add(2_625_000 + pos, 80, True, 16, 201 + pos, 103 + len(suffix), reply[pos : pos + 13])
+    add(3_000_000, 21, flags=2, seq=900)
+    add(3_125_000, 21, False, 16, 901, 0, b"USER sample\r\nPA")
+    add(3_250_000, 21, False, 16, 916, 0, b"SS example\r\nQUIT\r\n")
+    add(
+        4_000_000,
+        8080,
+        seq=900,
+        payload=b"POST /path HTTP/1.1\r\nContent-Length: 4\r\n\r\ndata",
+        ipv6=True,
+    )
+    add(
+        4_000_100,
+        8080,
+        True,
+        16,
+        100,
+        0,
+        b"HTTP/1.0 200 OK\r\nContent-Encoding: gzip\r\n\r\nabc",
+        ipv6=True,
+    )
+    add(5_000_000, 8000, seq=123, payload=b"GET / HTTP/1.1\r\n")
+    add(5_000_100, 8000, seq=222, payload=b"\r\n")
+    for i in range(125):
+        add(8_000_000, 51000 + i, proto=17, ipv6=(i % 2 == 1))
+    add(12_000_000, 53000, proto=17)
+    return HEADER + b"".join(packets)
 
 
 def skew():
@@ -156,7 +203,8 @@ def compare(expected, actual, label):
         rows = list(csv.reader(io.StringIO(data)))
         assert rows, label
         assert all(len(r) == len(rows[0]) for r in rows), (label, "row width")
-        return rows[0], sorted(rows[1:])
+        ordered = "ct_srv_src" in rows[0]
+        return rows[0], rows[1:] if ordered else sorted(rows[1:])
 
     header, left = parse(expected)
     names, right = parse(actual)
@@ -203,11 +251,17 @@ def check(args, folder):
     section_file = folder / "sections.pcapng"
     section_file.write_bytes(mixed())
     cases.append((section_file, []))
+    app_file = folder / "application.pcap"
+    app_file.write_bytes(application())
     cases.extend((p, []) for p in args.extra)
     count = 0
     for p, extra in cases:
         for schema in args.schemas:
             for clean in (False, True):
+                if p == fixture and extra and schema == "unsw-nb15":
+                    # The final backwards jump violates this schema's
+                    # watermark. The rejection is tested separately below.
+                    continue
                 flags = ["-f", schema, *extra]
                 if clean:
                     flags.append("--drop-contaminant-features")
@@ -243,9 +297,38 @@ def check(args, folder):
                         ]
                     )
                     if p not in args.extra:
-                        assert f"reducer {backend} " in actual.stderr, actual.stderr
+                        expected_reducer = "cpu" if schema == "unsw-nb15" else backend
+                        assert f"reducer {expected_reducer} " in actual.stderr, actual.stderr
                     compare(expected, actual.stdout, (p.name, schema, clean, backend, extra))
                     count += 1
+    if "unsw-nb15" in args.schemas:
+        invalid = ["-f", "unsw-nb15", *opts, "pcap", fixture]
+        rejected = run([args.rust, "--threads", "1", "-o", "print", *invalid], False)
+        assert "watermark" in rejected.stderr
+        for backend in args.backends:
+            rejected = run([args.exe, "--backend", backend, *invalid], False)
+            assert "watermark" in rejected.stderr
+        for extra in [[], opts, ["--drop-contaminant-features"]]:
+            flags = ["-f", "unsw-nb15", *extra]
+            run(
+                [
+                    args.rust,
+                    "--threads",
+                    "1",
+                    "--header",
+                    *flags,
+                    "-o",
+                    "csv",
+                    "--export-path",
+                    ref_csv,
+                    "pcap",
+                    app_file,
+                ]
+            )
+            for backend in args.backends:
+                actual = run([args.exe, "--backend", backend, "--batch", "5", *flags, app_file])
+                compare(ref_csv.read_text(), actual.stdout, (app_file.name, backend, extra))
+                count += 1
     if "rustiflow" in args.schemas:
         # Force code paths that small fixtures cannot reach, including
         # arena growth, overflow of the history and selective host spill.

@@ -13,7 +13,9 @@ comptime LANES = simd_width_of[DType.uint32]()
 
 
 trait Decoder(Deinitable, Movable):
-    def run(
+    def run[
+        inspect: Bool
+    ](
         self,
         data: ImmPointer[UInt8, _],
         frames: List[Frame],
@@ -27,7 +29,9 @@ struct CPU(Decoder):
     def __init__(out self):
         pass
 
-    def run(
+    def run[
+        inspect: Bool
+    ](
         self,
         data: ImmPointer[UInt8, _],
         frames: List[Frame],
@@ -43,12 +47,16 @@ struct CPU(Decoder):
         def work(t: Int) {imm}:
             for i in range(t * tile, min((t + 1) * tile, n)):
                 # SAFETY: disjoint tiles in a pre-sized batch.
-                dst.unsafe_offset(i).unsafe_write(decode(data, frames[i]))
+                dst.unsafe_offset(i).unsafe_write(
+                    decode[inspect](data, frames[i])
+                )
 
         parallelize(work, ceildiv(n, tile), min(workers, ceildiv(n, tile)))
 
 
-def decode_kernel(
+def decode_kernel[
+    inspect: Bool
+](
     data: ImmPointer[UInt8, ImmUntrackedOrigin],
     index: ImmPointer[UInt8, ImmUntrackedOrigin],
     output: MutPointer[UInt8, MutUntrackedOrigin],
@@ -58,7 +66,9 @@ def decode_kernel(
     if i < Int(n):
         # SAFETY: aligned device buffers contain n complete records.
         var f = index.unsafe_bitcast[Frame]().unsafe_offset(i)[]
-        output.unsafe_bitcast[Packet]().unsafe_offset(i)[] = decode(data, f)
+        output.unsafe_bitcast[Packet]().unsafe_offset(i)[] = decode[inspect](
+            data, f
+        )
 
 
 struct GPU(Decoder):
@@ -67,7 +77,9 @@ struct GPU(Decoder):
     def __init__(out self) raises:
         self.ctx = DeviceContext()
 
-    def run(
+    def run[
+        inspect: Bool
+    ](
         self,
         data: ImmPointer[UInt8, _],
         frames: List[Frame],
@@ -77,11 +89,13 @@ struct GPU(Decoder):
         var dst = self.ctx.enqueue_create_buffer[DType.uint8](
             len(frames) * size_of[Packet]()
         )
-        self.decode_into(data, frames, dst)
+        self.decode_into[inspect](data, frames, dst)
         self.ctx.enqueue_copy(packets.unsafe_ptr().unsafe_bitcast[UInt8](), dst)
         self.ctx.synchronize()
 
-    def decode_into(
+    def decode_into[
+        inspect: Bool
+    ](
         self,
         data: ImmPointer[UInt8, _],
         frames: List[Frame],
@@ -103,7 +117,7 @@ struct GPU(Decoder):
         self.ctx.enqueue_copy(
             index, frames.unsafe_ptr().unsafe_bitcast[UInt8]()
         )
-        self.ctx.enqueue_function[decode_kernel](
+        self.ctx.enqueue_function[decode_kernel[inspect]](
             raw,
             index,
             dst,
@@ -129,12 +143,12 @@ struct GPU(Decoder):
             # SAFETY: CPU.run initializes the whole prefix in disjoint tiles
             # and Packet has no owning fields. Keep it alive through sync.
             staging.resize(unsafe_uninit_length=n)
-            CPU().run(data, frames, staging, workers)
+            CPU().run[False](data, frames, staging, workers)
             self.ctx.enqueue_copy(
                 dst, staging.unsafe_ptr().unsafe_bitcast[UInt8]()
             )
             self.ctx.synchronize()
             return n
-        self.decode_into(data, frames, dst)
+        self.decode_into[False](data, frames, dst)
         self.ctx.synchronize()
         return 0

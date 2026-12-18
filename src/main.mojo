@@ -8,9 +8,10 @@ from backend import CPU, GPU, Decoder, GPU_ENABLED, LANES
 from capture import Reader, Frame, Tick
 from mapping import Mapping
 from packet import Packet
-from schema import BASIC, CIDDS, RUSTIFLOW, NAMES, header
+from schema import BASIC, CIDDS, RUSTIFLOW, UNSW, NAMES, header
 from session import Policy, Metrics, Totals
 from features import Detailed
+from unsw import Unsw
 from export import Projection
 from table import Table
 from device import aggregate
@@ -18,7 +19,7 @@ from device import aggregate
 comptime HELP = """mojopps [options] [pcap] FILE...
   Multiple captures share one output header and close flows at each file boundary.
   --backend cpu|gpu              Default cpu
-  -f, --features NAME            rustiflow (default), basic, cidds, cic, nfstream, custom
+  -f, --features NAME            rustiflow (default), basic, cidds, cic, nfstream, custom, unsw-nb15
   -o, --output csv|print|none    Default print to stdout
   --export-path PATH             Write CSV to PATH (overwrites it)
   --no-header                    Suppress column names
@@ -298,12 +299,18 @@ def stream[
             # SAFETY: offsets are relative to the start of this window.
             if len(packets) < len(frames):
                 packets.resize(unsafe_uninit_length=len(frames))
-            decoder.run(
+            decoder.run[M == Unsw](
                 file.data().unsafe_offset(base), frames, packets, opt.workers
             )
             report.decode_time += perf_counter() - split
             report.records += len(frames)
-            table.batch(packets, len(frames), reader.ticks)
+            # SAFETY: this span borrows the remainder of the mapping. Only
+            # the application profile reads validated TCP payload ranges.
+            var raw = Span(
+                unsafe_ptr=file.data().unsafe_offset(base),
+                length=file.size - base,
+            )
+            table.batch(packets, len(frames), reader.ticks, Span(frames), raw)
             table.flush(output)
         if err or reader.truncated:
             break
@@ -329,7 +336,7 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
         if i:
             file = Mapping(opt.inputs[i])
         var part = Report()
-        comptime if D == GPU:
+        comptime if D == GPU and M != Unsw:
             if not resident[M](rebind[GPU](decoder), opt, file, output, part):
                 part = Report()
                 stream[M, D](opt, decoder, file, output, part)
@@ -377,6 +384,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
 def run[D: Decoder, //](opt: Options, decoder: D) raises:
     if opt.projection.schema == BASIC or opt.projection.schema == CIDDS:
         process[Totals, D](opt, decoder)
+    elif opt.projection.schema == UNSW:
+        process[Unsw, D](opt, decoder)
     else:
         process[Detailed, D](opt, decoder)
 

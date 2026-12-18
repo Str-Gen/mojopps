@@ -24,7 +24,9 @@ struct Packet(TrivialRegisterPassable):
     var length: UInt16
     var payload: UInt16
     var window: UInt16
-    var icmp: UInt16
+    # ICMP type and code, or a complete TCP payload offset for UNSW.
+    # The two uses are mutually exclusive so Packet stays 64 bytes.
+    var detail: UInt16
     var kind: UInt8
     var flags: UInt8
     var header: UInt8
@@ -71,7 +73,9 @@ struct Packet(TrivialRegisterPassable):
 
 
 @inline(.always)
-def decode(data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
+def decode[
+    inspect: Bool = False
+](data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
     var n = Int(frame.length)
     if n < 14:
         return Packet()
@@ -95,13 +99,18 @@ def decode(data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
     result.ts = frame.ts
     var pos: Int
     var end: Int
+    var declared: Int
+    var fragmented = False
     if et == 0x0800 and n >= l3 + 20:
         if word[.uint16](p, l3 + 6) & 0x1FFF:
             return Packet()
         var ihl = Int(p.unsafe_offset(l3)[] & 15) * 4
         result.length = word[.uint16](p, l3 + 2)
         pos = l3 + max(20, ihl)
-        end = min(n, pos + Int(result.length) - ihl)
+        declared = pos + Int(result.length) - ihl
+        end = min(n, declared)
+        comptime if inspect:
+            fragmented = (word[.uint16](p, l3 + 6) & 0x2000) != 0
         result.kind = p.unsafe_offset(l3 + 9)[]
         if result.kind > 127:
             return Packet()
@@ -110,7 +119,8 @@ def decode(data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
         result.dst[3] = word(p, l3 + 16)
     elif et == 0x86DD and n >= l3 + 40:
         pos = l3 + 40
-        end = min(n, pos + Int(word[.uint16](p, l3 + 4)))
+        declared = pos + Int(word[.uint16](p, l3 + 4))
+        end = min(n, declared)
         var proto = p.unsafe_offset(l3 + 6)[]
         for _ in range(8):
             if proto == 6 or proto == 17 or proto == 58 or proto == 1:
@@ -124,6 +134,8 @@ def decode(data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
                 case 44:
                     if word[.uint16](p, pos + 2) & 0xFFF8:
                         return Packet()
+                    comptime if inspect:
+                        fragmented |= (word[.uint16](p, pos + 2) & 1) != 0
                     size = 8
                 case 51:
                     size = (size + 2) * 4
@@ -135,7 +147,10 @@ def decode(data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
             return Packet()
         result.kind = proto | 128
         result.ttl = p.unsafe_offset(l3 + 7)[]
-        result.length = UInt16(n - l3)
+        comptime if inspect:
+            result.length = UInt16(min(65535, declared - l3))
+        else:
+            result.length = UInt16(n - l3)
         var ip = p.unsafe_offset(l3 + 8).unsafe_bitcast[UInt32]()
         result.src = byte_swap(ip.unsafe_load[width=4, alignment=1]())
         result.dst = byte_swap(ip.unsafe_load[width=4, alignment=1](4))
@@ -155,6 +170,14 @@ def decode(data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
             result.payload = UInt16(
                 max(0, available - max(20, Int(result.header)))
             )
+            comptime if inspect:
+                # The application profile counts declared segment lengths
+                # but only inspects complete payloads up to 16 KiB.
+                var start = pos + Int(result.header)
+                if not fragmented and result.header >= 20 and start <= declared:
+                    result.payload = UInt16(declared - start)
+                    if result.payload <= 16384 and declared <= n:
+                        result.detail = UInt16(start)
             result.flags = p.unsafe_offset(pos + 13)[]
             result.window = word[.uint16](p, pos + 14)
             result.seq = word(p, pos + 4)
@@ -162,7 +185,7 @@ def decode(data: ImmPointer[UInt8, _], frame: Frame) -> Packet:
         case 17:
             pass
         case 1 | 58:
-            result.icmp = word[.uint16](p, pos)
+            result.detail = word[.uint16](p, pos)
             return result
         case _:
             return Packet()

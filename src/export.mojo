@@ -63,8 +63,8 @@ struct Row[o: MutOrigin](ImplicitlyCopyable):
 
     def icmp(mut self, p: Packet, m: Detailed, reverse: Bool):
         var valid = p.proto() == 1 or p.proto() == 58
-        var t = Int(p.icmp >> 8) if valid else -1
-        var c = Int(p.icmp & 255) if valid else -1
+        var t = Int(p.detail >> 8) if valid else -1
+        var c = Int(p.detail & 255) if valid else -1
         self.add(
             c if reverse else t,
             t if reverse else c,

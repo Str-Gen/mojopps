@@ -6,7 +6,7 @@ from std.sys import size_of
 from max.algorithm import parallelize
 from max.gpu import WARP_SIZE
 from max.gpu.host import DeviceContext, DeviceBuffer
-from capture import Tick
+from capture import Tick, Frame
 from session import Metrics, Policy
 from features import Detailed
 from group import assign, allocate_runs, scatter, restore_order, gather, MAX_RUN
@@ -187,7 +187,13 @@ struct Runs(Movable):
                     subset.unsafe_ptr().unsafe_bitcast[UInt8](), dst
                 )
                 ctx.synchronize()
-            table.batch(subset, count, scans)
+            table.batch(
+                subset,
+                count,
+                scans,
+                ImmSpan[Frame, ImmStaticOrigin](),
+                ImmSpan[UInt8, ImmStaticOrigin](),
+            )
             table.flush(file)
         var (_, rows) = table.close(last, file)
         return rows

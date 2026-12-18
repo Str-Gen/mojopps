@@ -136,7 +136,7 @@ struct ICMP(Copyable):
         self.unreachable = 0
 
     def add(mut self, p: Packet):
-        var t = p.icmp >> 8
+        var t = p.detail >> 8
         if p.proto() == 1:
             self.requests += Int64(t == 8)
             self.replies += Int64(t == 0)

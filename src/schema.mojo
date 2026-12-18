@@ -6,6 +6,7 @@ comptime CIC = 2
 comptime RUSTIFLOW = 3
 comptime NFSTREAM = 4
 comptime CUSTOM = 5
+comptime UNSW = 6
 comptime NAMES = [
     StaticString("basic"),
     "cidds",
@@ -13,6 +14,7 @@ comptime NAMES = [
     "rustiflow",
     "nfstream",
     "custom",
+    "unsw-nb15",
 ]
 
 
@@ -193,4 +195,20 @@ def header(schema: Int, clean: Bool) -> String:
             "icmp_error_count,icmp_destination_unreachable_count"
         )
         return prefix^
+    if schema == UNSW:
+        var names = String() if clean else String("srcip,sport,dstip,dsport,")
+        names.write(
+            "proto,state,dur,sbytes,dbytes,sttl,dttl,sloss,dloss,service,Sload,Dload,Spkts,Dpkts,swin,dwin,"
+        )
+        if not clean:
+            names.write("stcpb,dtcpb,")
+        names.write("smeansz,dmeansz,trans_depth,res_bdy_len,Sjit,Djit,")
+        if not clean:
+            names.write("Stime,Ltime,")
+        names.write(
+            "Sintpkt,Dintpkt,tcprtt,synack,ackdat,is_sm_ips_ports,ct_state_ttl,ct_flw_http_mthd,"
+            "is_ftp_login,ct_ftp_cmd,ct_srv_src,ct_srv_dst,ct_dst_ltm,ct_src_ltm,ct_src_dport_ltm,"
+            "ct_dst_sport_ltm,ct_dst_src_ltm"
+        )
+        return names^
     return String()
