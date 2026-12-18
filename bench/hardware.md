@@ -151,3 +151,50 @@ supplied workload and lists library basenames observed at initialization.
 It exits nonzero on a suspect dependency or a failed workload. Run it on
 each distinct path. Check source and code generation separately for
 static dependencies, stripped symbols and unexercised dispatch branches.
+
+## Ordering and overlap
+
+```sh
+pixi run --locked mojo build bench/overlap.mojo -o build/overlap
+for policy in fence events; do
+    build/overlap "$policy" 1 1 5000 1
+    build/overlap "$policy" 1 1048579 64 1
+done
+build/overlap work 1 8388608 96 64
+```
+
+The arguments are policy, second device, words, repetitions per trial
+and mixing rounds. Use device 0 twice for a single-device correctness
+check. Trial zero warms the streams. Each of seven measured trials checks
+all destination words after timing. Allocation and validation are excluded.
+
+The chain changes each word after every transfer, then sends it back.
+It checks both directions of a producer-consumer dependency. The last
+column is microseconds per hop including submission, ordering, transfer,
+an increment kernel and amortized final synchronization. Policy 0 uses
+a host fence and 1 uses `enqueue_wait_for` on the receiving context.
+
+The work probe rotates four modes. Each device has separate queues for
+compute and DMA. Columns give the probe, mode, trial, seconds and nominal
+duplex bytes (only transferred in 0, 2 and 3). The mixing kernel performs
+a dependent sequence of integer shifts, XORs and multiplications. Its
+data are independent of the two immutable copy sources.
+
+On two H200s on the same host with Mojo 1.3.0, MAX 26.8.0 and driver
+580.178.04 the commands above gave the following medians and sample
+standard deviations in milliseconds.
+
+| Mode | Work | Median | SD |
+|---|---|---:|---:|
+| 0 | Simultaneous copies | 9.294 | 0.019 |
+| 1 | Kernels on both devices | 11.129 | 0.006 |
+| 2 | Finish both kernels' queues before copying | 20.432 | 0.058 |
+| 3 | Submit both kinds of work without an intervening fence | 11.205 | 0.006 |
+
+NVLink data counters advanced by exactly 72 GiB per direction per
+device across the eight trials and three copy modes. The simultaneous
+case took only 0.075 ms more than the slower isolated operation. This
+is an upper bound on the opportunity to hide transfers behind independent
+work. A dependent hop took 13.10 µs with a fence and 21.43 µs with a
+queued wait for one word, or 29.37 and 35.05 µs for 1,048,579 words.
+The best choice depends on when the consumer needs the data.
