@@ -43,12 +43,13 @@ struct Staging[T: Copyable & Deinitable](Movable):
                 pass
 
     def __deinit__(deinit self):
-        # An output error may have interrupted a double-buffered copy.
+        # MAX queues host unregistration on drop. Drain both that event
+        # and any interrupted output copy before freeing the backing list.
+        _ = self._pages^
         try:
             self._ctx.synchronize()
         except:
             pass
-        _ = self._pages^
         _ = self.data^
 
 
