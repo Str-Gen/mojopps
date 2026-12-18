@@ -199,3 +199,6 @@ peer path. After a warm-up, the harness rotates the configurations for
 five trials, logging complete process costs and stage counters separately.
 CSV and Parquet timing includes encoding to the null device. Use a real
 destination separately when measuring output storage.
+
+See the [measured traffic matrix](results/families.md) for the effect of
+flow cardinality, process startup, serialization and partial host spill.
