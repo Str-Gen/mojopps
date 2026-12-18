@@ -5,6 +5,7 @@ from std.sys import size_of
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceContext, DeviceBuffer
 from flywheel import FileWindows
+from profile import Stages
 from capture import Frame, Reader, MAX_SNAP, word, plausible
 from packet import Packet, decode
 from group import Bytes, MutableBytes, Input, Output
@@ -93,6 +94,7 @@ def try_window(
     packed: DeviceBuffer[DType.uint8],
     capacity: Int,
     used: Int,
+    mut stages: Stages,
 ) raises -> Int:
     """Return zero without advancing the reader on any ambiguous segment."""
     var base = reader.pos
@@ -101,10 +103,12 @@ def try_window(
         return 0
     var segments = span // STEP
     var n = len(file.view(base))
+    var start = stages.now()
     var raw = file.enqueue(base, n)
     var offsets = ctx.enqueue_create_buffer[DType.uint32](segments * SLOTS)
     var meta = ctx.enqueue_create_buffer[DType.uint32](segments * 4)
     var host = List[UInt32](unsafe_uninit_length=segments * 4)
+    start = stages.wait["index_setup"](ctx, start)
     ctx.enqueue_function[inspect_segments](
         raw,
         offsets,
@@ -116,18 +120,23 @@ def try_window(
         grid_dim=ceildiv(segments, THREADS),
         block_dim=THREADS,
     )
+    start = stages.wait["inspect"](ctx, start)
     file.prepare_next()
+    start = stages.lap["read"](start)
     ctx.enqueue_copy(host.unsafe_ptr(), meta)
     ctx.synchronize()
+    start = stages.lap["copy_meta"](start)
     var total = 0
     var end = 0
     for i in range(segments):
         if not host[i * 4 + 2] or Int(host[i * 4]) != end:
+            _ = stages.lap["verify"](start)
             return 0
         end = Int(host[i * 4 + 1])
         # Pack prefix sums over metadata already checked.
         host[i] = UInt32(total)
         total += Int(host[i * 4 + 2])
+    start = stages.lap["verify"](start)
     comptime stride = size_of[Packet]()
     if total > capacity or (used + total) * stride > len(packed):
         return 0
@@ -157,4 +166,5 @@ def try_window(
         word(p, last + 4, False)
     )
     reader.pos += end
+    _ = stages.lap["decode"](start)
     return total

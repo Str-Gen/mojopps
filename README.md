@@ -116,6 +116,10 @@ while the batch and partition counts report maxima.
 | `seconds`, `Mpps` | Time from opening the input to closing the output, and millions of decoded packets per second |
 | `frame_s`, `decode_s` | Host framing and decode stages, including transfers and device indexing in the latter |
 
+Use [fenced profiling](bench/README.md#diagnosing-the-resident-pipeline)
+with `--profile` to investigate individual resident stages. This changes
+overlap and implies `--stats`.
+
 **CPU.** The compiler specializes the `Decoder`, `Metrics` and `Ranges`
 traits. SIMD operations compare addresses, mix the two endpoints and update
 feature vectors. The compiler's vector width determines decode tiles and

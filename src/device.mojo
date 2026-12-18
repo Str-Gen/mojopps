@@ -12,6 +12,7 @@ from capture import Tick, Frame
 from session import Metrics, Policy
 from backend import Staging, GPU
 from exchange import Buffer
+from profile import Stages
 from partition import partition
 from features import Detailed
 from group import assign, allocate_runs, scatter, restore_order, gather, MAX_RUN
@@ -32,6 +33,7 @@ def write_results[
     workers: Int,
     projection: Projection,
     mut file: Output,
+    mut stages: Stages,
 ) raises:
     comptime stride = size_of[Result[M]]()
     var width = min(n, workers * 512)
@@ -57,12 +59,14 @@ def write_results[
         )
 
     var slot = 0
+    var pending = stages.now()
     fetch(0, slot)
     for base in range(0, n, width):
         var count = min(n - base, width)
         ctx.synchronize()
+        var start = stages.lap["copy_results"](pending)
         var rows = storage.unsafe_offset(slot)
-        if base + width < n:
+        if not stages.enabled and base + width < n:
             slot = width - slot
             fetch(base + width, slot)
 
@@ -79,8 +83,13 @@ def write_results[
             ptr.unsafe_offset(w)[] = buf^
 
         parallelize(format_part, workers, workers)
+        start = stages.lap["format"](start)
         for w in range(workers):
             file.write(ptr.unsafe_offset(w)[])
+        pending = stages.lap["write"](start)
+        if stages.enabled and base + width < n:
+            slot = width - slot
+            fetch(base + width, slot)
 
 
 comptime BLOCK = 4 * WARP_SIZE
@@ -169,7 +178,9 @@ struct Runs(Movable):
         part: Int,
         partitions: Int,
         slots_count: Int,
+        mut stages: Stages,
     ) raises:
+        var start = stages.now()
         var grid = ceildiv(n, BLOCK)
         var size = slots_count
         var slots = ctx.enqueue_create_buffer[DType.uint32](size)
@@ -184,6 +195,7 @@ struct Runs(Movable):
         slots.enqueue_fill(0)
         self.counts.enqueue_fill(0)
         self.totals.enqueue_fill(0)
+        start = stages.wait["reserve"](ctx, start)
         ctx.enqueue_function[assign](
             packets,
             slots,
@@ -198,6 +210,7 @@ struct Runs(Movable):
             grid_dim=grid,
             block_dim=BLOCK,
         )
+        start = stages.wait["assign"](ctx, start)
         ctx.enqueue_function[allocate_runs](
             keys,
             ranks,
@@ -209,6 +222,7 @@ struct Runs(Movable):
             grid_dim=grid,
             block_dim=BLOCK,
         )
+        start = stages.wait["allocate_runs"](ctx, start)
         ctx.enqueue_function[scatter](
             keys,
             ranks,
@@ -219,15 +233,18 @@ struct Runs(Movable):
             grid_dim=grid,
             block_dim=BLOCK,
         )
+        _ = stages.wait["scatter"](ctx, start)
         self.packets = 0
         self.distinct = 0
         self.spilled = 0
 
-    def finish(mut self, ctx: DeviceContext[]) raises:
+    def finish(mut self, ctx: DeviceContext[], mut stages: Stages) raises:
+        var start = stages.now()
         # Join only after every participating device has enqueued grouping.
         var meta = List[UInt32](length=3, fill=0)
         ctx.enqueue_copy(meta.unsafe_ptr(), self.totals)
         ctx.synchronize()
+        start = stages.lap["counts"](start)
         self.packets = Int(meta[0])
         self.distinct = Int(meta[1])
         self.spilled = Int(meta[2])
@@ -243,6 +260,8 @@ struct Runs(Movable):
             grid_dim=grid,
             block_dim=BLOCK,
         )
+
+        _ = stages.wait["reorder"](ctx, start)
 
     def on_host[
         M: Metrics
@@ -329,7 +348,9 @@ struct Runs(Movable):
         projection: Projection,
         workers: Int,
         mut file: Output,
+        mut stages: Stages,
     ) raises -> Int:
+        var initial = stages.now()
         comptime row = size_of[Result[M]]()
         var scratch_size = (self.packets if M == Detailed else 1) * size_of[
             Interval
@@ -367,7 +388,9 @@ struct Runs(Movable):
         var total = 0
         var offset = 0
         var width = MAX_ROWS if projection.discard else capacity
+        _ = stages.wait["prepare_reduce"](ctx, initial)
         while offset < self.distinct:
+            var start = stages.now()
             var count = min(self.distinct - offset, width)
             var part = self.groups.create_sub_buffer[DType.uint32](
                 offset, count
@@ -396,6 +419,7 @@ struct Runs(Movable):
             var written: UInt32 = 0
             ctx.enqueue_copy(Pointer(to=written), rows)
             ctx.synchronize()
+            _ = stages.lap["reduce"](start)
             if not projection.discard and Int(written) > capacity:
                 # Retry only this wave. Snapshot-heavy flows can produce
                 # many more rows than keys. Reduce the width geometrically.
@@ -412,6 +436,7 @@ struct Runs(Movable):
                     workers,
                     projection,
                     file,
+                    stages,
                 )
             total += Int(written)
             offset += count
@@ -425,6 +450,7 @@ struct Runs(Movable):
         data: RecordSet,
         plan: ReductionPlan,
         mut file: Output,
+        mut stages: Stages,
     ) raises -> Int:
         var rows = 0
         if self.packets:
@@ -438,6 +464,7 @@ struct Runs(Movable):
                 plan.projection,
                 plan.workers,
                 file,
+                stages,
             )
             if count < 0:
                 # The preflight failed before this partition wrote any row.
@@ -447,6 +474,7 @@ struct Runs(Movable):
             else:
                 rows += count
         if self.spilled:
+            var start = stages.now()
             rows += self.on_host[M](
                 ctx,
                 data.packets,
@@ -457,10 +485,12 @@ struct Runs(Movable):
                 plan.workers,
                 file,
             )
+            _ = stages.lap["spill"](start)
         return rows
 
 
 struct DeviceStats:
+    var stages: Stages
     var secondary: Int
     var compacted: Int
     var peer_bytes: Int
@@ -470,6 +500,7 @@ struct DeviceStats:
     var publish_time: Float64
 
     def __init__(out self):
+        self.stages = Stages()
         self.secondary = 0
         self.compacted = 0
         self.peer_bytes = 0
@@ -479,6 +510,7 @@ struct DeviceStats:
         self.publish_time = 0
 
     def add(mut self, other: Self):
+        self.stages.add(other.stages)
         self.secondary += other.secondary
         self.compacted += other.compacted
         self.peer_bytes += other.peer_bytes
@@ -515,7 +547,13 @@ def consume[
     for part in range(passes):
         var start = perf_counter()
         var first = Runs(
-            gpu.ctx, local.packets, local.count, part, plan.partitions, size
+            gpu.ctx,
+            local.packets,
+            local.count,
+            part,
+            plan.partitions,
+            size,
+            stats.stages,
         )
         var second: Optional[Runs] = None
         if gpu.partner:
@@ -526,20 +564,23 @@ def consume[
                 part + passes,
                 plan.partitions,
                 size,
+                stats.stages,
             )
-        first.finish(gpu.ctx)
+        first.finish(gpu.ctx, stats.stages)
         if second:
-            second.value().finish(gpu.partner.value().ctx)
+            second.value().finish(gpu.partner.value().ctx, stats.stages)
         stats.group_time += perf_counter() - start
         # The writer has a single owner, including its partially filled
         # Parquet row group. Each partition publishes exactly once.
         start = perf_counter()
-        rows += first.publish[M](gpu.ctx, local, plan, file)
+        rows += first.publish[M](gpu.ctx, local, plan, file, stats.stages)
         decoded += first.packets + first.spilled
         reduced += first.packets
         if second:
             ref runs = second.value()
-            rows += runs.publish[M](gpu.partner.value().ctx, remote, plan, file)
+            rows += runs.publish[M](
+                gpu.partner.value().ctx, remote, plan, file, stats.stages
+            )
             decoded += runs.packets + runs.spilled
             reduced += runs.packets
             stats.secondary += runs.packets

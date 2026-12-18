@@ -7,6 +7,32 @@ count, output volume and physical I/O all affect the result.
 See [practical ceilings](hardware.md) for native device, host and transfer
 probes, peer validation and independent capture scaling.
 
+## Diagnosing the resident pipeline
+
+Run the benchmark twice with identical inputs. Use the ordinary run for
+throughput. Add `--profile` for serialized timings from the same kernels.
+
+```sh
+python bench/run.py build/outsize.pcap --backends gpu --require-gpu --json build/run.json
+python bench/run.py build/outsize.pcap --backends gpu --require-gpu --profile --json build/profile.json
+```
+
+The `stages` object records wall seconds, including submission and fences.
+`read` includes positioned lookahead. `prefetch` includes the pinned upload.
+`index_setup` includes any remaining upload and the index buffers. `inspect`,
+`copy_meta`, `verify` and `decode` cover speculative windows. The checked
+reader uses `host_index` and `stage`, including packet-store growth.
+`reserve` includes zeroing the grouping arrays. The grouping and ordering
+kernels have separate timers. `reduce` includes the row counter readback.
+`format` measures row projection. `write` includes the writer's work on
+full row groups and `close` includes the last flush. `spill` includes
+all host recovery. Unused stages report zero.
+
+Fences serialize device work and remove overlap between result readback
+and formatting. Never add these timers to the ordinary overlapping phase
+totals. The pipeline timer also includes uninstrumented setup and teardown.
+`device_init_s` is measured separately before opening the first input.
+
 ## Local results
 
 Measured 2026-12-18 on a Ryzen 9 5950X with 16 host workers and an RTX 5090

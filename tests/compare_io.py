@@ -162,7 +162,14 @@ def budgets(exe, folder):
         assert f"gpu_partitions {parts} " in actual.stderr, actual.stderr
         assert f"gpu_packets {131073 if parts else 0} " in actual.stderr, actual.stderr
         compare(expected.stdout, actual.stdout, mib)
-    print("5 GPU workspace comparisons passed")
+    profiled = run([*cmd, "--backend", "gpu", "--profile", fixture])
+    compare(expected.stdout, profiled.stdout, "profile")
+    timing = next(s for s in profiled.stderr.splitlines() if s.startswith("stages ")).split()[1:]
+    stages = dict(zip(timing[::2], map(float, timing[1::2]), strict=True))
+    for stage in ("assign", "reduce", "copy_results", "format", "write"):
+        assert stages[stage + "_s"] > 0, stages
+    assert "stages " not in actual.stderr
+    print("5 GPU workspace comparisons and fenced profiling passed")
 
 
 def sparse(exe, folder):

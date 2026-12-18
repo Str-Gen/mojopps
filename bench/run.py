@@ -41,6 +41,8 @@ def measure(args, backend, workers):
         cmd.extend(["--threads", str(workers)])
     if not rust:
         cmd.extend(["--backend", backend, "--stats"])
+        if backend == "gpu" and getattr(args, "profile", False):
+            cmd.append("--profile")
         if backend == "gpu" and args.gpus:
             cmd.extend(["--gpus", str(args.gpus)])
             if args.gpu_routing:
@@ -84,6 +86,12 @@ def measure(args, backend, workers):
     for key in ("exchange_s", "group_s", "publish_s"):
         if key in row:
             row[key] = float(row[key])
+    for line in stderr.splitlines():
+        if line.startswith("device_init_s "):
+            row["device_init_s"] = float(line.split()[1])
+        if line.startswith("stages "):
+            fields = line.split()[1:]
+            row["stages"] = dict(zip(fields[::2], map(float, fields[1::2]), strict=True))
     return {**resources, **row}
 
 
@@ -163,6 +171,7 @@ def bench(args):
                     "features": args.features,
                     "copies": args.copies,
                     "output": args.output,
+                    "profile": args.profile,
                     "threads": workers,
                     "window_mib": args.window_mib,
                     "batch": args.batch,
@@ -192,6 +201,7 @@ if __name__ == "__main__":
     cli.add_argument("--gpus", type=int, choices=[1, 2])
     cli.add_argument("--gpu-routing", choices=["mirror", "compact"])
     cli.add_argument("--gpu-exchange", choices=["auto", "peer", "staged"])
+    cli.add_argument("--profile", action="store_true", help="Fence and time individual GPU stages")
     cli.add_argument("--gpu-partitions", type=int)
     cli.add_argument("--gpu-memory-mib", type=int)
     cli.add_argument(

@@ -40,6 +40,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --idle-timeout S               Default 120 seconds
   --expiration-check-interval S   Default 60 seconds
   --early-export S               Emit cumulative snapshots
+  --profile                      Serialize resident GPU stages and time them
   --stats                        Write timings and counts to stderr"""
 
 
@@ -60,6 +61,7 @@ struct Options(Movable):
     var projection: Projection
     var names: Bool
     var stats: Bool
+    var profile: Bool
     var policy: Policy
     var scan: Int64
 
@@ -79,13 +81,17 @@ struct Options(Movable):
         self.projection = Projection(RUSTIFLOW, False, False, False)
         self.names = True
         self.stats = False
+        self.profile = False
         self.policy = Policy(3601_000_000, 121_000_000, 0)
         self.scan = 60_000_000
         var i = 1
         while i < len(args):
             ref arg = args[i]
             i += 1
-            if arg == "--stats":
+            if arg == "--profile":
+                self.profile = True
+                self.stats = True
+            elif arg == "--stats":
                 self.stats = True
             elif arg == "--header" or arg == "--no-header":
                 self.names = arg == "--header"
@@ -303,7 +309,12 @@ def resident[
         var base = reader.pos
         var now = perf_counter()
         if dense:
+            if report.device.stages.enabled:
+                file.select(base)
+                _ = report.device.stages.lap["read"](now)
+            var upload = report.device.stages.now()
             file.prefetch(base)
+            _ = report.device.stages.wait["prefetch"](gpu.ctx, upload)
             if reader.can_segment() and opt.scan:
                 var count = try_window(
                     gpu.ctx,
@@ -312,6 +323,7 @@ def resident[
                     packed,
                     min(limit, opt.batch),
                     report.records,
+                    report.device.stages,
                 )
                 if count:
                     report.indexed += count
@@ -319,6 +331,7 @@ def resident[
                     report.largest_batch = max(report.largest_batch, count)
                     report.decode_time += perf_counter() - now
                     continue
+        var host_start = report.device.stages.now()
         try:
             reader.fill(
                 file, frames, min(opt.batch, limit), opt.scan, opt.workers
@@ -326,6 +339,7 @@ def resident[
         except:
             # Replay on the streaming path to export the valid prefix.
             return False
+        _ = report.device.stages.lap["host_index"](host_start)
         report.read_time += perf_counter() - now
         if report.records + len(frames) > limit:
             return False
@@ -381,6 +395,7 @@ def resident[
                 staging,
                 opt.workers,
             )
+            _ = report.device.stages.lap["stage"](now)
             dense = host_count == 0
             if (
                 not report.records
@@ -550,11 +565,16 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
         opt.workers,
     )
     var report = Report()
+    report.device.stages.enabled = opt.profile
+    _ = report.device.stages.lap["open"](start)
     try:
         for i in range(len(opt.inputs)):
             if i:
+                var opened = report.device.stages.now()
                 file = open_capture[D](opt.inputs[i], opt, decoder)
+                _ = report.device.stages.lap["open"](opened)
             var part = Report()
+            part.device.stages.enabled = opt.profile
             comptime if D == GPU and (
                 M == Totals or (M == Detailed and GPU_FP64)
             ):
@@ -569,8 +589,11 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
     except e:
         output^.close()
         raise e^
+    var closing = report.device.stages.now()
     output^.close()
+    _ = report.device.stages.lap["close"](closing)
     var elapsed = perf_counter() - start
+    report.device.stages.show()
     if opt.stats:
         print(
             "backend",
@@ -656,7 +679,11 @@ def main() raises:
         run(opt, CPU())
     elif opt.backend == "gpu":
         comptime if GPU_ENABLED:
-            run(opt, GPU(opt.gpus, opt.exchange))
+            var start = perf_counter()
+            var gpu = GPU(opt.gpus, opt.exchange)
+            if opt.stats:
+                print("device_init_s", perf_counter() - start, file=stderr)
+            run(opt, gpu)
         else:
             raise Error("GPU unavailable in this build")
     else:
