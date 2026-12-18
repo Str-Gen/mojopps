@@ -1,0 +1,82 @@
+# Traffic workloads
+
+Build the bounded native generator on any of the supported CPU targets.
+It writes binary pcap on stdout and byte totals on stderr. Redirect into
+a new file on private scratch. Use the same seed, number of keys and
+packet count to reproduce each prefix of the same original frames.
+
+```sh
+pixi run --locked build-traffic
+python tests/check_traffic.py
+set -C
+build/traffic - 100000 4096 96 interleaved paired 42 8 >build/example.pcap
+```
+
+The first argument selects a model. A dash gives six equally probable
+protocol classes and uniform target lengths from 64 to 1,514 bytes. For
+the backbone model, review the [CAIDA public data agreement](https://www.caida.org/about/legal/aua/caida_pub_aua.html).
+Only public aggregate statistics are needed. The first command retrieves
+ten small files, verifies each SHA-256 digest and writes a local sampling
+table. Omit `--fetch` to rebuild from the cache offline.
+
+```sh
+python bench/trace_model.py build/backbone.bin --fetch
+python tests/check_traffic.py --model build/backbone.bin
+set -C
+for snap in 0 64 96 128 256 -1; do
+  build/traffic build/backbone.bin 10000000 100000 "$snap" interleaved sampled 42 16 >"build/ten-$snap.pcap"
+done
+```
+
+The remaining arguments are record count (1 to 4,294,967,295), key space
+(up to 16,777,216 and at most the record count), snap length, workload,
+direction policy, 32-bit seed and CPU workers (1 to 256). A positive snap
+length retains at most that many bytes per frame. Zero saves the whole
+frame. Minus one saves exactly the Ethernet, IP and base transport headers.
+All variants preserve the original length in each pcap record. Original
+and captured totals exclude the 16-byte record headers and 24-byte file
+header. File bytes include both. The chosen key space is an upper bound
+on active keys. Flow expiration and protocol rules can change row counts.
+
+| Workload | Key and packet behavior |
+| --- | --- |
+| interleaved | One packet per key per round |
+| churn | Consecutive packets from one key before proceeding to the next |
+| tail | 50%, 25%, 12.5% and 12.5% of the records distributed over approximately 90%, 9%, 0.9% and 0.1% of keys, respectively. Requires at least 1,000 keys |
+| elephant | Every other packet uses the same key. Requires at least two keys |
+| minimum | IPv4 TCP, UDP and ICMP at 64 bytes |
+| mtu | 1,514 bytes per Ethernet frame |
+| apps | Alternating HTTP and FTP request and response examples over TCP |
+| history | TCP sequence wraparound and repeated sequence ranges |
+| bursts | Eight consecutive visits to a key, 65,536-record bursts every two seconds |
+
+`paired` alternates directions and `sampled` uses each class's measured
+directional share with a deterministic initial phase. Both use a fixed
+size per direction of each key. This allows independent generation of any
+batch, including its TCP sequence and acknowledgment numbers. Checksums
+are zero, as in an offload capture. The default timestamp step is one
+microsecond per ten packets. Checksum offload, constant filler bytes,
+simplified application exchanges and regular timestamps limit realism.
+The family, protocol, size and direction marginals inform the generator.
+It does not replay a real traffic stream or model measured connection
+lifetimes, loss, encryption, or payload compressibility.
+
+## Source and reconstruction
+
+The CAIDA UCSD [100G Anonymized Two-Way Traffic Packet Header Traces
+Metadata](https://catalog.caida.org/dataset/passive_100g_metadata) from
+January 15, April 16, August 20, October 15 and November 19, 2026,
+both directions. The [December 10 summary](https://www.caida.org/catalog/datasets/100g_trace_stats/)
+and its [data file](https://www.caida.org/catalog/datasets/100g_trace_stats/metadata/trace-stats.json)
+identify these as the 2026 pairs through November with matching duration
+and zero reported packet loss on both sides. The all-traffic mean is
+838.49 bytes, using total bytes divided by total packets across both
+directions of all five pairs.
+
+The six TCP, UDP and ICMP classes used here account for 272,641,391,144
+packets with a mean of 842.87 bytes. The sampling table has 16,384
+equal-weight quantiles for each class and direction. The generator clamps
+the sampled length to the required header minimum and 16,384-byte maximum.
+Use the generator's actual totals for rates. Public statistics stay in
+the ignored build directory. Follow CAIDA's citation and publication
+notification terms if publishing results.

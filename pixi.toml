@@ -19,6 +19,10 @@ description = "Build the CPU-only CLI"
 cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src --target-accelerator=none src/main.mojo -o build/mojopps-cpu"
 depends-on = ["deps"]
 
+[tasks.build-traffic]
+description = "Build the deterministic parallel traffic generator"
+cmd = "mkdir -p build && mojo build --target-accelerator=none bench/traffic.mojo -o build/traffic"
+
 [tasks.reference]
 description = "Build the bundled RustiFlow reference"
 cmd = "cd rf-offline-processing && cargo build --release --locked -p rustiflow"
