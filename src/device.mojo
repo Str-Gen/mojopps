@@ -84,6 +84,36 @@ comptime BLOCK = 4 * WARP_SIZE
 comptime MAX_ROWS = 1 << 16
 
 
+def _slots(n: Int, partitions: Int) -> Int:
+    return Int(next_power_of_two(UInt32(ceildiv(n, partitions) * 2)))
+
+
+def workspace[
+    M: Metrics
+](
+    n: Int, scans: Int, minimum: Int, available: Int, budget: Int, discard: Bool
+) -> Tuple[Int, Int]:
+    """Choose disjoint hash passes and a safe result wave from actual layouts.
+    """
+    comptime row = size_of[Result[M]]()
+    # Four record-index arrays and one routing mask. Reserve for a skewed
+    # distribution in which every record needs interval scratch in one pass.
+    var fixed = n * (4 * size_of[UInt32]() + size_of[UInt8]())
+    fixed += scans * size_of[Tick]()
+    fixed += (n if M == Detailed else 1) * size_of[Interval]()
+    var required = 0 if discard else min(2 * MAX_RUN, 2 * n)
+    var parts = minimum
+    while parts <= 128:
+        # Representatives, counts and starts. Limit the footprint of random
+        # hash probes as well as respecting the total memory budget.
+        var table = 3 * _slots(n, parts) * size_of[UInt32]()
+        var left = available - fixed - table
+        if left >= required * row and (table <= budget // 12 or parts == 128):
+            return parts, MAX_ROWS if discard else min(MAX_ROWS, left // row)
+        parts *= 2
+    return 0, 0
+
+
 struct Runs(Movable):
     """The device owns one ordered index range per short key."""
 
@@ -105,7 +135,7 @@ struct Runs(Movable):
         partitions: Int,
     ) raises:
         var grid = ceildiv(n, BLOCK)
-        var size = Int(next_power_of_two(UInt32(ceildiv(n, partitions) * 2)))
+        var size = _slots(n, partitions)
         var slots = ctx.enqueue_create_buffer[DType.uint32](size)
         var keys = ctx.enqueue_create_buffer[DType.uint32](n)
         var ranks = ctx.enqueue_create_buffer[DType.uint32](n)
@@ -234,6 +264,7 @@ struct Runs(Movable):
         packets: DeviceBuffer[DType.uint8],
         ticks: List[Tick],
         last: Int64,
+        max_rows: Int,
         policy: Policy,
         projection: Projection,
         workers: Int,
@@ -256,12 +287,14 @@ struct Runs(Movable):
         var scan_size = len(ticks) * size_of[Tick]()
         var (free, _) = ctx.get_memory_info()
         var budget = min(
-            MAX_ROWS, (Int(free) * 3 // 4 - scratch_size - scan_size) // row
+            max_rows, (Int(free) * 3 // 4 - scratch_size - scan_size) // row
         )
         # A packet emits at most one snapshot or closure plus a possible
         # expired predecessor. This bound guarantees even one maximal key
         # fits. No fallback is allowed after the first row is published.
-        var minimum = min(2 * MAX_RUN, 2 * self.packets)
+        var minimum = 0 if projection.discard else min(
+            2 * MAX_RUN, 2 * self.packets
+        )
         if minimum > budget:
             return -1
         var scratch = ctx.enqueue_create_buffer[DType.uint8](scratch_size)
@@ -272,14 +305,18 @@ struct Runs(Movable):
         var capacity = min(
             budget, max(minimum, self.distinct + self.distinct // 8)
         )
-        var results = ctx.enqueue_create_buffer[DType.uint8](capacity * row)
+        if projection.discard:
+            capacity = 0
+        var results = ctx.enqueue_create_buffer[DType.uint8](
+            max(1, capacity * row)
+        )
         comptime kernel = reduce_flows[M, row]
         var buffer = Staging[Result[M]](
             ctx, 0 if projection.discard else min(capacity, workers * 1024)
         )
         var total = 0
         var offset = 0
-        var width = capacity
+        var width = MAX_ROWS if projection.discard else capacity
         while offset < self.distinct:
             var count = min(self.distinct - offset, width)
             var part = self.groups.create_sub_buffer[DType.uint32](
@@ -309,7 +346,7 @@ struct Runs(Movable):
             var written: UInt32 = 0
             ctx.enqueue_copy(Pointer(to=written), rows)
             ctx.synchronize()
-            if Int(written) > capacity:
+            if not projection.discard and Int(written) > capacity:
                 # Retry only this wave. Snapshot-heavy flows can produce
                 # many more rows than keys. Reduce the width geometrically.
                 width = max(
@@ -338,6 +375,7 @@ def aggregate[
     packets: DeviceBuffer[DType.uint8],
     n: Int,
     partitions: Int,
+    max_rows: Int,
     ticks: List[Tick],
     last: Int64,
     policy: Policy,
@@ -355,7 +393,15 @@ def aggregate[
         decoded += runs.packets + runs.spilled
         if runs.packets:
             var count = runs.on_device[M](
-                ctx, packets, ticks, last, policy, projection, workers, file
+                ctx,
+                packets,
+                ticks,
+                last,
+                max_rows,
+                policy,
+                projection,
+                workers,
+                file,
             )
             if count < 0:
                 # The preflight failed before this partition wrote any row.

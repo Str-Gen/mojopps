@@ -150,6 +150,21 @@ def framing(exe, folder):
     print("8 accelerator framing comparisons passed")
 
 
+def budgets(exe, folder):
+    """Cross the residency threshold without requiring a multi-gigabyte trace."""
+    fixture = folder / "memory.pcap"
+    records = [record(i, frame(100 + i, proto=17)) for i in range(64)]
+    fixture.write_bytes(HEADER + b"".join(records) * 2048 + records[0])
+    cmd = [exe, "--stats", "-f", "basic", "--io", "pread", "--window-mib", "1"]
+    expected = run([*cmd, "--backend", "cpu", fixture])
+    for mib, parts in [(1, 0), (32, 4), (64, 2), (128, 1)]:
+        actual = run([*cmd, "--backend", "gpu", "--gpu-memory-mib", str(mib), fixture])
+        assert f"gpu_partitions {parts} " in actual.stderr, actual.stderr
+        assert f"gpu_packets {131073 if parts else 0} " in actual.stderr, actual.stderr
+        compare(expected.stdout, actual.stdout, mib)
+    print("4 GPU workspace comparisons passed")
+
+
 def check(args, folder):
     data = classic()
     cases = [
@@ -191,12 +206,15 @@ def check(args, folder):
         ("--io", "bogus"),
         ("--gpu-partitions", "3"),
         ("--gpu-partitions", "0"),
+        ("--gpu-memory-mib", "0"),
+        ("--gpu-memory-mib", "-1"),
     ]:
         run([args.exe, flag, value, fixture], False)
     print(total, "windowed capture comparisons passed")
     if "gpu" in args.backends:
         partitions(args.exe, folder)
         framing(args.exe, folder)
+        budgets(args.exe, folder)
 
 
 if __name__ == "__main__":

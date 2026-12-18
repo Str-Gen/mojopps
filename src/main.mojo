@@ -16,7 +16,7 @@ from features import Detailed
 from unsw import Unsw
 from export import Projection
 from table import Table
-from device import aggregate
+from device import aggregate, workspace
 from framing import try_window
 
 comptime HELP = """mojopps [options] [pcap] FILE...
@@ -28,6 +28,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --no-header                    Suppress column names
   --drop-contaminant-features    Use RustiFlow's clean projection
   --io auto|mmap|uring|direct|pread      File transport (default auto)
+  --gpu-memory-mib N             Resident flow budget, excluding I/O and context
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
   --window-mib N                 Staging window size, default 8 MiB
   --threads N                    Host workers (default physical cores)
@@ -44,6 +45,7 @@ struct Options(Movable):
     var path: String
     var backend: String
     var partitions: Int
+    var budget: Int
     var io: String
     var window: Int
     var workers: Int
@@ -60,6 +62,7 @@ struct Options(Movable):
         self.path = "/dev/stdout"
         self.backend = "cpu"
         self.partitions = 1
+        self.budget = Int.max
         self.io = "auto"
         self.window = 8
         self.workers = min(256, max(1, num_physical_cores()))
@@ -97,6 +100,11 @@ struct Options(Movable):
                         self.backend = String(v)
                     case "--io":
                         self.io = String(v)
+                    case "--gpu-memory-mib":
+                        var mib = Int(v)
+                        if mib < 1 or mib > (Int.max >> 20):
+                            raise Error("Invalid GPU memory budget")
+                        self.budget = mib << 20
                     case "--gpu-partitions":
                         self.partitions = Int(v)
                         if (
@@ -228,14 +236,13 @@ def resident[
 ) raises -> Bool:
     # Bound packed records, grouping workspace and output arena separately.
     var (free, _) = gpu.ctx.get_memory_info()
-    # Keep one 64-byte packet copy across all passes. Allow for geometric
-    # growth, frame indices, ticks, hash workspace and interval scratch.
-    # Limit each hash pass to roughly half the maximum record count.
-    var single = min(1 << 27, Int(free) // 320)
-    var limit = min(file.size // 16 + 1, single * 2)
-    if single < 1:
-        return False
+    # Reserve headroom for the runtime and transfers. During a resize,
+    # even the old and new packet buffers together must fit in the budget.
     comptime stride = size_of[Packet]()
+    var budget = min(opt.budget, Int(free) * 7 // 8)
+    var limit = min(1 << 28, min(file.size // 16 + 1, budget // (2 * stride)))
+    if limit < 1:
+        return False
     var packed = gpu.ctx.enqueue_create_buffer[DType.uint8](stride)
     var reader = Reader(file)
     var ticks = List[Tick]()
@@ -282,6 +289,12 @@ def resident[
                 # Estimate from validated records, grow geometrically if
                 # later records are shorter. Never trust a sampled count.
                 var estimate = file.size // max(1, reader.pos // needed)
+                # Avoid filling the device only to replay a clearly oversized
+                # file. The estimate affects scheduling, never record validity.
+                if estimate > limit + limit // 4:
+                    if needed >= 65536 or reader.pos >= 8 << 20:
+                        return False
+                    estimate = min(estimate, 65536)
                 var capacity = min(
                     limit,
                     max(
@@ -322,14 +335,24 @@ def resident[
         if reader.truncated:
             break
     if report.records:
-        report.partitions = max(
-            opt.partitions, 2 if report.records > single else 1
+        var (remaining, _) = gpu.ctx.get_memory_info()
+        var max_rows: Int
+        report.partitions, max_rows = workspace[M](
+            report.records,
+            len(ticks),
+            opt.partitions,
+            min(budget - len(packed), Int(remaining) * 7 // 8),
+            budget,
+            opt.projection.discard,
         )
+        if not report.partitions:
+            return False
         report.decoded, report.rows, report.reduced = aggregate[M](
             gpu.ctx,
             packed,
             report.records,
             report.partitions,
+            max_rows,
             ticks,
             reader.last,
             opt.policy,

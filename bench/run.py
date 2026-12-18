@@ -18,9 +18,9 @@ def measure(args, backend, workers):
         cmd.extend(["--threads", str(workers)])
     if not rust:
         cmd.extend(["--backend", backend, "--stats"])
-        for flag in ("io", "batch", "window_mib", "gpu_partitions"):
+        for flag in ("io", "batch", "window_mib", "gpu_partitions", "gpu_memory_mib"):
             option = getattr(args, flag)
-            if option is not None and (flag != "gpu_partitions" or backend == "gpu"):
+            if option is not None and (not flag.startswith("gpu_") or backend == "gpu"):
                 cmd.extend(["--" + flag.replace("_", "-"), str(option)])
     cmd.extend(["--output", args.output])
     if args.output != "none":
@@ -128,6 +128,8 @@ def bench(args):
                     "threads": workers,
                     "window_mib": args.window_mib,
                     "batch": args.batch,
+                    "gpu_memory_mib": args.gpu_memory_mib,
+                    "gpu_partitions": args.gpu_partitions,
                     "samples": runs,
                 },
                 f,
@@ -147,6 +149,7 @@ if __name__ == "__main__":
     cli.add_argument("--batch", type=int)
     cli.add_argument("--window-mib", type=int)
     cli.add_argument("--gpu-partitions", type=int)
+    cli.add_argument("--gpu-memory-mib", type=int)
     cli.add_argument(
         "--backends", choices=["cpu", "gpu", "rust"], nargs="+", default=["cpu", "gpu", "rust"]
     )
