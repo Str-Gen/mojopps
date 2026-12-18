@@ -34,7 +34,7 @@ def timed(command):
     }
 
 
-def measure(args, backend, workers):
+def command(args, backend, workers, *, discard=True):
     rust = backend == "rust"
     cmd = [args.rust if rust else args.exe, "-f", args.features]
     if workers:
@@ -59,8 +59,15 @@ def measure(args, backend, workers):
                 cmd.extend(["--" + flag.replace("_", "-"), str(option)])
     cmd.extend(["--output", args.output])
     if args.output != "none":
-        cmd.extend(["--header", "--export-path", os.devnull])
-    stderr, resources = timed([*cmd, "pcap", *([args.capture] * args.copies)])
+        cmd.append("--header")
+        if discard:
+            cmd.extend(["--export-path", os.devnull])
+    return [*cmd, "pcap", *([args.capture] * args.copies)]
+
+
+def measure(args, backend, workers):
+    rust = backend == "rust"
+    stderr, resources = timed(command(args, backend, workers))
     if rust:
         return resources
     line = next(s for s in stderr.splitlines() if s.startswith("backend "))

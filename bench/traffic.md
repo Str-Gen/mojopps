@@ -170,3 +170,32 @@ on 1,024 FTP flows. The parser needs complete relevant segments. Missing
 entire flows can also change the ordered lookahead counts for surviving
 neighbors. Wire estimation is rejected for UNSW. Retain the default
 captured-length policy for comparisons with RustiFlow on the same input.
+
+## Repeatable workload matrix
+
+Build the generator and model above. Use a private local scratch directory
+with enough space for one capture and a temporary sort. These commands
+refuse to overwrite the JSONL file.
+
+```sh
+python bench/families.py --scratch /dev/shm --jsonl build/families.jsonl --copies 3
+python bench/families.py --scratch /dev/shm --jsonl build/pair.jsonl --copies 3 \
+    --dual --threads 32 --dual-threads 64 --window-mib 24
+```
+
+The default matrix varies one or more of packet length, direction,
+cardinality, churn, burst frequency, sequence history, skew and application
+mix. See `CASES` in `families.py` for the exact combinations. Most cases
+use header truncation with the wire length policy. The minimum-size and
+application cases retain the payload. The default projection is RustiFlow.
+Use `--families mixed short churn tail elephant --output none` for a
+counting control. The header and data rows from one copy are sorted and
+hashed byte-for-byte on the CPU and each GPU configuration before timing.
+This additional comparison depends on GNU sort. Each measured process
+opens the same independent input three times with the example settings.
+CPU mapping and GPU positioned reads share a warm file. GPU runs force
+device decoding and record every spill. The pair also requires a working
+peer path. After a warm-up, the harness rotates the configurations for
+five trials, logging complete process costs and stage counters separately.
+CSV and Parquet timing includes encoding to the null device. Use a real
+destination separately when measuring output storage.
