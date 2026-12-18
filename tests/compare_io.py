@@ -107,6 +107,15 @@ def framing(exe, folder):
     decoy = b"".join(record(i, bait) for i in range(12000))
     # A clock jump in a different key still expires idle connections.
     jump = b"".join(record(i + 150_000_000, frame(901, proto=17)) for i in range(13000))
+    # Several scans inside one accelerated window, including backwards
+    # jumps and undecodable frames. The last invalid record advances time.
+    jumps = {0: 60, 2: 15, 17: 120, 2047: 181, 2048: 241, 7705: 305, 8191: 512}
+    clock = b"".join(
+        record(jumps.get(i, 1) * 1_000_000 + i,
+               bytes(112) if i in (0, 2047, 8191) else frames[i % 31])
+        for i in range(8192)
+    )
+    assert len(clock) == WINDOW
     options = [
         exe,
         "--stats",
@@ -127,6 +136,7 @@ def framing(exe, folder):
         ("dense", regular),
         ("decoys", decoy),
         ("timeout", jump),
+        ("clock", clock),
         ("empty", record(5, b"") * 67000),
         ("jumbo", record(37, frames[0].ljust(9000, b"z")) * 128),
         ("cut", regular[:-1]),
@@ -137,7 +147,7 @@ def framing(exe, folder):
         actual = run([*options, "--backend", "gpu", fixture])
         compare(expected.stdout, actual.stdout, label)
         assert ("truncated" in actual.stderr) == (label == "cut"), actual.stderr
-        if label == "dense":
+        if label in ("dense", "clock"):
             assert "gpu_indexed 16384 " in actual.stderr, actual.stderr
     # Reject an invalid length or fraction without losing or duplicating the prefix.
     for frac, length in [(0, 262145), (1_000_000, 32)]:
@@ -147,7 +157,7 @@ def framing(exe, folder):
         actual = run([*options, "--backend", "gpu", fixture], False)
         assert len(expected.stdout.splitlines()) == 32
         compare(expected.stdout, actual.stdout, (frac, length))
-    print("8 accelerator framing comparisons passed")
+    print("9 accelerator framing comparisons passed")
 
 
 def budgets(exe, folder):

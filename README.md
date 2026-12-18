@@ -103,7 +103,7 @@ while the batch and partition counts report maxima.
 | Field | Meaning |
 | --- | --- |
 | `io`, `transfer` | File transport and host/device memory path for the last input |
-| `gpu_indexed` | Records whose boundaries the accelerator located and the host verified |
+| `gpu_indexed` | Records indexed through verified accelerator segment chains |
 | `host_decoded` | Records inspected by the CPU packet decoder |
 | `gpu_packets` | Decoded packets whose flow updates ran on the GPU |
 | `reducer` | Where flow aggregation ran, reported as `cpu`, `gpu` or `mixed` |
@@ -130,8 +130,10 @@ The CPU grows batches when the active flow table grows. `--batch N` fixes
 the record limit and disables this adaptation.
 
 **GPU.** Dense little-endian microsecond pcap windows can be indexed on the
-accelerator. Every segment must join its predecessor exactly. Ambiguous
-boundaries and expiration scans use the checked host reader. When payload
+accelerator. Every segment must join its predecessor exactly. Each workgroup
+verifies the links and computes its local prefix sums. The host checks a
+summary per workgroup and replays timestamps only for ranges that can
+trigger a scan. Ambiguous boundaries use the checked host reader. When payload
 bytes dominate, host workers can gather just the 64-byte packet metadata.
 Device kernels group by the full bidirectional key, restore capture order
 within each group and run one state machine per group. Grouping and decoding

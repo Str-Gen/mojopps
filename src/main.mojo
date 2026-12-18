@@ -323,6 +323,8 @@ def resident[
                     packed,
                     min(limit, opt.batch),
                     report.records,
+                    opt.scan,
+                    ticks,
                     report.device.stages,
                 )
                 if count:
