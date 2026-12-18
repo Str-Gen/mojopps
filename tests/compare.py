@@ -247,8 +247,10 @@ def run(cmd, ok=True):
     return p
 
 
-def program(args, backend):
+def program(args, backend, schema=None):
     cmd = [args.exe, "--backend", backend]
+    if backend == "gpu" and args.gpu_stripes and schema != "unsw-nb15":
+        cmd.extend(["--gpu-stripes", str(args.gpu_stripes)])
     if backend == "gpu" and args.gpus == 2:
         cmd.extend(["--gpus", "2", "--gpu-exchange", args.gpu_exchange])
         if args.gpu_routing:
@@ -257,6 +259,7 @@ def program(args, backend):
 
 
 def device_options(cli):
+    cli.add_argument("--gpu-stripes", type=int)
     cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
     cli.add_argument("--gpu-routing", choices=["mirror", "compact", "split"])
     cli.add_argument("--gpu-exchange", choices=["auto", "peer", "staged"], default="auto")
@@ -315,7 +318,7 @@ def check(args, folder):
                     batch = args.batch or (7 if p == fixture else 131072)
                     actual = run(
                         [
-                            *program(args, backend),
+                            *program(args, backend, schema),
                             "--batch",
                             str(batch),
                             "--stats",
@@ -337,7 +340,7 @@ def check(args, folder):
         rejected = run([args.rust, "--threads", "1", "-o", "print", *invalid], False)
         assert "watermark" in rejected.stderr
         for backend in args.backends:
-            rejected = run([*program(args, backend), *invalid], False)
+            rejected = run([*program(args, backend, "unsw-nb15"), *invalid], False)
             assert "watermark" in rejected.stderr
         for extra in [[], opts, ["--drop-contaminant-features"]]:
             flags = ["-f", "unsw-nb15", *extra]
@@ -357,7 +360,7 @@ def check(args, folder):
                 ]
             )
             for backend in args.backends:
-                actual = run([*program(args, backend), "--batch", "5", *flags, app_file])
+                actual = run([*program(args, backend, "unsw-nb15"), "--batch", "5", *flags, app_file])
                 compare(ref_csv.read_text(), actual.stdout, (app_file.name, backend, extra))
                 count += 1
     if "rustiflow" in args.schemas:
@@ -421,6 +424,10 @@ def check(args, folder):
         ["--batch", "0"],
         ["--threads", "-1"],
         ["--gpus", "2"],
+        ["--backend", "gpu", "--gpu-stripes", "0"],
+        ["--backend", "gpu", "--gpu-stripes", "129"],
+        ["--backend", "gpu", "--gpu-stripes", "2", "--gpu-decode", "device"],
+        ["--backend", "gpu", "--gpu-stripes", "2", "-f", "unsw-nb15"],
         ["--backend", "gpu", "--gpus", "0"],
         ["--backend", "gpu", "--gpus", "3"],
         ["--backend", "gpu", "--gpu-exchange", "peer"],

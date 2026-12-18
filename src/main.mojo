@@ -36,6 +36,7 @@ from device import (
 )
 from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
 from partition import prepare, distribute
+from replay import Owner, Router
 
 comptime HELP = """mojopps [options] [pcap] FILE...
   Multiple captures share one output header and close flows at each file boundary.
@@ -52,6 +53,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --gpu-routing mirror|compact|split   Owner routing policy for two devices
   --gpu-exchange auto|peer|staged   Transfer policy for two devices
   --gpu-memory-mib N             Resident flow budget, excluding I/O and context
+  --gpu-stripes N                Route keys on host in N bounded passes per device
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
   --window-mib N                 Staging window size, default 8 MiB
   --threads N                    Host workers (default physical cores)
@@ -75,6 +77,7 @@ struct Options(Movable):
     var use_wire: Bool
     var decoder: DecodePolicy
     var partitions: Int
+    var stripes: Int
     var budget: Int
     var io: String
     var window: Int
@@ -99,6 +102,7 @@ struct Options(Movable):
         self.use_wire = False
         self.decoder = DecodePolicy()
         self.partitions = 1
+        self.stripes = 0
         self.budget = Int.max
         self.io = "auto"
         self.window = 8
@@ -169,6 +173,10 @@ struct Options(Movable):
                         if mib < 1 or mib > (Int.max >> 20):
                             raise Error("Invalid GPU memory budget")
                         self.budget = mib << 20
+                    case "--gpu-stripes":
+                        self.stripes = Int(v)
+                        if self.stripes < 1 or self.stripes > 128:
+                            raise Error("Use 1 to 128 GPU stripes")
                     case "--gpu-partitions":
                         self.partitions = Int(v)
                         if (
@@ -234,6 +242,16 @@ struct Options(Movable):
             raise Error("UNSW uses its own payload visibility and length rules")
         if self.gpus == 2 and self.backend != "gpu":
             raise Error("--gpus 2 requires --backend gpu")
+        if self.stripes and (
+            self.backend != "gpu"
+            or self.decoder.device
+            or self.compact
+            or self.exchange != "auto"
+            or self.projection.schema == UNSW
+        ):
+            raise Error(
+                "GPU stripes require host routing and a supported GPU schema"
+            )
         if self.compact and self.gpus != 2:
             raise Error("Split and compact routing require --gpus 2")
         if self.exchange != "auto" and self.gpus != 2:
@@ -270,6 +288,9 @@ struct Report:
     var rows: Int
     var staged: Int
     var indexed: Int
+    var stripes: Int
+    var routed_files: Int
+    var visits: Int
     var split_records: Int
     var decoded1: Int
     var range1: Int
@@ -287,6 +308,9 @@ struct Report:
         self.rows = 0
         self.staged = 0
         self.indexed = 0
+        self.stripes = 0
+        self.routed_files = 0
+        self.visits = 0
         self.split_records = 0
         self.decoded1 = 0
         self.range1 = 0
@@ -313,6 +337,9 @@ struct Report:
         self.rows += other.rows
         self.staged += other.staged
         self.indexed += other.indexed
+        self.stripes = max(self.stripes, other.stripes)
+        self.routed_files += other.routed_files
+        self.visits += other.visits
         self.split_records += other.split_records
         self.decoded1 += other.decoded1
         self.range1 += other.range1
@@ -456,6 +483,129 @@ def parallel_capture[
     return True
 
 
+def replay_capture[
+    M: Metrics
+](
+    gpu: GPU,
+    opt: Options,
+    mut file: FileWindows,
+    mut output: Output,
+    mut report: Report,
+    budget: Int,
+    limit: Int,
+) raises -> Bool:
+    """Preflight complete keys before any stripe may publish a result."""
+    comptime stride = size_of[Packet]()
+    var batch = min(opt.batch, file.size // 12 + 1)
+    var router = Router(
+        opt.stripes * opt.gpus, batch, opt.workers, opt.scan, opt.use_wire
+    )
+    try:
+        router.count(file)
+    except:
+        # The streaming reader handles the original error and valid prefix.
+        return False
+    var peak = 1
+    for count in router.counts:
+        peak = max(peak, count)
+    if peak > limit or router.events > Int(UInt32.max):
+        return False
+    var minimum = max(opt.partitions, opt.gpus)
+    # Reserve for the largest individual stripe even under complete skew.
+    # An idle peer gets a single invalid record for the uniform launch.
+    var spare = stride if opt.gpus == 1 else 0
+    var (safe, _) = workspace[M](
+        peak,
+        min(1 << 30, peak * opt.gpus),
+        router.events,
+        minimum,
+        budget - peak * stride - spare,
+        budget,
+        opt.projection.discard,
+    )
+    if not safe:
+        return False
+    var other = gpu.ctx.copy()
+    if gpu.partner:
+        other = gpu.partner.value().ctx.copy()
+    for part in range(opt.stripes):
+        var a = part
+        var b = part + opt.stripes
+        var n0 = router.counts[a]
+        var n1 = router.counts[b] if gpu.partner else 0
+        if not n0 and not n1:
+            continue
+        var left = Owner(gpu.ctx, n0, batch, router.events)
+        var right = Owner(other, n1, batch, router.events)
+        router.route(file, a, b, left, right)
+        var n = max(n0, n1)
+        var space = budget - n * stride - spare
+        var start = report.device.stages.now()
+        var hint = size_hint(gpu.ctx, left.data, n0, space)
+        if gpu.partner:
+            hint = max(hint, size_hint(other, right.data, n1, space))
+        hint = min(1 << 30, hint * opt.gpus)
+        _ = report.device.stages.lap["sketch"](start)
+        var (parts, rows) = workspace[M](
+            n,
+            hint,
+            router.events,
+            minimum,
+            space,
+            budget,
+            opt.projection.discard,
+        )
+        if not parts:
+            raise Error("Routing workspace exceeded preflight")
+        if opt.stats:
+            print(
+                "stripe",
+                part,
+                "owners",
+                n0,
+                n1,
+                "hash_hint",
+                hint,
+                "partitions",
+                parts,
+                file=stderr,
+            )
+        report.partitions = max(report.partitions, parts)
+        var plan = ReductionPlan(
+            n0 + n1,
+            hint,
+            parts,
+            rows,
+            router.last,
+            opt.policy,
+            opt.projection,
+            opt.workers,
+        )
+        var x = RecordSet(left.data.copy(), max(1, n0), Span(left.ticks))
+        var y = RecordSet(right.data.copy(), max(1, n1), Span(right.ticks))
+        var (decoded, written, reduced) = consume[M](
+            gpu, plan, x, y, output, report.device
+        )
+        if decoded != n0 + n1:
+            raise Error("Inconsistent routed packet count")
+        report.decoded += decoded
+        report.rows += written
+        report.reduced += reduced
+    report.stripes = opt.stripes
+    report.routed_files = 1
+    report.visits = router.visits
+    report.largest_batch = router.maximum
+    report.records = router.records
+    report.staged = router.records
+    report.read_time = router.frame_s
+    report.decode_time = router.decode_s
+    if router.truncated:
+        print(
+            "Warning: truncated final record at offset", router.end, file=stderr
+        )
+    return True
+
+
 def resident[
     M: Metrics
 ](
@@ -492,6 +642,8 @@ def resident[
         )
     if limit < 1:
         return False
+    if opt.stripes:
+        return replay_capture[M](gpu, opt, file, output, report, budget, limit)
     if (
         opt.split
         and opt.workers >= 2
@@ -648,6 +800,8 @@ def open_capture[
     # Avoid a second host copy on CPU. For accelerators Flywheel chooses
     # the transport when we attach the context.
     var mode = opt.io.copy()
+    if opt.stripes and mode == "auto":
+        mode = "mmap"
     comptime if D == CPU:
         if mode == "auto":
             mode = "mmap"
@@ -729,6 +883,12 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             file.transfer_kind(),
             "length_source",
             "wire" if opt.use_wire else "captured",
+            "gpu_stripes",
+            report.stripes,
+            "routed_files",
+            report.routed_files,
+            "route_visits",
+            report.visits,
             "split_records",
             report.split_records,
             "range1_records",

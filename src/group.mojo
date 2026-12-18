@@ -24,7 +24,12 @@ def sketch(data: Bytes, registers: Output, n: UInt32):
     if i < Int(n):
         var p = data.unsafe_bitcast[Packet]().unsafe_offset(i)[]
         if p.kind:
+            # Routing selects a range of high hash bits. Counting leading
+            # zeros on that same hash would cap every rank in the upper
+            # half at one. Mix again before choosing register and rank.
             var h = p.fingerprint()
+            h = (h ^ (h >> 16)) * 0x846CA68B
+            h ^= h >> 16
             var index = Int(h & (REGISTERS - 1))
             var rank = count_leading_zeros(h | (1 << (SKETCH_BITS - 1))) + 1
             Atomic[UInt32].max[ordering=.relaxed](

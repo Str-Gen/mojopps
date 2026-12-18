@@ -185,6 +185,30 @@ on host workers, with all capture-wide expiration events preserved. When the
 packet store cannot fit, processing switches to windowed GPU decode and a
 streaming CPU table. CPU memory usage still depends on the active flows.
 
+**Bounded GPU aggregation.** For a stable, seekable file that exceeds
+the packet store, try `--backend gpu --gpu-stripes N` (1 to 128). Each of
+one or two GPUs takes up to N complete hash ranges, one at a time. The
+host first decodes and counts them, then rereads the file for each
+nonempty round, uploading just the selected packets. A stripe retains
+capture order and sees all expiration scans. `--gpu-partitions` can still
+split the grouping work *within* a stripe. The two options control
+different allocations.
+
+This trades CPU time and repeated reads for a smaller device working set.
+Use memory-backed or local inputs where possible. Auto I/O selects mmap.
+The host needs batch storage, the scan history and space for spilled
+flows. The largest stripe and all scans must fit. If preflight fails, the
+ordinary windowed reader handles the file from the beginning with a
+streaming CPU table. Heavy keys and collision spill follow the usual rules.
+Stripes use host decoding and do not support UNSW, `--gpu-decode device`,
+compact or split routing, or explicit peer/staged exchange.
+
+In `--stats`, check `routed_files` against `files`. `gpu_stripes` gives the
+configured count for successful files (zero if none). `route_visits` includes
+the counting pass and all rereads of those files. `records` and
+`host_decoded` count each input record once. Check `gpu_packets` and
+`host_packets` separately to see where aggregation happened.
+
 **Two devices.** Use `--backend gpu --gpus 2` to distribute a resident
 capture. Each bidirectional key
 belongs to one hash pass and one device. Grouping and reduction run concurrently.

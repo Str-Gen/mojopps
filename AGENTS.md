@@ -45,6 +45,12 @@ the checked-out dependencies match the pinned commits.
   Run `python tests/compare_multi.py` for repeated and trailing scans,
   collisions and host spill on both peer-capable and staged paths.
 
+- Run `python tests/compare_replay.py` on one GPU and add `--gpus 2`
+  on a pair. In `replay.mojo`, count complete key ranges and reserve for
+  the largest owner before emitting anything. Keep the histograms and
+  scatter in the same worker order, project every clock event, and keep
+  sketch rank bits independent of the bits that choose an owner.
+
 ## Quick checks
 
 ```sh

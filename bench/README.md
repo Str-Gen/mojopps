@@ -62,7 +62,7 @@ python bench/sweep.py build/outsize.pcap build/variants.json \
 
 Set `exe` per entry to compare different binaries. Other per-entry keys
 are `io`, `batch`, `threads`, `window_mib`, `gpu_partitions`,
-`gpu_memory_mib`, `gpus`, `gpu_routing`, `gpu_decode` and `gpu_exchange`. Keep both
+`gpu_memory_mib`, `gpu_stripes`, `gpus`, `gpu_routing`, `gpu_decode` and `gpu_exchange`. Keep both
 devices visible in single and dual trials when comparing startup costs.
 With `--gpu-routing split`, both this sweep and `run.py --require-gpu`
 require successful parallel input on every file. For `--gpu-decode auto`
@@ -71,6 +71,19 @@ may be decoded on the host. For `host`, both input ranges must be
 nonempty and all records must use CPU decoding. Each GPU must still
 aggregate packets. Record the transport separately. A mapped CPU
 header gather and a raw window read can have different bandwidth costs.
+
+For a bounded run on stable, memory-backed input:
+
+```sh
+python bench/run.py build/large.pcap --backends gpu --require-gpu \
+  --gpu-memory-mib 6200 --gpu-stripes 2 --threads 16 --io mmap
+```
+
+The driver requires successful host routing on every input when stripes
+are requested. `--require-gpu` additionally rejects spill. Include counting
+and repeated scans in elapsed time, use the unique record count for
+throughput, and report `route_visits` for the extra work. Check cache
+behavior separately before using this path on a storage device.
 
 ## Local results
 

@@ -92,7 +92,7 @@ def check(args, folder):
         run([args.rust, "--threads", "1", *flags, "--export-path", ref, "pcap", source])
         expected = pq.read_table(ref)
         for backend in args.backends:
-            run([*program(args, backend), *flags, "--export-path", actual, source])
+            run([*program(args, backend, schema), *flags, "--export-path", actual, source])
             verify(expected, cross_read(actual), (source.name, schema, clean, backend))
             if group_sizes is not None:
                 groups = pq.ParquetFile(actual)

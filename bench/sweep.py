@@ -15,7 +15,7 @@ def variant(spec, args):
     """Only allow independent performance knobs. Never vary the workload."""
     settings = dict(
         exe=str(args.exe), threads=args.threads, io=args.io, batch=None,
-        window_mib=args.window_mib, gpu_partitions=None, gpu_memory_mib=None,
+        window_mib=args.window_mib, gpu_partitions=None, gpu_memory_mib=None, gpu_stripes=None,
         gpus=1, gpu_routing=None, gpu_exchange=None, gpu_decode=None,
     )
     if extra := spec.keys() - settings.keys():
