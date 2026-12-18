@@ -11,7 +11,7 @@ from backend import GPU, Staging
 from capture import Frame, Reader, Tick
 from exchange import Buffer, Link
 from flywheel import FileWindows
-from framing import try_window
+from framing import IndexScratch, try_window
 from group import Bytes, MutableBytes, Input, Output
 from packet import Packet
 from partition import scatter_records
@@ -111,6 +111,7 @@ struct Batch(Movable):
     var frames: Staging[Frame]
     var packets: Buffer
     var ticks: List[Tick]
+    var workspace: Optional[IndexScratch]
     var capacity: Int
 
     def __init__(
@@ -125,6 +126,7 @@ struct Batch(Movable):
         self.packets = ctx.enqueue_create_buffer[.uint8](n * _STRIDE)
         self.ticks = []
         self.capacity = n
+        self.workspace = None
 
     def read(
         mut self,
@@ -151,6 +153,7 @@ struct Batch(Movable):
                 scan,
                 self.ticks,
                 log.stats.stages,
+                self.workspace,
             )
         if n:
             if counting:

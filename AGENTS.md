@@ -51,6 +51,12 @@ the checked-out dependencies match the pinned commits.
   Run `python tests/compare_multi.py` for repeated and trailing scans,
   collisions and host spill on both peer-capable and staged paths.
 
+- Run `pixi run --locked test-framing` after changes to segment inspection
+  or rank calculation. Every lane participates in block scans. Reject
+  the whole segment chain before any packet write on a bad link or
+  insufficient room. The host may read ranks or reuse the scratch only
+  after the stream has completed.
+
 - Run `python tests/compare_replay.py` on one GPU and add `--gpus 2`
   on a pair. In `replay.mojo`, count complete key ranges and reserve for
   the largest owner before emitting anything. Keep the histograms and

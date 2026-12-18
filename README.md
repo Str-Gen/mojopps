@@ -162,9 +162,11 @@ the record limit and disables this adaptation.
 accelerator. A second kernel can repair an isolated bad guess by restarting
 at the preceding segment's end. It reads the original guesses from a separate
 buffer, so corrections never propagate unchecked. Every segment must join
-its predecessor exactly. Each workgroup verifies the links and computes its local prefix sums. The host checks a
-summary per workgroup and replays timestamps only for ranges that can
-trigger a scan. Ambiguous boundaries use the checked host reader. When payload
+its predecessor exactly. Workgroups validate links and compute local ranks.
+A [second scan](bench/results/framing.md) verifies capacity and supplies
+global ranks before any packet write. The host replays timestamps only
+for ranges that can trigger a scan. Ambiguous boundaries use the checked
+host reader. When payload
 bytes dominate, host workers can gather just the 64-byte packet metadata.
 Device kernels group by the full bidirectional key, restore capture order
 within each group and run one state machine per group. Grouping and decoding

@@ -11,7 +11,7 @@ from backend import GPU, Staging, DecodePolicy
 from capture import Frame, Reader, Tick, MAX_SNAP, plausible
 from exchange import Buffer
 from flywheel import FileWindows
-from framing import try_window
+from framing import IndexScratch, try_window
 from packet import Packet
 from profile import Stages
 from group import Bytes
@@ -90,6 +90,7 @@ struct Fragment(Movable):
         var storage = Staging[Frame](gpu.ctx, min(limit, plan.batch))
         ref frames = storage.data
         var staging = List[Packet]()
+        var workspace = Optional[IndexScratch]()
         var dense = False
         while reader.pos < stop:
             var base = reader.pos
@@ -112,6 +113,7 @@ struct Fragment(Movable):
                         plan.scan,
                         self.ticks,
                         self.stages,
+                        workspace,
                     )
                     if count:
                         self.indexed += count

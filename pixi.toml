@@ -62,6 +62,9 @@ description = "Compare CSV numbers byte for byte with standard formatting"
 cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_decimal.mojo"
 depends-on = ["deps"]
 
+[tasks.test-framing]
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_framing.mojo"
+
 [tasks.test-planner]
 description = "Check GPU index and memory planning without an accelerator"
 cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_planner.mojo"
@@ -77,7 +80,7 @@ depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", 
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
-depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu"]
+depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing"]
 
 [dependencies]
 max = ">=26.8.0,<26.9"

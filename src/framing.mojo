@@ -5,7 +5,7 @@ from std.sys import size_of
 from max.gpu import WARP_SIZE, global_idx, thread_idx, block_idx
 from max.gpu.primitives import block
 from max.gpu.host import DeviceContext, DeviceBuffer
-from flywheel import FileWindows
+from flywheel import FileWindows, HostWindow
 from profile import Stages
 from capture import Frame, Tick, Reader, MAX_SNAP, word, plausible
 from packet import Packet, decode
@@ -126,16 +126,48 @@ def join_segments(meta: Output, roots: Output, segments: UInt32):
         )
 
 
+def rank_blocks(roots: Output, blocks: UInt32, room: UInt32):
+    """Scan all block counts before letting any decoder write a packet.
+
+    A single workgroup visits consecutive stripes of roots. Each lane
+    replaces its count with the inclusive rank of the last record. Even
+    for malformed input the sum is at most SLOTS * segments, bounded by
+    64 MiB // 32. No guess can select a destination outside the allocation.
+    """
+    var lane = thread_idx.x
+    var total: UInt32 = 0
+    var state: UInt32 = 0
+    for start in range(0, Int(blocks), THREADS):
+        var i = start + lane
+        var count: UInt32 = 0
+        if i < Int(blocks):
+            count = roots.unsafe_offset(4 * i + 1)[]
+            state = max(state, roots.unsafe_offset(4 * i + 3)[])
+        var end = total + block.prefix_sum[block_size=THREADS](count)
+        if i < Int(blocks):
+            roots.unsafe_offset(4 * i + 1)[] = end
+        total = block.broadcast[block_size=THREADS](end, THREADS - 1)
+    var status = block.max[block_size=THREADS](state)
+    if lane == 0:
+        roots.unsafe_offset(4 * Int(blocks))[] = (
+            total if status < 2 and total <= room else 0
+        )
+        roots.unsafe_offset(4 * Int(blocks) + 1)[] = status
+
+
 def decode_segments(
     data: Bytes,
     offsets: Input,
     meta: Input,
-    starts: Input,
+    roots: Input,
     output: MutableBytes,
     segments: UInt32,
     snap: UInt32,
     length_flags: UInt32,
 ):
+    var blocks = ceildiv(Int(segments), THREADS)
+    if not roots.unsafe_offset(4 * blocks)[]:
+        return
     var i = global_idx.x // SLOTS
     var lane = global_idx.x % SLOTS
     if i >= Int(segments) or lane >= Int(meta.unsafe_offset(4 * i + 2)[]):
@@ -149,11 +181,38 @@ def decode_segments(
     )
     var frame = Frame(ts, UInt32(p + 16), min(snap, cap) | length_flags)
     var j = (
-        Int(starts.unsafe_offset(i // THREADS)[])
+        (
+            Int(roots.unsafe_offset((i // THREADS) * 4 - 3)[]) if i
+            >= THREADS else 0
+        )
         + Int(meta.unsafe_offset(4 * i)[])
         + lane
     )
     output.unsafe_bitcast[Packet]().unsafe_offset(j)[] = decode(data, frame)
+
+
+comptime _Words = DeviceBuffer[DType.uint32]
+
+
+struct IndexScratch(Movable):
+    """One reader's temporary arrays. Reuse after the window fence only."""
+
+    var offsets: _Words
+    var guesses: _Words
+    var meta: _Words
+    var roots: _Words
+    var host: HostWindow[DType.uint32]
+
+    def __init__(out self, ctx: DeviceContext[], n: Int) raises:
+        # The next window may begin on a record boundary and gain one
+        # segment. Avoid growing the arrays twice in that common case.
+        var segments = min(n + 1, (64 << 20) // STEP)
+        var words = 4 * ceildiv(segments, THREADS) + 2
+        self.offsets = ctx.enqueue_create_buffer[.uint32](segments * SLOTS)
+        self.guesses = ctx.enqueue_create_buffer[.uint32](segments * 4)
+        self.meta = ctx.enqueue_create_buffer[.uint32](segments * 4)
+        self.roots = ctx.enqueue_create_buffer[.uint32](words)
+        self.host = HostWindow[.uint32](ctx, words)
 
 
 def try_window(
@@ -166,94 +225,65 @@ def try_window(
     interval: Int64,
     mut ticks: List[Tick],
     mut stages: Stages,
+    mut workspace: Optional[IndexScratch],
 ) raises -> Int:
     """Return zero without advancing the reader on any ambiguous segment."""
     var base = reader.pos
     var span = file.limit - base
     if span < 128 * 1024 or span > min(64 * 1024 * 1024, capacity * 256):
         return 0
+    comptime stride = size_of[Packet]()
+    var room = min(capacity, len(packed) // stride - used)
+    if room <= 0:
+        return 0
     var segments = span // STEP
     var n = len(file.view(base))
     var start = stages.now()
-    var raw = file.enqueue(base, n)
-    var offsets = ctx.enqueue_create_buffer[DType.uint32](segments * SLOTS)
-    var guesses = ctx.enqueue_create_buffer[DType.uint32](segments * 4)
-    var meta = ctx.enqueue_create_buffer[DType.uint32](segments * 4)
     var blocks = ceildiv(segments, THREADS)
-    var roots = ctx.enqueue_create_buffer[DType.uint32](blocks * 4)
-    var host = List[UInt32](unsafe_uninit_length=blocks * 4)
+    if not workspace or len(workspace.value().meta) < 4 * segments:
+        workspace = IndexScratch(ctx, segments)
+    ref scratch = workspace.value()
+    var words = 4 * blocks + 2
+    var roots = scratch.roots.create_sub_buffer[.uint32](0, words)
+    var host = scratch.host.span()
+    var dst = packed.create_sub_buffer[.uint8](used * stride, room * stride)
+    var raw = file.enqueue(base, n)
     start = stages.wait["index_setup"](ctx, start)
-    comptime for retry in range(2):
-        ctx.enqueue_function[inspect_segments[Bool(retry)]](
-            raw,
-            offsets,
-            guesses,
-            meta if retry else guesses,
-            UInt32(n),
-            UInt32(span // segments),
-            UInt32(span % segments),
+    try:
+        comptime for retry in range(2):
+            ctx.enqueue_function[inspect_segments[Bool(retry)]](
+                raw,
+                scratch.offsets,
+                scratch.guesses,
+                scratch.meta if retry else scratch.guesses,
+                UInt32(n),
+                UInt32(span // segments),
+                UInt32(span % segments),
+                UInt32(segments),
+                reader.next_scan,
+                grid_dim=blocks,
+                block_dim=THREADS,
+            )
+        ctx.enqueue_function[join_segments](
+            scratch.meta,
+            roots,
             UInt32(segments),
-            reader.next_scan,
             grid_dim=blocks,
             block_dim=THREADS,
         )
-    ctx.enqueue_function[join_segments](
-        meta, roots, UInt32(segments), grid_dim=blocks, block_dim=THREADS
-    )
-    start = stages.wait["inspect"](ctx, start)
-    file.prepare_next()
-    start = stages.lap["read"](start)
-    ctx.enqueue_copy(host.unsafe_ptr(), roots)
-    ctx.synchronize()
-    start = stages.lap["copy_meta"](start)
-    var total = 0
-    for i in range(blocks):
-        if host[i * 4 + 3] == 2:
-            _ = stages.lap["verify"](start)
-            return 0
-        total += Int(host[i * 4 + 1])
-    comptime stride = size_of[Packet]()
-    if total > capacity or (used + total) * stride > len(packed):
-        return 0
-
-    # Commit only after every boundary and destination has been checked.
-    # A clock can move backwards. Replay each flagged stripe in capture
-    # order, including records that will fail the packet decoder.
-    var p = file.view(base).unsafe_ptr()
-    var end = 0
-    var prefix = 0
-    for i in range(blocks):
-        var count = Int(host[i * 4 + 1])
-        if host[i * 4 + 3]:
-            var j = end
-            for k in range(count):
-                var ts = Int64(word(p, j, False)) * 1_000_000 + Int64(
-                    word(p, j + 4, False)
-                )
-                if ts >= reader.next_scan:
-                    ticks.append(Tick(used + prefix + k, ts))
-                    reader.next_scan = ts + interval
-                j += 16 + Int(word(p, j + 8, False))
-        end = Int(host[4 * i])
-        host[i] = UInt32(prefix)
-        prefix += count
-    var last = Int(host[blocks * 4 - 2])
-    reader.last = Int64(word(p, last, False)) * 1_000_000 + Int64(
-        word(p, last + 4, False)
-    )
-    reader.pos += end
-    start = stages.lap["verify"](start)
-    var starts = ctx.enqueue_create_buffer[DType.uint32](blocks)
-    var dst = packed.create_sub_buffer[DType.uint8](
-        used * stride, total * stride
-    )
-    try:
-        ctx.enqueue_copy(starts, host.unsafe_ptr())
+        ctx.enqueue_function[rank_blocks](
+            roots,
+            UInt32(blocks),
+            UInt32(min(room, segments * SLOTS)),
+            grid_dim=1,
+            block_dim=THREADS,
+        )
+        start = stages.wait["inspect"](ctx, start)
         ctx.enqueue_function[decode_segments](
             raw,
-            offsets,
-            meta,
-            starts,
+            scratch.offsets,
+            scratch.meta,
+            roots,
             dst,
             UInt32(segments),
             reader.limit,
@@ -261,8 +291,45 @@ def try_window(
             grid_dim=ceildiv(segments * SLOTS, THREADS),
             block_dim=THREADS,
         )
+        start = stages.wait["decode"](ctx, start)
+        ctx.enqueue_copy(host.unsafe_ptr(), roots)
+        start = stages.wait["copy_meta"](ctx, start)
+        file.prepare_next()
+        _ = stages.lap["read"](start)
     finally:
+        # Join the transfer and all earlier work before reading host or
+        # allowing either allocation to be reused, even on failure.
         file.synchronize()
-        _ = host^
-    _ = stages.lap["decode"](start)
+    start = stages.now()
+    var total = Int(host[4 * blocks])
+    if not total:
+        _ = stages.lap["verify"](start)
+        return 0
+    # Commit only after every boundary and destination has been checked.
+    # Replay flagged stripes in capture order. Timestamps can go backwards
+    # and failed packet decodes still participate in expiration.
+    var p = file.view(base).unsafe_ptr()
+    if host[4 * blocks + 1]:
+        var end = 0
+        var prefix = 0
+        for i in range(blocks):
+            var top = Int(host[4 * i + 1])
+            if host[i * 4 + 3]:
+                var j = end
+                for k in range(prefix, top):
+                    var ts = Int64(word(p, j, False)) * 1_000_000 + Int64(
+                        word(p, j + 4, False)
+                    )
+                    if ts >= reader.next_scan:
+                        ticks.append(Tick(used + k, ts))
+                        reader.next_scan = ts + interval
+                    j += 16 + Int(word(p, j + 8, False))
+            end = Int(host[4 * i])
+            prefix = top
+    var last = Int(host[blocks * 4 - 2])
+    reader.last = Int64(word(p, last, False)) * 1_000_000 + Int64(
+        word(p, last + 4, False)
+    )
+    reader.pos += Int(host[4 * blocks - 4])
+    _ = stages.lap["verify"](start)
     return total
