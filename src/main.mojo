@@ -376,7 +376,7 @@ def parallel_capture[
         hint,
         len(split.first_ticks),
         max(opt.partitions, 2),
-        budget - n * stride,
+        budget - split.footprint,
         budget,
         opt.projection.discard,
     )
@@ -392,7 +392,7 @@ def parallel_capture[
     report.partitions = parts
     report.device.compacted += report.records
     report.device.exchange(split.exchanged, partner.peer, start)
-    # Retire both full inputs before allocating grouping workspace.
+    # Drop independent inputs. Retained parents are charged above.
     _ = a^
     _ = b^
     if opt.stats:
@@ -400,6 +400,10 @@ def parallel_capture[
             "split_owners",
             n0,
             n1,
+            "reuse",
+            Int(split.reused),
+            "owner_storage",
+            split.footprint,
             "mark",
             mark,
             "hash_hint",

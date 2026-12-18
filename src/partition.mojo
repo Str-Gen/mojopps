@@ -305,31 +305,111 @@ def partition(
 
 
 @fieldwise_init
-struct Split(Movable):
+struct Stores(Movable):
     var first: Buffer
     var second: Buffer
-    var first_ticks: List[Tick]
-    var second_ticks: List[Tick]
-    var exchanged: Int
+    var footprint: Int
+    var reused: Bool
 
 
-def distribute(
+def _reuse(
     ctx: DeviceContext[],
     partner: Partner,
     packets0: Buffer,
     packets1: Buffer,
-    var a: Routes,
-    var b: Routes,
-) raises -> Optional[Split]:
-    """Pack local keys directly and exchange only the two remote prefixes.
+    a: Routes,
+    b: Routes,
+) raises -> Optional[Stores]:
+    """Pack in opposite directions and exchange contiguous remote runs.
 
-    File order is range A followed by range B on both owners. Their final
-    sizes are known before allocating or touching the source stores.
+    Range A compacts its own keys to the front of its input, range B to
+    the end. Once both finish, each has left room for the incoming keys
+    exactly where they belong in file order. No peer can overwrite input
+    still needed by the other device.
     """
     var n0 = a.left() + b.left()
     var n1 = a.right() + b.right()
-    if min(n0, n1) < 1 or max(n0, n1) > 1 << 30:
+    var first_bytes = n0 * _RECORD
+    var second_bytes = n1 * _RECORD
+    if first_bytes > len(packets0) or second_bytes > len(packets1):
         return None
+    var send1 = a.right() * _RECORD
+    var send0 = b.left() * _RECORD
+    var space = min(a.space - send1, b.space - send0)
+    var tile = min(128 << 20, space) // (_STRIPE * _RECORD)
+    if tile < 1:
+        return None
+    var first = packets0.create_sub_buffer[.uint8](0, first_bytes)
+    var second = packets1.create_sub_buffer[.uint8](
+        len(packets1) - second_bytes, second_bytes
+    )
+    var to1 = ctx.enqueue_create_buffer[.uint8](send1)
+    var to0 = partner.ctx.enqueue_create_buffer[.uint8](send0)
+    var left = ctx.enqueue_create_buffer[.uint8](
+        min(tile * _STRIPE, a.size) * _RECORD
+    )
+    var right = partner.ctx.enqueue_create_buffer[.uint8](
+        min(tile * _STRIPE, b.size) * _RECORD
+    )
+    for j in range(0, max(len(a.stripes), len(b.stripes)), tile):
+        if j < len(a.stripes):
+            var (base, count, sent, remote) = a.tile(j, tile)
+            a.pack(ctx, packets0, left, to1, base, count, 0, sent)
+            # This destination ends no later than the end of the source
+            # tile. Same-stream ordering protects the temporary allocation.
+            var length = (count - remote) * _RECORD
+            if length:
+                ctx.enqueue_copy(
+                    first.create_sub_buffer[.uint8](
+                        (base - sent) * _RECORD, length
+                    ),
+                    left.create_sub_buffer[.uint8](0, length),
+                )
+        if j < len(b.stripes):
+            var end = len(b.stripes) - j
+            var width = min(end, tile)
+            var (base, count, sent, local) = b.tile(end - width, width)
+            b.pack(
+                partner.ctx, packets1, to0, right, base, count, base - sent, 0
+            )
+            # Reverse tile order, preserve record order within each tile.
+            # The destination starts at or after base in the original store.
+            var length = local * _RECORD
+            if length:
+                partner.ctx.enqueue_copy(
+                    second.create_sub_buffer[.uint8](
+                        (a.right() + sent) * _RECORD, length
+                    ),
+                    right.create_sub_buffer[.uint8](0, length),
+                )
+    exchange(
+        ctx,
+        partner,
+        first,
+        second,
+        to1,
+        to0,
+        a.left() * _RECORD,
+        send0,
+        0,
+        send1,
+    )
+    # Sub-buffers retain their full parent. Charge the planner for those
+    # bytes, including any unused capacity at either end.
+    return Stores(first^, second^, max(len(packets0), len(packets1)), True)
+
+
+def _separate(
+    ctx: DeviceContext[],
+    partner: Partner,
+    packets0: Buffer,
+    packets1: Buffer,
+    a: Routes,
+    b: Routes,
+) raises -> Optional[Stores]:
+    """Use separate destinations when skew or scratch prevents reuse."""
+    var n0 = a.left() + b.left()
+    var n1 = a.right() + b.right()
     var space = min(a.space - n0 * _RECORD, b.space - n1 * _RECORD)
     var tile = min(256 << 20, space) // (_STRIPE * _RECORD)
     if tile < 1:
@@ -379,6 +459,43 @@ def distribute(
             send1 * _RECORD,
         )
 
+    return Stores(first^, second^, max(n0, n1) * _RECORD, False)
+
+
+@fieldwise_init
+struct Split(Movable):
+    var first: Buffer
+    var second: Buffer
+    var first_ticks: List[Tick]
+    var second_ticks: List[Tick]
+    var exchanged: Int
+    var footprint: Int
+    var reused: Bool
+
+
+def distribute(
+    ctx: DeviceContext[],
+    partner: Partner,
+    packets0: Buffer,
+    packets1: Buffer,
+    var a: Routes,
+    var b: Routes,
+) raises -> Optional[Split]:
+    """Pack local keys directly and exchange only the two remote prefixes.
+
+    File order is range A followed by range B on both owners. Their final
+    sizes are known before allocating or touching the source stores.
+    """
+    var n0 = a.left() + b.left()
+    var n1 = a.right() + b.right()
+    if min(n0, n1) < 1 or max(n0, n1) > 1 << 30:
+        return None
+    var stores = _reuse(ctx, partner, packets0, packets1, a, b)
+    if not stores:
+        stores = _separate(ctx, partner, packets0, packets1, a, b)
+    if not stores:
+        return None
+    var result = stores.take()
     # Project all scans even when a range contains no local packets.
     var left = a.left()
     var right = a.right()
@@ -391,4 +508,12 @@ def distribute(
     for tick in b.second:
         ticks1.append(Tick(tick.index + right, tick.ts))
     var bytes = (a.right() + b.left()) * _RECORD
-    return Split(first^, second^, ticks0^, ticks1^, bytes)
+    return Split(
+        result.first.copy(),
+        result.second.copy(),
+        ticks0^,
+        ticks1^,
+        bytes,
+        result.footprint,
+        result.reused,
+    )

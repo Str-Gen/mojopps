@@ -134,6 +134,39 @@ def splits(args, folder):
     print("9 split-reader comparisons passed")
 
 
+def stores(args, folder):
+    """Reuse under balanced ownership and reserve a fresh store under skew."""
+    fixture = folder / "owners.pcap"
+    csv = folder / "owners.csv"
+    # Uniform ports fit the input capacity. An elephant displaces enough
+    # packets to require a fresh destination. Consecutive ports produced a
+    # 70/30 split with the original fingerprint. Keep that workload too,
+    # allowing for evolution of the hash.
+    uniform = random.Random(812).sample(range(1024, 65536), 4096)
+    for name in ("uniform", "elephant", "consecutive"):
+        ports = range(1024, 5120) if name == "consecutive" else uniform
+        frames = [frame(port, proto=17).ljust(112, b"\0") for port in ports]
+        with fixture.open("wb") as stream:
+            stream.write(HEADER)
+            for i in range(65536):
+                key = 0 if name == "elephant" and i % 16 else i % len(frames)
+                stream.write(record(i, frames[key]))
+        run([args.rust, "--threads", "1", "--header", "--output", "csv",
+             "--export-path", csv, "-f", "basic", "pcap", fixture])
+        for method in ("auto", "staged"):
+            actual = run([
+                args.exe, "--backend", "gpu", "--stats", "--gpus", "2",
+                "--gpu-routing", "split", "--gpu-exchange", method, "--window-mib", "1",
+                "--io", "pread", "--threads", "4", "-f", "basic", fixture,
+            ])
+            if name != "consecutive":
+                reuse = int(name == "uniform")
+                assert f" reuse {reuse} " in actual.stderr, actual.stderr
+            assert counters(actual)["split_records"] == "65536"
+            compare(csv.read_text(), actual.stdout, ("storage", method, name))
+    print("6 balanced and skewed owner storage comparisons passed")
+
+
 def check(args, folder):
     fixture = folder / "test.pcap"
     csv = folder / "reference.csv"
@@ -185,3 +218,4 @@ if __name__ == "__main__":
         if not args.split_only:
             check(args, Path(tmp))
         splits(args, Path(tmp))
+        stores(args, Path(tmp))

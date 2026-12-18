@@ -204,7 +204,12 @@ single writer and retries an overflowing wave before committing it. The default 
   exactly at the proposed restart. The second reconstructs expiration
   events from the first range’s final clock, including rejected frames
   and nonmonotone timestamps. The devices exchange the remote part of
-  each range and join them in file order. If a boundary, input or memory
+  each range and join them in file order. Under balanced ownership they
+  compact their own records to opposite ends of the original input
+  allocations and use the space left for incoming records. Under skew
+  they can allocate separate destinations. Look for `reuse` in the
+  `split_owners` line. The budget counts the full retained allocations.
+  If a boundary, input or memory
   check fails, the ordinary reader retries before any row is published.
   Check `split_records` to distinguish a retry. Here `decode_s` includes
   framing on both readers measured together. Individual profiling
