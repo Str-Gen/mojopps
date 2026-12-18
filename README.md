@@ -1,25 +1,176 @@
 # mojopps
 
-Offline, bidirectional flow extraction from pcap and pcapng in Mojo 1.3 and
-MAX 26.8. Build on the target machine with Pixi. Rust and Python are only
-needed for differential tests.
+Extract bidirectional flows from offline pcap and pcapng captures in Mojo 1.3
+and MAX 26.8. The CPU and GPU backends share one packet decoder, TCP session
+model and set of output projections. The executable runs without Python or
+Rust. [Flywheel](packages/flywheel) provides the reusable file-to-accelerator
+path. The [RustiFlow snapshot](rf-offline-processing/README.md) supplies a
+reference executable for differential tests.
+
+## Start here
+
+Build with Pixi on Linux x86-64, Linux AArch64 or macOS on Apple silicon.
+The locked build fetches the two Git submodules when missing. A GPU build
+needs a supported accelerator visible to the compiler. To deploy without
+an accelerator, run `pixi run --locked build-cpu` and use `build/mojopps-cpu`.
 
 ```sh
-pixi run build
-build/mojopps --stats --export-path flows.csv capture.pcap
-build/mojopps --backend gpu -f cic --export-path cic.csv capture.pcapng
+pixi run --locked build
 build/mojopps --help
-pixi run test
-pixi run test-gpu
+
+# Run the included example on the CPU.
+build/mojopps -f basic --stats rf-offline-processing/rustiflow/tests/data/nmap_tcp_syn_version_two_if.pcapng
+
+# Export the full 203-column RustiFlow schema.
+build/mojopps --stats --export-path flows.csv capture.pcap
+build/mojopps --backend gpu --stats -o parquet --export-path flows.parquet capture.pcap
+
+# Reuse one device context and write one header for independent captures.
+build/mojopps --backend gpu -f cic --export-path cic.csv a.pcap b.pcapng
 ```
 
-The default is CPU execution and the 203-column RustiFlow CSV with a header
-on stdout. An explicit export path overwrites that file. Keep the input
-unchanged while it is mapped. Use `--output none --stats` to time extraction
-without formatting. For CPU-only deployment use `pixi run build-cpu`.
-See [the reference](rf-offline-processing/README.md) for snapshot details.
+The included example should report 45 records, 45 packets and 17 rows.
+For typical small captures, CPU startup is faster. With larger captures or
+several files per process the GPU can amortize initialization. See the
+[timings and commands](bench/README.md) for measured crossover points.
 
-Supported CSV schemas are basic, cidds, cic, rustiflow, nfstream and custom,
-including clean projections. Row order is shard-dependent. Floating point
-statistics may vary in the last digits. UNSW-NB15 application tracking,
-Parquet, realtime capture and the Rust configuration UI are outside this CLI.
+The default is CPU execution and CSV with a header on stdout. An explicit
+`--export-path` **overwrites** its destination. Use `--no-header` to omit the
+CSV names. Use `-o parquet` for typed binary output, preferably with an
+explicit path. Use `-o none --stats` to count exports without serializing them.
+Diagnostics go to stderr. A literal `pcap` before the file list is optional.
+
+Keep input files unchanged during processing. Each file closes its own flows,
+even when the next file starts with the same five-tuple. Process a continuous
+capture as one file if sessions must span its entire duration.
+
+## Output
+
+Select a feature set with `-f`. Each supports CSV, Parquet and RustiFlow's
+`--drop-contaminant-features` projection.
+
+| Feature set | Full columns | Clean columns | GPU aggregation |
+| --- | ---: | ---: | --- |
+| `rustiflow` (default) | 203 | 194 | Requires Float64 |
+| `basic` | 10 | 5 | Integer |
+| `cidds` | 10 | 7 | Integer |
+| `cic` | 100 | 96 | Requires Float64 |
+| `nfstream` | 71 | 61 | Requires Float64 |
+| `custom` | 7 | 6 | Uses the detailed implementation |
+| `unsw-nb15` | 47 | 39 | CPU application state and ordered lookahead |
+
+With `--backend gpu`, an accelerator without Float64 can still decode
+packets for the detailed schemas. The CPU retains their 64-bit statistics.
+UNSW-NB15 tracks HTTP and FTP content, and uses the next 99 completed
+connections for contextual features. It requires sufficient timestamp order
+to respect the export watermark. A violation is reported as an error.
+
+Rows generally follow shard or device completion order. Compare rows by
+value, allowing for floating-point rounding. UNSW-NB15 preserves its required
+connection order. Parquet uses required fields, UTC microsecond timestamps
+where specified by RustiFlow, Snappy compression and groups of up to 8,192
+rows. The writer projects typed values directly, transposes numeric tiles in
+parallel, and uses the pinned [Pyroquet](deps/pyroquet) flat writer and
+[mojo-snappy](deps/mojo-snappy) codec.
+
+## Capture and session semantics
+
+- Classic captures support either byte order, microsecond and nanosecond
+  timestamps, and modified headers. The pcapng reader handles section byte
+  order, interface timestamp resolutions and offsets, enhanced packets and
+  simple packets. Obsolete Packet Blocks are rejected.
+- The decoder follows the reference's Ethernet, Linux cooked and single VLAN
+  framing rules. It extracts IPv4 and IPv6 TCP, UDP and ICMP traffic. It
+  skips unsupported protocols, noninitial fragments and incomplete transport
+  headers. It does not reassemble IP datagrams.
+- The reader warns on a truncated final record and finishes the valid
+  prefix. A corrupt record raises an error. An output file can contain a
+  valid prefix after an error, so check the exit status.
+- Expiration uses the capture clock. Defaults are 3,600 seconds active,
+  120 seconds idle and 60 seconds between expiration scans. RustiFlow's
+  timeout comparison is strict in whole seconds. Override with
+  `--active-timeout`, `--idle-timeout` and `--expiration-check-interval`.
+  Zero for the scan interval checks every eligible record.
+- `--early-export S` emits cumulative snapshots before closure. Choose a
+  positive interval shorter than the active timeout.
+
+## How work is assigned
+
+`--stats` reports record, packet and output row counts. The following fields
+explain the execution path. The file and flow counters sum over inputs,
+while the batch and partition counts report maxima.
+
+| Field | Meaning |
+| --- | --- |
+| `io`, `transfer` | File transport and host/device memory path for the last input |
+| `gpu_indexed` | Records whose boundaries the accelerator located and the host verified |
+| `host_decoded` | Records inspected by the CPU packet decoder |
+| `gpu_packets` | Decoded packets whose flow updates ran on the GPU |
+| `reducer` | Where flow aggregation ran, reported as `cpu`, `gpu` or `mixed` |
+| `gpu_partitions` | Disjoint key passes over the device packet buffer, zero on streaming inputs |
+| `lanes`, `workers`, `max_batch` | Compiled UInt32 SIMD width, host worker count and largest actual batch |
+| `seconds`, `Mpps` | Time from opening the input to closing the output, and millions of decoded packets per second |
+| `frame_s`, `decode_s` | Host framing and decode stages, including transfers and device indexing in the latter |
+
+**CPU.** The compiler specializes the `Decoder`, `Metrics` and `Ranges`
+traits. SIMD operations compare addresses, mix the two endpoints and update
+feature vectors. The compiler's vector width determines decode tiles and
+prefetch distance. Entry size controls the number of shards. Workers claim
+independent shards as they finish. Each shard receives packets in capture
+order. `--threads N` defaults to the physical core count, capped at 256.
+The CPU grows batches when the active flow table grows. `--batch N` fixes
+the record limit and disables this adaptation.
+
+**GPU.** Dense little-endian microsecond pcap windows can be indexed on the
+accelerator. Every segment must join its predecessor exactly. Ambiguous
+boundaries and expiration scans use the checked host reader. When payload
+bytes dominate, host workers can gather just the 64-byte packet metadata.
+Device kernels group by the full bidirectional key, restore capture order
+within each group and run one state machine per group. Grouping and decoding
+use the target's warp width. Host formatting overlaps return transfers.
+
+The resident planner sizes its packet store, hash arrays, scan events, TCP
+history and output waves from free device memory and compiled type sizes.
+Use `--gpu-memory-mib N` to lower the resident flow budget. This excludes
+device context, driver caches and I/O buffers. `--gpu-partitions N` sets a
+minimum of 1 to 128 passes, in powers of two. Passes reuse one packet store.
+Keys with more than 4,096 packets or excessive hash collisions stay together
+on host workers, with all capture-wide expiration events preserved. When the
+packet store cannot fit, processing switches to windowed GPU decode and a
+streaming CPU table. CPU memory usage still depends on the active flows.
+
+**I/O.** `--io auto` uses memory mapping on CPU and on unified devices. On
+discrete GPUs it tries Linux io_uring and falls back to positioned reads.
+If the first batch has at least 1,024 records averaging over 320 bytes,
+the resident path with multiple host workers can switch to a mapping and
+transfer only packet metadata. Each later batch can still use device decode.
+Explicit I/O choices always keep the selected transport.
+`--window-mib N` controls the staged window size, default 8 MiB. Explicit
+`mmap`, `pread`, `uring` and `direct` modes are available. Direct mode
+requests Linux `O_DIRECT` and requires filesystem support. The discrete
+path stages through registered host pages where available and transfers
+once per raw window. It does not perform storage-to-VRAM peer DMA.
+See [Flywheel's API and measurements](packages/flywheel/README.md).
+
+## Verification and performance
+
+```sh
+pixi task list
+pixi run --locked check
+pixi run --locked check-gpu
+# Cross an 8,192-row group boundary for every full and clean schema.
+uv run --script tests/compare_parquet.py --backends cpu gpu --row-groups
+# Exercise every Linux transport on a compatible filesystem.
+python tests/compare_io.py --backends cpu gpu --io auto mmap uring pread direct
+```
+
+The CSV and Parquet checks build the [bundled reference](rf-offline-processing/README.md)
+with Cargo and its pinned Rust toolchain. Run the checks with Rustup and
+`uv` on PATH. The Python harness uses `uv` to run PyArrow, DuckDB and
+fastparquet with pinned versions. The I/O checks
+can run independently of Rust with `pixi run --locked test-io`. The two
+tested Jetson boards needed an optional [MAX 26.8 device
+discovery launcher](tools/jetson/README.md).
+
+See the [contributor notes](AGENTS.md) for a code map and the invariants
+that the differential suites exercise.

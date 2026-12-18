@@ -1,0 +1,47 @@
+# Working on mojopps
+
+Start with [the CLI guide](README.md) and `pixi task list`. The two Pixi
+manifests lock Mojo 1.3 and MAX 26.8. The root build initializes missing
+submodules. After switching revisions, `git submodule status` shows whether
+the checked-out dependencies match the pinned commits.
+
+## Code map
+
+- `src/main.mojo` selects the backend, output schema and memory plan.
+  `capture.mojo` frames the input. `framing.mojo` accelerates a subset of
+  classic pcap. The CPU and GPU both use `packet.mojo` to decode packets.
+- `session.mojo`, `features.mojo` and `history.mojo` hold shared flow logic.
+  Host execution uses `table.mojo`. Device execution uses `device.mojo`,
+  `group.mojo` and `reduce.mojo`. The UNSW application parser and lookahead
+  live in `application.mojo` and `unsw.mojo`.
+- `schema.mojo` names columns. `export.mojo` projects values into a common
+  writer for CSV and typed Parquet. Check both full and clean projections.
+- `packages/flywheel` builds independently. Its small transport API is
+  documented in [the package guide](packages/flywheel/README.md).
+- `rf-offline-processing` is the [upstream reference snapshot](rf-offline-processing/README.md).
+  Its revision and original fixtures make differential tests reproducible.
+
+## Invariants worth checking
+
+- A speculative frame boundary is usable only when its predecessor ends
+  there. Fall back before publishing a row if indexing is ambiguous.
+- Compare complete bidirectional keys after hashing. Preserve capture order
+  within a key and apply scan events from every record, even skipped packets.
+  The UNSW watermark additionally orders completed connections across keys.
+- A registered allocation must stay at the same address through queued work
+  and deferred unregistration. Drain reads before reusing a Flywheel slot.
+- Use `--stats` to check which path ran. For a device-only reduction test,
+  `bench/run.py --require-gpu` rejects partial or complete host aggregation.
+
+## Quick checks
+
+```sh
+pixi run --locked test-io                 # CPU, no Rust toolchain required
+pixi run --locked check                   # CPU plus Rust and three Parquet readers
+pixi run --locked check-gpu               # requires an accelerator
+pixi run --manifest-path packages/flywheel/pixi.toml --locked test
+```
+
+Use `mojo format` in the locked environment on changed Mojo files.
+The [benchmark guide](bench/README.md) explains how to generate local test
+data under the ignored `build/` directory and compare equivalent outputs.
