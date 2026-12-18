@@ -12,6 +12,9 @@ reference = "cd rf-offline-processing && cargo build --release --locked -p rusti
 test = { cmd = "python tests/compare.py", depends-on = ["build", "reference"] }
 test-gpu = { cmd = "python tests/compare.py --backends gpu", depends-on = ["build", "reference"] }
 
+test-parquet = { cmd = "uv run --script tests/compare_parquet.py", depends-on = ["build", "reference"] }
+test-parquet-gpu = { cmd = "uv run --script tests/compare_parquet.py --backends gpu", depends-on = ["build", "reference"] }
+
 [dependencies]
 max = ">=26.8.0,<26.9"
 mojo = ">=1.3.0,<1.4"

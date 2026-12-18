@@ -1,5 +1,6 @@
 """UNSW-NB15 features and the offline 100-connection lookahead window."""
 
+from parquet import Output, RowBuffer
 from packet import Packet, SYN, ACK, RST
 from session import Metrics, Flow, Session, RESET, FINISHED, OPEN
 from application import Application
@@ -188,8 +189,10 @@ struct Unsw(Metrics):
             return "-"
         return "CON" if bidirectional else "INT"
 
-    def write(mut self, mut buf: String, s: Session, cause: Int, clean: Bool):
-        var row = Row(Pointer(to=buf), True)
+    def write[
+        typed: Bool
+    ](mut self, mut buf: RowBuffer, s: Session, cause: Int, clean: Bool):
+        var row = Row[typed, origin_of(buf)](Pointer(to=buf), True)
         ref a = self.dirs[0]
         ref b = self.dirs[1]
         var p = s.key
@@ -254,16 +257,21 @@ struct Connection(Copyable):
     var last: Int64
     var name: StaticString
     var completed: Bool
-    var prefix: String
+    var prefix: RowBuffer
 
-    def __init__(out self, mut flow: Flow[Unsw], cause: Int, clean: Bool):
+    def __init__(
+        out self, mut flow: Flow[Unsw], cause: Int, clean: Bool, binary: Bool
+    ):
         self.key = flow.session.key
         self.first = flow.session.first
         self.last = flow.session.last
         self.name = flow.metrics.name
         self.completed = cause != OPEN
-        self.prefix = String(capacity_bytes=192)
-        flow.metrics.write(self.prefix, flow.session, cause, clean)
+        self.prefix = RowBuffer(0 if binary else 192)
+        if binary:
+            flow.metrics.write[True](self.prefix, flow.session, cause, clean)
+        else:
+            flow.metrics.write[False](self.prefix, flow.session, cause, clean)
 
     def before(self, other: Self) -> Bool:
         if self.last != other.last:
@@ -308,7 +316,7 @@ def write_connections(
     mut rows: List[Connection],
     watermark: Int64,
     final: Bool,
-    mut file: FileHandle,
+    mut file: Output,
 ) raises:
     # RustiFlow counts the current row and the *next* 99 completed
     # connections in end-time order. Snapshots never displace completions.
@@ -338,7 +346,7 @@ def write_connections(
                     stop = i
     if not stop:
         return
-    var buf = String()
+    var buf = RowBuffer()
     for i in range(stop):
         ref row = rows[order[i]]
         var counts = SIMD[DType.uint16, 8](1)
@@ -348,14 +356,19 @@ def write_connections(
                 break
             counts += row.indicators(rows[order[j]])
             j = successor[j]
-        buf.write(row.prefix)
-        comptime for k in range(7):
-            buf.write(",", counts[k])
-        buf.write("\n")
-        if buf.byte_length() >= (1 << 20):
-            file.write_all(buf.as_bytes())
-            buf.resize(0)
-    file.write_all(buf.as_bytes())
+        if len(file.columns):
+            buf.data.extend(Span(row.prefix.data))
+            comptime for k in range(7):
+                buf.value(counts[k])
+        else:
+            buf.text.write(row.prefix.text)
+            comptime for k in range(7):
+                buf.text.write(",", counts[k])
+            buf.text.write("\n")
+        if buf.text.byte_length() + len(buf.data) >= (1 << 20):
+            file.write(buf)
+            buf.clear()
+    file.write(buf)
     if not final:
         var remaining = List[Connection](capacity=n - stop)
         for i in range(stop, n):

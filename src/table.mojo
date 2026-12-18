@@ -1,5 +1,6 @@
 """Single-owner flow shards. Only small packet indices cross worker boundaries."""
 
+from parquet import Output, RowBuffer
 from std.hash import Hasher
 from max.algorithm import parallelize
 from packet import Packet
@@ -49,7 +50,7 @@ struct Entry[M: Metrics](Copyable):
 struct Shard[M: Metrics](Movable):
     var index: Dict[Key, Int]
     var live: List[Entry[Self.M]]
-    var buf: String
+    var buf: RowBuffer
     var packets: Int
     var rows: Int
     var policy: Policy
@@ -62,7 +63,7 @@ struct Shard[M: Metrics](Movable):
     def __init__(out self, policy: Policy, output: Projection):
         self.index = {}
         self.live = []
-        self.buf = String()
+        self.buf = RowBuffer()
         self.packets = 0
         self.rows = 0
         self.policy = policy
@@ -79,7 +80,12 @@ struct Shard[M: Metrics](Movable):
         comptime if Self.M == Unsw:
             self.late |= flow.session.last < self.watermark
             self.pending.append(
-                Connection(rebind[Flow[Unsw]](flow), cause, self.output.clean)
+                Connection(
+                    rebind[Flow[Unsw]](flow),
+                    cause,
+                    self.output.clean,
+                    self.output.binary,
+                )
             )
         else:
             if cause == OPEN:
@@ -149,10 +155,10 @@ struct Shard[M: Metrics](Movable):
             self.emit(i, OPEN)
             self.rows += 1
 
-    def flush(mut self, mut file: FileHandle) raises:
-        if self.buf.byte_length():
-            file.write_all(self.buf.as_bytes())
-            self.buf.resize(0)
+    def flush(mut self, mut file: Output) raises:
+        if self.buf.text.byte_length() or len(self.buf.data):
+            file.write(self.buf)
+            self.buf.clear()
 
 
 struct Table[M: Metrics](Movable):
@@ -232,7 +238,7 @@ struct Table[M: Metrics](Movable):
 
         parallelize(consume, count, workers)
 
-    def flush(mut self, mut file: FileHandle) raises:
+    def flush(mut self, mut file: Output) raises:
         for k in range(len(self.shards)):
             ref shard = self.shards[k]
             shard.flush(file)
@@ -241,7 +247,7 @@ struct Table[M: Metrics](Movable):
             if self.shards[0].watermark > self.watermark:
                 self.collect(file, False)
 
-    def collect(mut self, mut file: FileHandle, final: Bool) raises:
+    def collect(mut self, mut file: Output, final: Bool) raises:
         self.watermark = self.shards[0].watermark
         for i in range(len(self.shards)):
             ref shard = self.shards[i]
@@ -255,9 +261,7 @@ struct Table[M: Metrics](Movable):
             self.pending.extend(part^)
         write_connections(self.pending, self.watermark, final, file)
 
-    def close(
-        mut self, ts: Int64, mut file: FileHandle
-    ) raises -> Tuple[Int, Int]:
+    def close(mut self, ts: Int64, mut file: Output) raises -> Tuple[Int, Int]:
         var packets = 0
         var rows = 0
         var shards = self.shards.unsafe_ptr()

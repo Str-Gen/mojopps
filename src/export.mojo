@@ -1,8 +1,9 @@
-"""CSV projections over common statistics. All columns are comma-free."""
+"""Shared CSV and Parquet projections over common statistics."""
 
 from std.builtin.globals import global_constant
 from features import Stats, Series, Detailed, Flags, ratio
 from packet import Packet
+from parquet import RowBuffer, MICROS
 from schema import BASIC, CIDDS, RUSTIFLOW, CIC, NFSTREAM, CUSTOM
 from session import (
     Metrics,
@@ -18,23 +19,32 @@ from text import CAUSES, address, timestamp, port_group, scope, locality, flags
 
 
 @fieldwise_init
-struct Row[o: MutOrigin](ImplicitlyCopyable):
-    var buf: MutPointer[String, Self.o]
+struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
+    var buf: MutPointer[RowBuffer, Self.o]
     var first: Bool
 
     def add[*Ts: Writable](mut self, *args: *Ts):
         comptime for i in range(len(Ts)):
-            if not self.first:
-                self.buf[].write(",")
-            self.first = False
-            comptime if Ts[i] == Float64:
-                var x = rebind[Float64](args[i])
-                if abs(x) < 9007199254740992.0 and Float64(Int64(x)) == x:
-                    self.buf[].write(Int64(x))
-                else:
-                    self.buf[].write(x)
+            comptime if Self.typed:
+                self.buf[].value(args[i])
             else:
-                self.buf[].write(args[i])
+                if not self.first:
+                    self.buf[].text.write(",")
+                self.first = False
+                comptime if Ts[i] == Float64:
+                    var x = rebind[Float64](args[i])
+                    if abs(x) < 9007199254740992.0 and Float64(Int64(x)) == x:
+                        self.buf[].text.write(Int64(x))
+                    else:
+                        self.buf[].text.write(x)
+                else:
+                    self.buf[].text.write(args[i])
+
+    def date(mut self, ts: Int64):
+        comptime if Self.typed:
+            self.buf[].fixed(MICROS, ts)
+        else:
+            self.add(timestamp(ts))
 
     def summary(mut self, s: Stats[1]):
         self.add(s.total, s.mean, s.sd(), s.high, s.low)
@@ -95,7 +105,8 @@ struct Row[o: MutOrigin](ImplicitlyCopyable):
         var dst = scope(s.key.dst, v)
         self.add(v, src, dst, locality(src, dst))
         if not clean:
-            self.add(timestamp(s.first), timestamp(s.last))
+            self.date(s.first)
+            self.date(s.last)
         self.add(us, global_constant[CAUSES]()[cause])
         self.control(s, cause)
         self.add(s.style(cause))
@@ -182,7 +193,7 @@ struct Row[o: MutOrigin](ImplicitlyCopyable):
         var us = s.last - s.first
         var seconds = Float64(us) / 1e6
         if not clean:
-            self.add(timestamp(s.first))
+            self.date(s.first)
         self.add(us)
         self.control(s, cause)
         self.add(
@@ -288,10 +299,33 @@ struct Row[o: MutOrigin](ImplicitlyCopyable):
             var src = address(p.src, p.version())
             var dst = address(p.dst, p.version())
             if schema != CIDDS:
-                self.buf[].write(
-                    src, ":", p.sport, "-", dst, ":", p.dport, "-", p.proto()
-                )
-                self.first = False
+                comptime if Self.typed:
+                    self.add(
+                        String(
+                            src,
+                            ":",
+                            p.sport,
+                            "-",
+                            dst,
+                            ":",
+                            p.dport,
+                            "-",
+                            p.proto(),
+                        )
+                    )
+                else:
+                    self.buf[].text.write(
+                        src,
+                        ":",
+                        p.sport,
+                        "-",
+                        dst,
+                        ":",
+                        p.dport,
+                        "-",
+                        p.proto(),
+                    )
+                    self.first = False
             if schema == NFSTREAM:
                 self.add(
                     1 if cause
@@ -314,20 +348,30 @@ struct Projection(TrivialRegisterPassable):
     var schema: Int
     var clean: Bool
     var discard: Bool
+    var binary: Bool
 
     def emit[
         M: Metrics, //
-    ](self, mut buf: String, mut flow: Flow[M], cause: Int):
+    ](self, mut buf: RowBuffer, mut flow: Flow[M], cause: Int):
         if self.discard:
             return
+        if self.binary:
+            self.render[True](buf, flow, cause)
+        else:
+            self.render[False](buf, flow, cause)
+
+    def render[
+        M: Metrics, //, typed: Bool
+    ](self, mut buf: RowBuffer, mut flow: Flow[M], cause: Int):
         ref s = flow.session
-        var row = Row(Pointer(to=buf), True)
+        var row = Row[typed, origin_of(buf)](Pointer(to=buf), True)
         row.prefix(s.key, self.schema, self.clean, cause)
         comptime if M == Totals:
             ref m = rebind[Totals](flow.metrics)
             if self.schema == BASIC:
                 if not self.clean:
-                    row.add(timestamp(s.first), timestamp(s.last))
+                    row.date(s.first)
+                    row.date(s.last)
                 row.add(s.last - s.first, global_constant[CAUSES]()[cause])
             else:
                 row.add(
@@ -335,9 +379,12 @@ struct Projection(TrivialRegisterPassable):
                     == 6 else ("UDP" if s.key.proto() == 17 else "ICMP")
                 )
                 if not self.clean:
-                    row.add(timestamp(s.first))
+                    row.date(s.first)
                 row.add(
-                    (s.last - s.first) // 1000, m.size, m.count, flags(m.flags)
+                    (s.last - s.first) // 1000,
+                    Float64(m.size),
+                    m.count,
+                    flags(m.flags),
                 )
         elif M == Detailed:
             ref m = rebind[Detailed](flow.metrics)
@@ -352,4 +399,5 @@ struct Projection(TrivialRegisterPassable):
                     row.nf(s, m, self.clean)
                 case _:
                     row.icmp(s.key, m, False)
-        buf.write("\n")
+        comptime if not typed:
+            buf.text.write("\n")

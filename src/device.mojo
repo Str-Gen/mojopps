@@ -1,5 +1,6 @@
 """Device-resident capture pipeline, with bounded output and skew detection."""
 
+from parquet import Output, RowBuffer
 from std.bit import next_power_of_two
 from std.math import ceildiv
 from std.sys import size_of
@@ -25,10 +26,10 @@ def write_results[
     n: Int,
     workers: Int,
     projection: Projection,
-    mut file: FileHandle,
+    mut file: Output,
 ) raises:
     comptime stride = size_of[Result[M]]()
-    var chunks = List[String](length=workers, fill=String())
+    var chunks = List[RowBuffer](length=workers, fill=RowBuffer())
     var ptr = chunks.unsafe_ptr()
     var width = min(n, workers * 512)
     # SAFETY: only plain numeric records can reach the kernel and no
@@ -46,7 +47,9 @@ def write_results[
         var rows = host.unsafe_ptr()
 
         def format_part(w: Int) {imm}:
-            var buf = String(capacity_bytes=(count // workers) * 512)
+            var buf = RowBuffer(
+                0 if projection.binary else (count // workers) * 512
+            )
             for i in range(w * count // workers, (w + 1) * count // workers):
                 ref r = rows.unsafe_offset(i)[]
                 projection.emit(buf, r.flow, Int(r.cause))
@@ -54,7 +57,7 @@ def write_results[
 
         parallelize(format_part, workers, workers)
         for w in range(workers):
-            file.write_all(ptr.unsafe_offset(w)[].as_bytes())
+            file.write(ptr.unsafe_offset(w)[])
 
 
 comptime BLOCK = 4 * WARP_SIZE
@@ -143,7 +146,7 @@ struct Runs(Movable):
         policy: Policy,
         projection: Projection,
         workers: Int,
-        mut file: FileHandle,
+        mut file: Output,
     ) raises -> Int:
         # Compact just the heavy keys, retaining scan events from *all*
         # frames, including invalid frames and keys that stayed on device.
@@ -209,7 +212,7 @@ struct Runs(Movable):
         policy: Policy,
         projection: Projection,
         workers: Int,
-        mut file: FileHandle,
+        mut file: Output,
     ) raises -> Int:
         var grid = ceildiv(self.distinct, BLOCK)
         ctx.enqueue_function[restore_order](
@@ -305,7 +308,7 @@ def aggregate[
     policy: Policy,
     projection: Projection,
     workers: Int,
-    mut file: FileHandle,
+    mut file: Output,
 ) raises -> Tuple[Int, Int, Int]:
     var runs = Runs(ctx, packets, n)
     if runs.overflow:

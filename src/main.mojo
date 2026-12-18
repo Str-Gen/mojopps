@@ -1,5 +1,7 @@
 """Offline flow extraction from classic pcap and pcapng."""
 
+from parquet import Output, RowBuffer
+
 from std.builtin.globals import global_constant
 from std.pathlib import Path
 from std.sys import argv, num_physical_cores, stderr, size_of
@@ -9,7 +11,7 @@ from capture import Reader, Frame, Tick
 from mapping import Mapping
 from packet import Packet
 from schema import BASIC, CIDDS, RUSTIFLOW, UNSW, NAMES, header
-from session import Policy, Metrics, Totals
+from session import Policy, Metrics, Totals, Flow, SHUTDOWN
 from features import Detailed
 from unsw import Unsw
 from export import Projection
@@ -20,8 +22,8 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   Multiple captures share one output header and close flows at each file boundary.
   --backend cpu|gpu              Default cpu
   -f, --features NAME            rustiflow (default), basic, cidds, cic, nfstream, custom, unsw-nb15
-  -o, --output csv|print|none    Default print to stdout
-  --export-path PATH             Write CSV to PATH (overwrites it)
+  -o, --output csv|parquet|print|none    Default print to stdout
+  --export-path PATH             Write output to PATH (overwrites it)
   --no-header                    Suppress column names
   --drop-contaminant-features    Use RustiFlow's clean projection
   --threads N                    Host workers (default physical cores)
@@ -51,7 +53,7 @@ struct Options(Movable):
         self.backend = "cpu"
         self.workers = min(256, max(1, num_physical_cores()))
         self.batch = 0
-        self.projection = Projection(RUSTIFLOW, False, False)
+        self.projection = Projection(RUSTIFLOW, False, False, False)
         self.names = True
         self.stats = False
         self.policy = Policy(3601_000_000, 121_000_000, 0)
@@ -96,9 +98,15 @@ struct Options(Movable):
                         if self.projection.schema < 0:
                             raise Error(String("Unknown feature set ", v))
                     case "-o" | "--output":
-                        if v != "csv" and v != "print" and v != "none":
-                            raise Error("Choose csv, print or none")
+                        if (
+                            v != "csv"
+                            and v != "print"
+                            and v != "none"
+                            and v != "parquet"
+                        ):
+                            raise Error("Choose csv, parquet, print or none")
                         self.projection.discard = v == "none"
+                        self.projection.binary = v == "parquet"
                     case "--export-path":
                         self.path = String(v)
                     case "--active-timeout" | "--idle-timeout" | "--expiration-check-interval" | "--early-export":
@@ -177,7 +185,7 @@ def resident[
     gpu: GPU,
     opt: Options,
     file: Mapping,
-    mut output: FileHandle,
+    mut output: Output,
     mut report: Report,
 ) raises -> Bool:
     # Bound packed records, grouping workspace and output arena separately.
@@ -277,7 +285,7 @@ def stream[
     opt: Options,
     decoder: D,
     file: Mapping,
-    mut output: FileHandle,
+    mut output: Output,
     mut report: Report,
 ) raises:
     var reader = Reader(file)
@@ -326,23 +334,42 @@ def stream[
 def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
     var start = perf_counter()
     var file = Mapping(opt.inputs[0])
-    var output = open(opt.path, "w")
-    if opt.names:
-        var names = header(opt.projection.schema, opt.projection.clean)
-        names.write("\n")
-        output.write_all(names.as_bytes())
-    var report = Report()
-    for i in range(len(opt.inputs)):
-        if i:
-            file = Mapping(opt.inputs[i])
-        var part = Report()
-        comptime if D == GPU and M != Unsw:
-            if not resident[M](rebind[GPU](decoder), opt, file, output, part):
-                part = Report()
-                stream[M, D](opt, decoder, file, output, part)
+    # Visit a zero flow with the same projection so empty files also
+    # carry the complete typed schema. No CSV conversion is involved.
+    var layout = RowBuffer(describe=True)
+    if opt.projection.binary:
+        var dummy = Flow[M](Packet(), opt.policy)
+        comptime if M == Unsw:
+            ref u = rebind[Unsw](dummy.metrics)
+            u.write[True](layout, dummy.session, SHUTDOWN, opt.projection.clean)
+            for _ in range(7):
+                layout.value(Int64(0))
         else:
-            stream[M, D](opt, decoder, file, output, part)
-        report.add(part)
+            opt.projection.emit(layout, dummy, SHUTDOWN)
+    var output = Output(
+        opt.path,
+        header(opt.projection.schema, opt.projection.clean),
+        layout.data,
+        opt.names,
+    )
+    var report = Report()
+    try:
+        for i in range(len(opt.inputs)):
+            if i:
+                file = Mapping(opt.inputs[i])
+            var part = Report()
+            comptime if D == GPU and M != Unsw:
+                if not resident[M](
+                    rebind[GPU](decoder), opt, file, output, part
+                ):
+                    part = Report()
+                    stream[M, D](opt, decoder, file, output, part)
+            else:
+                stream[M, D](opt, decoder, file, output, part)
+            report.add(part)
+    except e:
+        output^.close()
+        raise e^
     output^.close()
     var elapsed = perf_counter() - start
     if opt.stats:
