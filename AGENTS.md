@@ -32,6 +32,9 @@ the checked-out dependencies match the pinned commits.
   and deferred unregistration. Drain reads before reusing a Flywheel slot.
 - Use `--stats` to check which path ran. For a device-only reduction test,
   `bench/run.py --require-gpu` rejects partial or complete host aggregation.
+  With `--gpus 2` it also requires work on both devices. Validate exchange
+  policies in `src/exchange.mojo` with the [native probes](bench/hardware.md).
+  Run the differential scripts with `--backends gpu --gpus 2` on a pair.
 
 ## Quick checks
 

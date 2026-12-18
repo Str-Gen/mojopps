@@ -4,12 +4,14 @@ from parquet import Output, RowBuffer
 from std.bit import next_power_of_two
 from std.math import ceildiv
 from std.sys import size_of
+from std.time import perf_counter
 from max.algorithm import parallelize
 from max.gpu import WARP_SIZE
 from max.gpu.host import DeviceContext, DeviceBuffer
 from capture import Tick, Frame
 from session import Metrics, Policy
-from backend import Staging
+from backend import Staging, GPU
+from exchange import Buffer
 from features import Detailed
 from group import assign, allocate_runs, scatter, restore_order, gather, MAX_RUN
 from table import Table
@@ -126,6 +128,7 @@ def workspace[
 struct Runs(Movable):
     """The device owns one ordered index range per short key."""
 
+    var totals: DeviceBuffer[DType.uint32]
     var counts: DeviceBuffer[DType.uint32]
     var starts: DeviceBuffer[DType.uint32]
     var groups: DeviceBuffer[DType.uint32]
@@ -148,7 +151,7 @@ struct Runs(Movable):
         var slots = ctx.enqueue_create_buffer[DType.uint32](size)
         var keys = ctx.enqueue_create_buffer[DType.uint32](n)
         var ranks = ctx.enqueue_create_buffer[DType.uint32](n)
-        var totals = ctx.enqueue_create_buffer[DType.uint32](3)
+        self.totals = ctx.enqueue_create_buffer[DType.uint32](3)
         self.counts = ctx.enqueue_create_buffer[DType.uint32](size)
         self.starts = ctx.enqueue_create_buffer[DType.uint32](size)
         self.groups = ctx.enqueue_create_buffer[DType.uint32](n)
@@ -156,14 +159,14 @@ struct Runs(Movable):
         self.spill = ctx.enqueue_create_buffer[DType.uint8](n)
         slots.enqueue_fill(0)
         self.counts.enqueue_fill(0)
-        totals.enqueue_fill(0)
+        self.totals.enqueue_fill(0)
         ctx.enqueue_function[assign](
             packets,
             slots,
             self.counts,
             keys,
             ranks,
-            totals,
+            self.totals,
             UInt32(n),
             UInt32(size - 1),
             UInt32(part),
@@ -177,7 +180,7 @@ struct Runs(Movable):
             self.counts,
             self.starts,
             self.groups,
-            totals,
+            self.totals,
             UInt32(n),
             grid_dim=grid,
             block_dim=BLOCK,
@@ -192,12 +195,30 @@ struct Runs(Movable):
             grid_dim=grid,
             block_dim=BLOCK,
         )
+        self.packets = 0
+        self.distinct = 0
+        self.spilled = 0
+
+    def finish(mut self, ctx: DeviceContext[]) raises:
+        # Join only after every participating device has enqueued grouping.
         var meta = List[UInt32](length=3, fill=0)
-        ctx.enqueue_copy(meta.unsafe_ptr(), totals)
+        ctx.enqueue_copy(meta.unsafe_ptr(), self.totals)
         ctx.synchronize()
         self.packets = Int(meta[0])
         self.distinct = Int(meta[1])
         self.spilled = Int(meta[2])
+        if not self.distinct:
+            return
+        var grid = ceildiv(self.distinct, BLOCK)
+        ctx.enqueue_function[restore_order](
+            self.groups,
+            self.counts,
+            self.starts,
+            self.order,
+            UInt32(self.distinct),
+            grid_dim=grid,
+            block_dim=BLOCK,
+        )
 
     def on_host[
         M: Metrics
@@ -279,16 +300,6 @@ struct Runs(Movable):
         workers: Int,
         mut file: Output,
     ) raises -> Int:
-        var grid = ceildiv(self.distinct, BLOCK)
-        ctx.enqueue_function[restore_order](
-            self.groups,
-            self.counts,
-            self.starts,
-            self.order,
-            UInt32(self.distinct),
-            grid_dim=grid,
-            block_dim=BLOCK,
-        )
         comptime row = size_of[Result[M]]()
         var scratch_size = (self.packets if M == Detailed else 1) * size_of[
             Interval
@@ -376,32 +387,23 @@ struct Runs(Movable):
             offset += count
         return total
 
-
-def aggregate[
-    M: Metrics
-](
-    ctx: DeviceContext[],
-    packets: DeviceBuffer[DType.uint8],
-    n: Int,
-    partitions: Int,
-    max_rows: Int,
-    ticks: List[Tick],
-    last: Int64,
-    policy: Policy,
-    projection: Projection,
-    workers: Int,
-    mut file: Output,
-) raises -> Tuple[Int, Int, Int]:
-    # Partition only the hash workspace. Every pass addresses the same
-    # immutable packet buffer and uses absolute ordinals for expiry scans.
-    var rows = 0
-    var decoded = 0
-    var reduced = 0
-    for part in range(partitions):
-        var runs = Runs(ctx, packets, n, part, partitions)
-        decoded += runs.packets + runs.spilled
-        if runs.packets:
-            var count = runs.on_device[M](
+    def publish[
+        M: Metrics
+    ](
+        mut self,
+        ctx: DeviceContext[],
+        packets: Buffer,
+        ticks: List[Tick],
+        last: Int64,
+        max_rows: Int,
+        policy: Policy,
+        projection: Projection,
+        workers: Int,
+        mut file: Output,
+    ) raises -> Int:
+        var rows = 0
+        if self.packets:
+            var count = self.on_device[M](
                 ctx,
                 packets,
                 ticks,
@@ -415,13 +417,127 @@ def aggregate[
             if count < 0:
                 # The preflight failed before this partition wrote any row.
                 # Earlier partitions have committed and must never be replayed.
-                runs.spilled += runs.packets
-                runs.packets = 0
+                self.spilled += self.packets
+                self.packets = 0
             else:
                 rows += count
-                reduced += runs.packets
-        if runs.spilled:
-            rows += runs.on_host[M](
+        if self.spilled:
+            rows += self.on_host[M](
                 ctx, packets, ticks, last, policy, projection, workers, file
             )
+        return rows
+
+
+struct DeviceStats:
+    var secondary: Int
+    var peer_bytes: Int
+    var staged_bytes: Int
+    var exchange_time: Float64
+    var group_time: Float64
+    var publish_time: Float64
+
+    def __init__(out self):
+        self.secondary = 0
+        self.peer_bytes = 0
+        self.staged_bytes = 0
+        self.exchange_time = 0
+        self.group_time = 0
+        self.publish_time = 0
+
+    def add(mut self, other: Self):
+        self.secondary += other.secondary
+        self.peer_bytes += other.peer_bytes
+        self.staged_bytes += other.staged_bytes
+        self.exchange_time += other.exchange_time
+        self.group_time += other.group_time
+        self.publish_time += other.publish_time
+
+
+def aggregate[
+    M: Metrics
+](
+    gpu: GPU,
+    packets: Buffer,
+    n: Int,
+    partitions: Int,
+    max_rows: Int,
+    ticks: List[Tick],
+    last: Int64,
+    policy: Policy,
+    projection: Projection,
+    workers: Int,
+    mut file: Output,
+    mut stats: DeviceStats,
+) raises -> Tuple[Int, Int, Int]:
+    # Only initialized records cross devices. Both immutable stores retain
+    # absolute frame ordinals, including invalid frames that trigger scans.
+    var replica: Optional[Buffer] = None
+    var devices = 1
+    if gpu.partner:
+        ref other = gpu.partner.value()
+        var start = perf_counter()
+        var size = n * size_of[Packet]()
+        replica = other.ctx.enqueue_create_buffer[.uint8](size)
+        other.send(
+            gpu.ctx, packets.create_sub_buffer[.uint8](0, size), replica.value()
+        )
+        stats.exchange_time += perf_counter() - start
+        if other.peer:
+            stats.peer_bytes += size
+        else:
+            stats.staged_bytes += size
+        devices = 2
+    var rows = 0
+    var decoded = 0
+    var reduced = 0
+    debug_assert(partitions % devices == 0)
+    for part in range(0, partitions, devices):
+        var start = perf_counter()
+        var first = Runs(gpu.ctx, packets, n, part, partitions)
+        var second: Optional[Runs] = None
+        if gpu.partner:
+            second = Runs(
+                gpu.partner.value().ctx,
+                replica.value(),
+                n,
+                part + 1,
+                partitions,
+            )
+        first.finish(gpu.ctx)
+        if second:
+            second.value().finish(gpu.partner.value().ctx)
+        stats.group_time += perf_counter() - start
+        # The writer has a single owner, including its partially filled
+        # Parquet row group. Each partition publishes exactly once.
+        start = perf_counter()
+        rows += first.publish[M](
+            gpu.ctx,
+            packets,
+            ticks,
+            last,
+            max_rows,
+            policy,
+            projection,
+            workers,
+            file,
+        )
+        decoded += first.packets + first.spilled
+        reduced += first.packets
+        if second:
+            ref runs = second.value()
+            rows += runs.publish[M](
+                gpu.partner.value().ctx,
+                replica.value(),
+                ticks,
+                last,
+                max_rows,
+                policy,
+                projection,
+                workers,
+                file,
+            )
+            decoded += runs.packets + runs.spilled
+            reduced += runs.packets
+            stats.secondary += runs.packets
+        stats.publish_time += perf_counter() - start
     return decoded, rows, reduced

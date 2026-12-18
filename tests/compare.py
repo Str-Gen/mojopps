@@ -247,6 +247,18 @@ def run(cmd, ok=True):
     return p
 
 
+def program(args, backend):
+    cmd = [args.exe, "--backend", backend]
+    if backend == "gpu" and args.gpus == 2:
+        cmd.extend(["--gpus", "2", "--gpu-exchange", args.gpu_exchange])
+    return cmd
+
+
+def device_options(cli):
+    cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
+    cli.add_argument("--gpu-exchange", choices=["auto", "peer", "staged"], default="auto")
+
+
 def check(args, folder):
     fixture = folder / "test.pcap"
     fixture.write_bytes(adversarial())
@@ -300,9 +312,7 @@ def check(args, folder):
                     batch = args.batch or (7 if p == fixture else 131072)
                     actual = run(
                         [
-                            args.exe,
-                            "--backend",
-                            backend,
+                            *program(args, backend),
                             "--batch",
                             str(batch),
                             "--stats",
@@ -324,7 +334,7 @@ def check(args, folder):
         rejected = run([args.rust, "--threads", "1", "-o", "print", *invalid], False)
         assert "watermark" in rejected.stderr
         for backend in args.backends:
-            rejected = run([args.exe, "--backend", backend, *invalid], False)
+            rejected = run([*program(args, backend), *invalid], False)
             assert "watermark" in rejected.stderr
         for extra in [[], opts, ["--drop-contaminant-features"]]:
             flags = ["-f", "unsw-nb15", *extra]
@@ -344,7 +354,7 @@ def check(args, folder):
                 ]
             )
             for backend in args.backends:
-                actual = run([args.exe, "--backend", backend, "--batch", "5", *flags, app_file])
+                actual = run([*program(args, backend), "--batch", "5", *flags, app_file])
                 compare(ref_csv.read_text(), actual.stdout, (app_file.name, backend, extra))
                 count += 1
     if "rustiflow" in args.schemas:
@@ -375,7 +385,7 @@ def check(args, folder):
                 ]
             )
             for backend in args.backends:
-                actual = run([args.exe, "--stats", "--backend", backend, *flags, fixture])
+                actual = run([*program(args, backend), "--stats", *flags, fixture])
                 uses_gpu = backend == "gpu" and "gpu_fp64 0 " not in actual.stderr
                 expected_reducer = reducer if uses_gpu else "cpu"
                 assert f"reducer {expected_reducer} " in actual.stderr, actual.stderr
@@ -386,11 +396,11 @@ def check(args, folder):
     for bad in [struct.pack("<IIII", 1, 0, 262145, 0), struct.pack("<IIII", 1, 1000000, 0, 0)]:
         fixture.write_bytes(HEADER + good + bad)
         for backend in args.backends:
-            actual = run([args.exe, "--backend", backend, "-f", "basic", fixture], False)
+            actual = run([*program(args, backend), "-f", "basic", fixture], False)
             assert len(actual.stdout.splitlines()) == 2
     fixture.write_bytes(HEADER + good)
     for backend in args.backends:
-        cmd = [args.exe, "--backend", backend, "--stats", "-f", "basic"]
+        cmd = [*program(args, backend), "--stats", "-f", "basic"]
         single = run([*cmd, fixture]).stdout.splitlines()
         both = run([*cmd, fixture, fixture])
         assert both.stdout.splitlines() == single + single[1:]
@@ -399,7 +409,7 @@ def check(args, folder):
         assert not run([*cmd, "-o", "none", fixture]).stdout
     fixture.write_bytes(HEADER + good + good[:-1])
     for backend in args.backends:
-        p = run([args.exe, "--backend", backend, "-f", "basic", fixture])
+        p = run([*program(args, backend), "-f", "basic", fixture])
         assert "truncated" in p.stderr and len(p.stdout.splitlines()) == 2
     original = fixture.read_bytes()
     alias = folder / "alias.pcap"
@@ -407,6 +417,11 @@ def check(args, folder):
     for flags in (
         ["--batch", "0"],
         ["--threads", "-1"],
+        ["--gpus", "2"],
+        ["--backend", "gpu", "--gpus", "0"],
+        ["--backend", "gpu", "--gpus", "3"],
+        ["--backend", "gpu", "--gpu-exchange", "peer"],
+        ["--backend", "gpu", "--gpus", "2", "--gpu-exchange", "bogus"],
         ["--export-path", fixture],
         ["--export-path", alias],
         ["--export-path", alias, section_file],
@@ -418,6 +433,7 @@ def check(args, folder):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
+    device_options(cli)
     cli.add_argument("--exe", type=Path, default=ROOT / "build/mojopps")
     cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
     cli.add_argument("--backends", nargs="+", default=["cpu"])

@@ -7,6 +7,7 @@ from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceContext, DeviceBuffer, default_accelerator
 from capture import Frame
 from flywheel import FileWindows
+from exchange import Partner
 from packet import Packet, decode
 
 comptime GPU_ENABLED = has_accelerator() and not get_defined_bool["CPU_ONLY"]()
@@ -117,9 +118,13 @@ def decode_kernel[
 
 struct GPU(Decoder):
     var ctx: DeviceContext[]
+    var partner: Optional[Partner]
 
-    def __init__(out self) raises:
+    def __init__(out self, count: Int, method: String) raises:
         self.ctx = DeviceContext()
+        self.partner = None
+        if count == 2:
+            self.partner = Partner(self.ctx, method)
 
     def run[
         inspect: Bool

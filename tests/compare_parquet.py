@@ -15,6 +15,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from compare import (
+    program,
+    device_options,
     DATA,
     HEADER,
     REFERENCE,
@@ -90,7 +92,7 @@ def check(args, folder):
         run([args.rust, "--threads", "1", *flags, "--export-path", ref, "pcap", source])
         expected = pq.read_table(ref)
         for backend in args.backends:
-            run([args.exe, "--backend", backend, *flags, "--export-path", actual, source])
+            run([*program(args, backend), *flags, "--export-path", actual, source])
             verify(expected, cross_read(actual), (source.name, schema, clean, backend))
             if group_sizes is not None:
                 groups = pq.ParquetFile(actual)
@@ -130,6 +132,7 @@ def check(args, folder):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
+    device_options(cli)
     cli.add_argument("--exe", type=Path, default=ROOT / "build/mojopps")
     cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
     cli.add_argument("--backends", nargs="+", default=["cpu"])

@@ -16,7 +16,7 @@ from features import Detailed
 from unsw import Unsw
 from export import Projection
 from table import Table
-from device import aggregate, per_record, workspace
+from device import aggregate, per_record, workspace, DeviceStats
 from framing import try_window
 
 comptime HELP = """mojopps [options] [pcap] FILE...
@@ -28,6 +28,8 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --no-header                    Suppress column names
   --drop-contaminant-features    Use RustiFlow's clean projection
   --io auto|mmap|uring|direct|pread      File transport (default auto)
+  --gpus 1|2                     Devices for resident GPU reduction (default 1)
+  --gpu-exchange auto|peer|staged   Transfer policy for two devices
   --gpu-memory-mib N             Resident flow budget, excluding I/O and context
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
   --window-mib N                 Staging window size, default 8 MiB
@@ -44,6 +46,8 @@ struct Options(Movable):
     var inputs: List[String]
     var path: String
     var backend: String
+    var gpus: Int
+    var exchange: String
     var partitions: Int
     var budget: Int
     var io: String
@@ -61,6 +65,8 @@ struct Options(Movable):
         self.inputs = []
         self.path = "/dev/stdout"
         self.backend = "cpu"
+        self.gpus = 1
+        self.exchange = "auto"
         self.partitions = 1
         self.budget = Int.max
         self.io = "auto"
@@ -100,6 +106,16 @@ struct Options(Movable):
                         self.backend = String(v)
                     case "--io":
                         self.io = String(v)
+                    case "--gpus":
+                        self.gpus = Int(v)
+                        if self.gpus != 1 and self.gpus != 2:
+                            raise Error("Choose one or two devices")
+                    case "--gpu-exchange":
+                        if v != "auto" and v != "staged" and v != "peer":
+                            raise Error(
+                                "Choose auto, peer or staged for exchange"
+                            )
+                        self.exchange = String(v)
                     case "--gpu-memory-mib":
                         var mib = Int(v)
                         if mib < 1 or mib > (Int.max >> 20):
@@ -164,6 +180,10 @@ struct Options(Movable):
                         raise Error(String("Unknown option ", arg))
         if not len(self.inputs):
             raise Error("Missing input capture")
+        if self.gpus == 2 and self.backend != "gpu":
+            raise Error("--gpus 2 requires --backend gpu")
+        if self.exchange != "auto" and self.gpus != 2:
+            raise Error("--gpu-exchange requires --gpus 2")
         if self.workers < 1 or self.workers > 256:
             raise Error("Use 1 to 256 workers")
         if (
@@ -199,6 +219,7 @@ struct Report:
     var read_time: Float64
     var decode_time: Float64
     var reduced: Int
+    var device: DeviceStats
 
     def __init__(out self):
         self.records = 0
@@ -211,6 +232,7 @@ struct Report:
         self.read_time = 0
         self.decode_time = 0
         self.reduced = 0
+        self.device = DeviceStats()
 
     def add(mut self, other: Self):
         self.records += other.records
@@ -223,6 +245,7 @@ struct Report:
         self.read_time += other.read_time
         self.decode_time += other.decode_time
         self.reduced += other.reduced
+        self.device.add(other.device)
 
 
 def resident[
@@ -240,6 +263,9 @@ def resident[
     # even the old and new packet buffers together must fit in the budget.
     comptime stride = size_of[Packet]()
     var budget = min(opt.budget, Int(free) * 7 // 8)
+    if gpu.partner:
+        var (other_free, _) = gpu.partner.value().ctx.get_memory_info()
+        budget = min(budget, Int(other_free) * 7 // 8)
     # Slots use one-based UInt32 IDs. At a load factor of 1/2 even
     # the largest single partition must round to at most 2**31 slots.
     var limit = min(
@@ -368,7 +394,7 @@ def resident[
         report.partitions, max_rows = workspace[M](
             report.records,
             len(ticks),
-            opt.partitions,
+            max(opt.partitions, opt.gpus),
             min(budget - len(packed), Int(remaining) * 7 // 8),
             budget,
             opt.projection.discard,
@@ -388,7 +414,7 @@ def resident[
         if not report.partitions:
             return False
         report.decoded, report.rows, report.reduced = aggregate[M](
-            gpu.ctx,
+            gpu,
             packed,
             report.records,
             report.partitions,
@@ -399,6 +425,7 @@ def resident[
             opt.projection,
             opt.workers,
             output,
+            report.device,
         )
     if reader.truncated:
         print(
@@ -547,6 +574,22 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             report.indexed,
             "gpu_packets",
             report.reduced,
+            "gpu0_packets",
+            report.reduced - report.device.secondary,
+            "gpu1_packets",
+            report.device.secondary,
+            "host_packets",
+            report.decoded - report.reduced,
+            "peer_bytes",
+            report.device.peer_bytes,
+            "staged_exchange_bytes",
+            report.device.staged_bytes,
+            "exchange_s",
+            report.device.exchange_time,
+            "group_s",
+            report.device.group_time,
+            "publish_s",
+            report.device.publish_time,
             "gpu_partitions",
             report.partitions,
             "gpu_fp64",
@@ -598,7 +641,7 @@ def main() raises:
         run(opt, CPU())
     elif opt.backend == "gpu":
         comptime if GPU_ENABLED:
-            run(opt, GPU())
+            run(opt, GPU(opt.gpus, opt.exchange))
         else:
             raise Error("GPU unavailable in this build")
     else:

@@ -4,11 +4,34 @@ import argparse
 import json
 import os
 import subprocess
+import sys
+from tempfile import TemporaryFile
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def timed(command):
+    """Collect per-child CPU time and RSS. A pipe could fill before wait4."""
+    with TemporaryFile() as log:
+        start = perf_counter()
+        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=log) as child:
+            _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            wall = perf_counter() - start
+        log.seek(0)
+        stderr = log.read().decode(errors="replace")
+        if child.returncode:
+            raise RuntimeError(f"{command} exited {child.returncode}\n{stderr}")
+    return stderr, {
+        "wall": wall,
+        "user_s": usage.ru_utime,
+        "system_s": usage.ru_stime,
+        "cpu_percent": 100 * (usage.ru_utime + usage.ru_stime) / wall,
+        "peak_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+    }
 
 
 def measure(args, backend, workers):
@@ -18,6 +41,10 @@ def measure(args, backend, workers):
         cmd.extend(["--threads", str(workers)])
     if not rust:
         cmd.extend(["--backend", backend, "--stats"])
+        if backend == "gpu" and args.gpus:
+            cmd.extend(["--gpus", str(args.gpus)])
+            if args.gpu_exchange:
+                cmd.extend(["--gpu-exchange", args.gpu_exchange])
         for flag in ("io", "batch", "window_mib", "gpu_partitions", "gpu_memory_mib"):
             option = getattr(args, flag)
             if option is not None and (not flag.startswith("gpu_") or backend == "gpu"):
@@ -25,18 +52,10 @@ def measure(args, backend, workers):
     cmd.extend(["--output", args.output])
     if args.output != "none":
         cmd.extend(["--header", "--export-path", os.devnull])
-    start = perf_counter()
-    p = subprocess.run(
-        [*cmd, "pcap", *([args.capture] * args.copies)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=True,
-    )
-    wall = perf_counter() - start
+    stderr, resources = timed([*cmd, "pcap", *([args.capture] * args.copies)])
     if rust:
-        return {"wall": wall}
-    line = next(s for s in p.stderr.splitlines() if s.startswith("backend "))
+        return resources
+    line = next(s for s in stderr.splitlines() if s.startswith("backend "))
     fields = line.split()
     row = dict(zip(fields[::2], fields[1::2]))
     for key in (
@@ -56,7 +75,14 @@ def measure(args, backend, workers):
         row[key] = int(row[key])
     for key in ("seconds", "frame_s", "decode_s", "Mpps"):
         row[key] = float(row[key])
-    return {"wall": wall, **row}
+    # Historical binaries do not emit the per-device counters.
+    for key in ("gpu0_packets", "gpu1_packets", "host_packets", "peer_bytes", "staged_exchange_bytes"):
+        if key in row:
+            row[key] = int(row[key])
+    for key in ("exchange_s", "group_s", "publish_s"):
+        if key in row:
+            row[key] = float(row[key])
+    return {**resources, **row}
 
 
 def bench(args):
@@ -69,6 +95,10 @@ def bench(args):
         raise ValueError("Rust has no equivalent extraction-only mode")
     if len(set(targets)) != len(targets):
         raise ValueError("Select each backend once")
+    if args.gpus and "gpu" not in targets:
+        raise ValueError("--gpus needs a GPU benchmark")
+    if args.gpu_exchange and args.gpus != 2:
+        raise ValueError("--gpu-exchange requires --gpus 2")
     if args.require_gpu and "gpu" not in targets:
         raise ValueError("--require-gpu needs a GPU benchmark")
     if args.threads is not None and args.threads < 1:
@@ -92,6 +122,10 @@ def bench(args):
                     and (sample["reducer"] != "gpu" or sample["gpu_packets"] != sample["packets"])
                 ):
                     raise RuntimeError("Some flow aggregation ran on the CPU")
+                if args.require_gpu and args.gpus == 2 and backend == "gpu":
+                    a, b = sample.get("gpu0_packets", 0), sample.get("gpu1_packets", 0)
+                    if min(a, b) <= 0 or a + b != sample["packets"]:
+                        raise RuntimeError(f"Unverified two-device reduction: {a} + {b}")
             if i:
                 runs[backend].append(sample)
     print(
@@ -128,6 +162,8 @@ def bench(args):
                     "threads": workers,
                     "window_mib": args.window_mib,
                     "batch": args.batch,
+                    "gpus": args.gpus,
+                    "gpu_exchange": args.gpu_exchange,
                     "gpu_memory_mib": args.gpu_memory_mib,
                     "gpu_partitions": args.gpu_partitions,
                     "samples": runs,
@@ -148,6 +184,8 @@ if __name__ == "__main__":
     cli.add_argument("--io", choices=["auto", "mmap", "uring", "direct", "pread"])
     cli.add_argument("--batch", type=int)
     cli.add_argument("--window-mib", type=int)
+    cli.add_argument("--gpus", type=int, choices=[1, 2])
+    cli.add_argument("--gpu-exchange", choices=["auto", "peer", "staged"])
     cli.add_argument("--gpu-partitions", type=int)
     cli.add_argument("--gpu-memory-mib", type=int)
     cli.add_argument(

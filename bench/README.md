@@ -119,3 +119,24 @@ LC_ALL=C sort build/reference.csv | sha256sum
 [Flywheel](../packages/flywheel/README.md#reproduce-the-throughput-test)
 has a separate full-byte read and checksum benchmark for measuring the
 storage and transfer path.
+
+## One capture on two devices
+
+Use a fresh JSON path. Keep the same set of visible devices and thread
+count on both runs. For a separate single-device startup measurement,
+limit device visibility before launching the program.
+
+```sh
+for count in 1 2; do
+    python bench/run.py build/outsize.pcap --backends gpu --gpus "$count" \
+        --window-mib 32 --threads 32 --require-gpu --json "build/single-$count.json"
+done
+python tests/compare.py --backends gpu --gpus 2 --gpu-exchange peer
+uv run --script tests/compare_parquet.py --backends gpu --gpus 2 --row-groups
+```
+
+With two GPUs `--require-gpu` checks that each device reduced a nonzero
+number of packets and their sum matches the decoded count. It rejects a
+correct result with one inactive device, even when all keys happen to
+belong to one owner. JSON samples include per-child user and system time,
+CPU utilization as a percentage of one logical CPU and peak RSS in bytes.

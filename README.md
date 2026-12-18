@@ -107,6 +107,9 @@ while the batch and partition counts report maxima.
 | `host_decoded` | Records inspected by the CPU packet decoder |
 | `gpu_packets` | Decoded packets whose flow updates ran on the GPU |
 | `reducer` | Where flow aggregation ran, reported as `cpu`, `gpu` or `mixed` |
+| `gpu0_packets`, `gpu1_packets`, `host_packets` | Packets reduced by each device and the host |
+| `peer_bytes`, `staged_exchange_bytes` | Logical payload by inter-device transport |
+| `exchange_s`, `group_s`, `publish_s` | Wall time in exchange, grouping through count retrieval, and reduction through publication |
 | `gpu_partitions` | Disjoint key passes over the device packet buffer, zero on streaming inputs |
 | `lanes`, `workers`, `max_batch` | Compiled UInt32 SIMD width, host worker count and largest actual batch |
 | `seconds`, `Mpps` | Time from opening the input to closing the output, and millions of decoded packets per second |
@@ -144,6 +147,21 @@ Keys with more than 4,096 packets or excessive hash collisions stay together
 on host workers, with all capture-wide expiration events preserved. When the
 packet store cannot fit, processing switches to windowed GPU decode and a
 streaming CPU table. CPU memory usage still depends on the active flows.
+
+**Two devices.** Use `--backend gpu --gpus 2` to distribute a resident
+capture. The first device decodes the input. The second receives a copy
+of the initialized packet records. Both use the same frame ordinals and
+expiration events. Each bidirectional key belongs to a single hash pass
+and a single device. The devices group concurrently and take turns
+publishing to the shared writer. Exchange has a cost, particularly on
+small inputs. The default remains one GPU.
+
+`--gpu-exchange auto` tries peer access and falls back to bounded host
+staging. Use `peer` to require both directions or `staged` to exercise
+the fallback. Two devices must be visible. Streaming and UNSW retain
+their ordinary host reduction semantics. Use `--stats` to see the actual
+work split. Ordering kernels can overlap other work, so the timings are
+host phases, not accumulated kernel durations.
 
 **I/O.** `--io auto` uses memory mapping on CPU and on unified devices. On
 discrete GPUs it tries Linux io_uring and falls back to positioned reads.
