@@ -558,7 +558,7 @@ def open_capture[
         lookahead=MAX_SNAP + 24,
         readers=opt.workers,
     )
-    comptime if D == GPU:
+    comptime if GPU_ENABLED and D == GPU:
         file.attach(rebind[GPU](decoder).ctx)
     return file^
 
@@ -596,7 +596,7 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
                 _ = report.device.stages.lap["open"](opened)
             var part = Report()
             part.device.stages.enabled = opt.profile
-            comptime if D == GPU and (
+            comptime if GPU_ENABLED and D == GPU and (
                 M == Totals or (M == Detailed and GPU_FP64)
             ):
                 if not resident[M](

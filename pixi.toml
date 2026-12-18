@@ -16,7 +16,7 @@ depends-on = ["deps"]
 
 [tasks.build-cpu]
 description = "Build the CPU-only CLI"
-cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src -D CPU_ONLY=true src/main.mojo -o build/mojopps-cpu"
+cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src --target-accelerator=none src/main.mojo -o build/mojopps-cpu"
 depends-on = ["deps"]
 
 [tasks.reference]

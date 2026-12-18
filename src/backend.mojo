@@ -1,7 +1,8 @@
 """Batched backends over one checked frame index and one packet layout."""
 
 from std.math import ceildiv
-from std.sys import size_of, simd_width_of, has_accelerator, get_defined_bool
+from max.gpu.host.info import try_default_accelerator_succeeds
+from std.sys import size_of, simd_width_of
 from schedule import distribute
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceContext, DeviceBuffer, default_accelerator
@@ -10,7 +11,7 @@ from flywheel import FileWindows
 from exchange import Partner
 from packet import Packet, decode
 
-comptime GPU_ENABLED = has_accelerator() and not get_defined_bool["CPU_ONLY"]()
+comptime GPU_ENABLED = try_default_accelerator_succeeds()
 comptime LANES = simd_width_of[DType.uint32]()
 # Detailed statistics require double precision. Keep decoding and integral
 # reductions available even on accelerators without float64.
