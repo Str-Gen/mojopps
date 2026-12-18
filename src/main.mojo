@@ -18,9 +18,18 @@ from backend import (
 from capture import Reader, Frame, MAX_SNAP
 from flywheel import FileWindows
 from packet import Packet
-from schema import BASIC, CIDDS, RUSTIFLOW, UNSW, NAMES, header
+from schema import (
+    BASIC,
+    CIDDS,
+    RUSTIFLOW,
+    NFSTREAM,
+    CUSTOM,
+    UNSW,
+    NAMES,
+    header,
+)
 from session import Policy, Metrics, Totals, Flow, SHUTDOWN
-from features import Detailed
+from features import Detailed, NFStream, ICMP
 from unsw import Unsw
 from export import Projection
 from table import Table
@@ -870,7 +879,9 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             var part = Report()
             part.device.stages.enabled = opt.profile
             comptime if GPU_ENABLED and D == GPU and (
-                M == Totals or (M == Detailed and GPU_FP64)
+                M == Totals
+                or M == ICMP
+                or ((M == Detailed or M == NFStream) and GPU_FP64)
             ):
                 if not resident[M](
                     rebind[GPU](decoder), opt, opt.inputs[i], file, output, part
@@ -976,6 +987,10 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
 def run[D: Decoder, //](opt: Options, decoder: D) raises:
     if opt.projection.schema == BASIC or opt.projection.schema == CIDDS:
         process[Totals, D](opt, decoder)
+    elif opt.projection.schema == NFSTREAM:
+        process[NFStream, D](opt, decoder)
+    elif opt.projection.schema == CUSTOM:
+        process[ICMP, D](opt, decoder)
     elif opt.projection.schema == UNSW:
         process[Unsw, D](opt, decoder)
     else:

@@ -332,7 +332,7 @@ def check(args, folder):
                     )
                     if p not in args.extra:
                         needs_host = schema == "unsw-nb15" or (
-                            schema not in ("basic", "cidds") and "gpu_fp64 0 " in actual.stderr
+                            schema not in ("basic", "cidds", "custom") and "gpu_fp64 0 " in actual.stderr
                         )
                         expected_reducer = "cpu" if needs_host else backend
                         assert f"reducer {expected_reducer} " in actual.stderr, actual.stderr

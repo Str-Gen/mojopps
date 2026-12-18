@@ -50,19 +50,19 @@ comptime Values = SIMD[DType.float64, 4]
 comptime Flags = SIMD[DType.int64, 8]
 
 
-struct Series(Copyable):
-    var sizes: Stats[4]
+struct Series[width: Int](Copyable):
+    var sizes: Stats[Self.width]
     var iat: Stats[1]
     var first: Int64
     var last: Int64
 
     def __init__(out self):
-        self.sizes = Stats[4]()
+        self.sizes = Stats[Self.width]()
         self.iat = Stats[1]()
         self.first = 0
         self.last = 0
 
-    def add(mut self, ts: Int64, x: Values):
+    def add(mut self, ts: Int64, x: SIMD[DType.float64, Self.width]):
         if self.sizes.count:
             self.iat.add(Float64(max(ts - self.last, 0)) / 1000)
             self.first = min(self.first, ts)
@@ -76,8 +76,42 @@ struct Series(Copyable):
         return Float64(self.last - self.first) / 1000
 
 
+@inline(.always)
+def flag_counts(flags: UInt8) -> Flags:
+    # Wire order, with CWR before ECE in RustiFlow's schema.
+    comptime shifts = SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 7, 6)
+    return ((SIMD[DType.uint8, 8](flags) >> shifts) & 1).cast[.int64]()
+
+
+struct NFDirection(Copyable):
+    var series: Series[1]
+    var flags: Flags
+
+    def __init__(out self):
+        self.series = Series[1]()
+        self.flags = 0
+
+
+struct NFStream(Metrics):
+    """Just frame sizes, interarrival times and directional TCP flags."""
+
+    var all: Series[1]
+    var dirs: Array[NFDirection, 2]
+
+    def __init__(out self):
+        self.all = Series[1]()
+        self.dirs = [NFDirection(), NFDirection()]
+
+    def update(mut self, p: Packet, direction: Int, previous: Int64):
+        var length = Float64(p.length)
+        self.all.add(p.ts, length)
+        self.dirs[direction].series.add(p.ts, length)
+        if p.proto() == 6:
+            self.dirs[direction].flags += flag_counts(p.flags)
+
+
 struct Direction(Copyable):
-    var series: Series
+    var series: Series[4]
     var flags: Flags
     var initial: UInt16
     var nonzero: Int64
@@ -90,7 +124,7 @@ struct Direction(Copyable):
     var duration: Stats[1]
 
     def __init__(out self):
-        self.series = Series()
+        self.series = Series[4]()
         self.flags = 0
         self.initial = 0
         self.nonzero = 0
@@ -108,11 +142,7 @@ struct Direction(Copyable):
         self.series.add(p.ts, values)
         self.nonzero += Int64(p.payload != 0)
         if p.proto() == 6:
-            # Wire order, with CWR before ECE in RustiFlow's schema.
-            comptime shifts = SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 7, 6)
-            self.flags += ((SIMD[DType.uint8, 8](p.flags) >> shifts) & 1).cast[
-                .int64
-            ]()
+            self.flags += flag_counts(p.flags)
             self.zero_window += Int64(p.window == 0)
             var key = (Int64(p.ack) << 16) | Int64(p.window)
             var pure = p.flags == ACK and p.payload == 0
@@ -123,7 +153,9 @@ struct Direction(Copyable):
         return ratio(self.size.total, self.duration.total / 1000)
 
 
-struct ICMP(Copyable):
+struct ICMP(Metrics):
+    """The custom projection also reuses these four counters directly."""
+
     var requests: Int64
     var replies: Int64
     var errors: Int64
@@ -134,6 +166,9 @@ struct ICMP(Copyable):
         self.replies = 0
         self.errors = 0
         self.unreachable = 0
+
+    def update(mut self, p: Packet, direction: Int, previous: Int64):
+        self.add(p)
 
     def add(mut self, p: Packet):
         var t = p.detail >> 8
@@ -150,7 +185,7 @@ struct ICMP(Copyable):
 
 
 struct Detailed(Metrics):
-    var all: Series
+    var all: Series[4]
     var dirs: Array[Direction, 2]
     var active: Stats[1]
     var idle: Stats[1]
@@ -165,7 +200,7 @@ struct Detailed(Metrics):
     var bulk_count: Int64
 
     def __init__(out self):
-        self.all = Series()
+        self.all = Series[4]()
         self.dirs = [Direction(), Direction()]
         self.active = Stats[1]()
         self.idle = Stats[1]()

@@ -29,12 +29,17 @@ struct Key(Equatable, Hashable, TrivialRegisterPassable):
 
 
 struct Entry[M: Metrics](Copyable):
+    # Only the retransmission-aware families need sequence histories.
+    comptime HISTORY_SLOTS = 2 if Self.M == Detailed or Self.M == Unsw else 0
+
     var flow: Flow[Self.M]
-    var history: Array[History, 2]
+    var history: Array[History, Self.HISTORY_SLOTS]
 
     def __init__(out self, p: Packet, policy: Policy):
         self.flow = Flow[Self.M](p, policy)
-        self.history = [History(), History()]
+        self.history = Array[History, Self.HISTORY_SLOTS](
+            fill_with=lambda i: History()
+        )
 
     def update(mut self, p: Packet, data: ImmSpan[UInt8, _]) -> Int:
         comptime if Self.M == Detailed:

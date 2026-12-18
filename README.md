@@ -56,8 +56,13 @@ Select a feature set with `-f`. Each supports CSV, Parquet and RustiFlow's
 | `cidds` | 10 | 7 | Integer |
 | `cic` | 100 | 96 | Requires Float64 |
 | `nfstream` | 71 | 61 | Requires Float64 |
-| `custom` | 7 | 6 | Uses the detailed implementation |
+| `custom` | 7 | 6 | Integer ICMP counters |
 | `unsw-nb15` | 47 | 39 | CPU application state and ordered lookahead |
+
+The selected feature set determines the per-flow state on both backends.
+`nfstream` keeps packet sizes, interarrival times and directional flag
+counts. `custom` keeps just the ICMP counters alongside the common session.
+Only `rustiflow`, `cic` and `unsw-nb15` retain TCP sequence intervals.
 
 With `--backend gpu`, an accelerator without Float64 can still decode
 packets for the detailed schemas. The CPU retains their 64-bit statistics.

@@ -1,7 +1,7 @@
 """Shared CSV and Parquet projections over common statistics."""
 
 from std.builtin.globals import global_constant
-from features import Stats, Series, Detailed, Flags, ratio
+from features import Stats, Series, Detailed, NFStream, ICMP, Flags, ratio
 from packet import Packet
 from parquet import RowBuffer, MICROS
 from schema import BASIC, CIDDS, RUSTIFLOW, CIC, NFSTREAM, CUSTOM
@@ -64,17 +64,17 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
             Int(cause == RESET and s.handshake),
         )
 
-    def icmp(mut self, p: Packet, m: Detailed, reverse: Bool):
+    def icmp(mut self, p: Packet, m: ICMP, reverse: Bool):
         var valid = p.proto() == 1 or p.proto() == 58
         var t = Int(p.detail >> 8) if valid else -1
         var c = Int(p.detail & 255) if valid else -1
         self.add(
             c if reverse else t,
             t if reverse else c,
-            m.icmp.requests,
-            m.icmp.replies,
-            m.icmp.errors,
-            m.icmp.unreachable,
+            m.requests,
+            m.replies,
+            m.errors,
+            m.unreachable,
         )
 
     def subflows(mut self, m: Detailed):
@@ -146,7 +146,7 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
         self.add(m.subflows)
         self.summary(m.active)
         self.summary(m.idle)
-        self.icmp(s.key, m, False)
+        self.icmp(s.key, m.icmp, False)
         self.add(
             a.retrans + b.retrans,
             a.retrans,
@@ -171,7 +171,7 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
         self.subflows(m)
         self.add(ratio(Float64(r.sizes.count), Float64(f.sizes.count)))
 
-    def rates(mut self, series: Series, seconds: Float64):
+    def rates(mut self, series: Series[4], seconds: Float64):
         self.add(
             ratio(series.sizes.total[2], seconds),
             ratio(Float64(series.sizes.count), seconds),
@@ -258,10 +258,10 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
             m.idle.high,
             m.idle.low,
         )
-        self.icmp(s.key, m, True)
+        self.icmp(s.key, m.icmp, True)
         self.add(a.retrans, b.retrans, a.retrans + b.retrans, us)
 
-    def nf(mut self, s: Session, m: Detailed, clean: Bool):
+    def nf(mut self, s: Session, m: NFStream, clean: Bool):
         self.add(s.key.version())
         if not clean:
             self.add(trunc_ms(s.first), trunc_ms(s.last))
@@ -273,9 +273,9 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
             if not clean:
                 self.add(Float64(d.first) / 1000, Float64(d.last) / 1000)
             self.add(d.duration(), d.sizes.count, d.sizes.total[0])
-        self.range_stats(m.all.sizes.lane[0]())
+        self.range_stats(m.all.sizes)
         comptime for i in range(2):
-            self.range_stats(m.dirs[i].series.sizes.lane[0]())
+            self.range_stats(m.dirs[i].series.sizes)
         self.range_stats(m.all.iat)
         comptime for i in range(2):
             self.range_stats(m.dirs[i].series.iat)
@@ -383,14 +383,13 @@ struct Projection(TrivialRegisterPassable):
             ref m = rebind[Detailed](flow.metrics)
             m.close_bulk()
             m.close_active()
-            match self.schema:
-                case == RUSTIFLOW:
-                    row.rusti(s, m, cause, self.clean)
-                case == CIC:
-                    row.cic(s, m, cause, self.clean)
-                case == NFSTREAM:
-                    row.nf(s, m, self.clean)
-                case _:
-                    row.icmp(s.key, m, False)
+            if self.schema == CIC:
+                row.cic(s, m, cause, self.clean)
+            else:
+                row.rusti(s, m, cause, self.clean)
+        elif M == NFStream:
+            row.nf(s, rebind[NFStream](flow.metrics), self.clean)
+        elif M == ICMP:
+            row.icmp(s.key, rebind[ICMP](flow.metrics), False)
         comptime if not typed:
             buf.data.append(10)

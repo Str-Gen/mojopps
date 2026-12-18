@@ -16,6 +16,9 @@ the checked-out dependencies match the pinned commits.
   live in `application.mojo` and `unsw.mojo`.
 - `schema.mojo` names columns. `export.mojo` projects values into a common
   writer for CSV and typed Parquet. Check both full and clean projections.
+  Keep the `Metrics` choice in sync with exported fields. If a new schema
+  needs TCP intervals, check storage in both `Entry` and the GPU workspace,
+  plus the CPU/GPU update paths and Float64 capability guard.
 - `packages/flywheel` builds independently. Its small transport API is
   documented in [the package guide](packages/flywheel/README.md).
 - `rf-offline-processing` is the [upstream reference snapshot](rf-offline-processing/README.md).
