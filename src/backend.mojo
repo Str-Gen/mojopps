@@ -4,12 +4,15 @@ from std.math import ceildiv
 from std.sys import size_of, simd_width_of, has_accelerator, get_defined_bool
 from max.algorithm import parallelize
 from max.gpu import WARP_SIZE, global_idx
-from max.gpu.host import DeviceContext, DeviceBuffer
+from max.gpu.host import DeviceContext, DeviceBuffer, default_accelerator
 from capture import Frame
 from packet import Packet, decode
 
 comptime GPU_ENABLED = has_accelerator() and not get_defined_bool["CPU_ONLY"]()
 comptime LANES = simd_width_of[DType.uint32]()
+# Detailed statistics require double precision. Keep decoding and integral
+# reductions available even on accelerators without float64.
+comptime GPU_FP64 = GPU_ENABLED and default_accelerator().stdlib_plugin.supports_float64
 
 
 trait Decoder(Deinitable, Movable):

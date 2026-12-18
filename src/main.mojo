@@ -6,7 +6,7 @@ from std.builtin.globals import global_constant
 from std.pathlib import Path
 from std.sys import argv, num_physical_cores, stderr, size_of
 from std.time import perf_counter
-from backend import CPU, GPU, Decoder, GPU_ENABLED, LANES
+from backend import CPU, GPU, Decoder, GPU_ENABLED, GPU_FP64, LANES
 from capture import Reader, Frame, Tick
 from mapping import Mapping
 from packet import Packet
@@ -359,7 +359,9 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             if i:
                 file = Mapping(opt.inputs[i])
             var part = Report()
-            comptime if D == GPU and M != Unsw:
+            comptime if D == GPU and (
+                M == Totals or (M == Detailed and GPU_FP64)
+            ):
                 if not resident[M](
                     rebind[GPU](decoder), opt, file, output, part
                 ):

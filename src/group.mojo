@@ -35,10 +35,14 @@ def assign(
     var probes = 0
     while True:
         var seen: UInt32 = 0
-        if Atomic[UInt32].compare_exchange(
+        if Atomic[UInt32].compare_exchange[weak=True](
             slots.unsafe_offset(Int(slot)), seen, UInt32(i + 1)
         ):
             break
+        # A weak CAS may fail spuriously on an empty slot. Retry it before
+        # interpreting the one-based representative as an array index.
+        if seen == 0:
+            continue
         if p.matches(packets.unsafe_offset(Int(seen) - 1)[]):
             break
         probes += 1
