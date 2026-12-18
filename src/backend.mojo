@@ -18,6 +18,19 @@ comptime LANES = simd_width_of[DType.uint32]()
 comptime GPU_FP64 = GPU_ENABLED and default_accelerator().stdlib_plugin.supports_float64
 
 
+struct DecodePolicy(TrivialRegisterPassable):
+    """Override the resident header gather heuristic for controlled trials."""
+
+    var host: Bool
+    var device: Bool
+
+    def __init__(out self, name: StaticString = "auto") raises:
+        self.host = name == "host"
+        self.device = name == "device"
+        if not self.host and not self.device and name != "auto":
+            raise Error("Choose auto, host or device for GPU decode")
+
+
 struct Staging[T: Copyable & Deinitable](Movable):
     """Private host scratch, optionally registered for asynchronous copies.
 
@@ -188,14 +201,16 @@ struct GPU(Decoder):
         dst: DeviceBuffer[DType.uint8],
         mut staging: List[Packet],
         workers: Int,
+        policy: DecodePolicy,
     ) raises -> Int:
         var n = len(frames)
         var last = frames[n - 1]
         var raw_size = Int(last.offset) + Int(last.captured())
         # When payload bytes dominate, have host workers gather just the
         # 64-byte metadata. Keep raw decode on device for short frames.
-        if (
-            raw_size > 5 * n * size_of[Packet]()
+        if policy.host or (
+            not policy.device
+            and raw_size > 5 * n * size_of[Packet]()
             and workers > 1
             and file.transfer_kind() != "shared"
         ):

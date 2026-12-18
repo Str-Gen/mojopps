@@ -224,7 +224,15 @@ def sparse(exe, folder):
         assert f"host_decoded {gathered}" in actual.stderr, actual.stderr
         assert "gpu_packets 18000 " in actual.stderr, actual.stderr
         compare(expected.stdout, actual.stdout, ("sparse", mode))
-    print("2 sparse header comparisons passed")
+    for decoder in ("device", "host"):
+        actual = run([*cmd, "--backend", "gpu", "--io", "pread",
+                      "--gpu-decode", decoder, fixture])
+        host = 18000 if decoder == "host" else 0
+        assert f"host_decoded {host} " in " ".join(actual.stderr.split()) + " ", actual.stderr
+        assert f"gpu0_decoded {18000 - host} " in actual.stderr, actual.stderr
+        assert "gpu_packets 18000 " in actual.stderr, actual.stderr
+        compare(expected.stdout, actual.stdout, ("sparse decoder", decoder))
+    print("4 sparse header comparisons passed")
 
 
 def check(args, folder):

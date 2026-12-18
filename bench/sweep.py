@@ -16,7 +16,7 @@ def variant(spec, args):
     settings = dict(
         exe=str(args.exe), threads=args.threads, io=args.io, batch=None,
         window_mib=args.window_mib, gpu_partitions=None, gpu_memory_mib=None,
-        gpus=1, gpu_routing=None, gpu_exchange=None,
+        gpus=1, gpu_routing=None, gpu_exchange=None, gpu_decode=None,
     )
     if extra := spec.keys() - settings.keys():
         raise ValueError(f"Unknown settings {sorted(extra)}")
@@ -90,7 +90,7 @@ def main():
                 row = measure(opt, "gpu", opt.threads)
                 count = check(row, opt.gpus, args.allow_spill)
                 if opt.gpu_routing == "split":
-                    check_split(row)
+                    check_split(row, opt.gpu_decode)
                 expected = expected or count
                 if count != expected:
                     raise RuntimeError(f"{name} performed different work {count} vs {expected}")

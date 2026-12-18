@@ -62,11 +62,15 @@ python bench/sweep.py build/outsize.pcap build/variants.json \
 
 Set `exe` per entry to compare different binaries. Other per-entry keys
 are `io`, `batch`, `threads`, `window_mib`, `gpu_partitions`,
-`gpu_memory_mib`, `gpus`, `gpu_routing` and `gpu_exchange`. Keep both
+`gpu_memory_mib`, `gpus`, `gpu_routing`, `gpu_decode` and `gpu_exchange`. Keep both
 devices visible in single and dual trials when comparing startup costs.
 With `--gpu-routing split`, both this sweep and `run.py --require-gpu`
-require successful parallel input on every file and a nonzero record
-count from each GPU decoder. Check `host_decoded` for any CPU share.
+require successful parallel input on every file. For `--gpu-decode auto`
+or `device`, each GPU must decode some records. For `device` no records
+may be decoded on the host. For `host`, both input ranges must be
+nonempty and all records must use CPU decoding. Each GPU must still
+aggregate packets. Record the transport separately. A mapped CPU
+header gather and a raw window read can have different bandwidth costs.
 
 ## Local results
 

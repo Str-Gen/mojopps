@@ -6,7 +6,15 @@ from std.builtin.globals import global_constant
 from std.pathlib import Path
 from std.sys import argv, num_physical_cores, stderr, size_of
 from std.time import perf_counter
-from backend import CPU, GPU, Decoder, GPU_ENABLED, GPU_FP64, LANES
+from backend import (
+    CPU,
+    GPU,
+    Decoder,
+    DecodePolicy,
+    GPU_ENABLED,
+    GPU_FP64,
+    LANES,
+)
 from capture import Reader, Frame, MAX_SNAP
 from flywheel import FileWindows
 from packet import Packet
@@ -40,6 +48,7 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --io auto|mmap|uring|direct|pread      File transport (default auto)
   --length-source captured|wire  Infer missing byte counts only with wire
   --gpus 1|2                     Devices for resident GPU reduction (default 1)
+  --gpu-decode auto|host|device   Decoder for the resident GPU path
   --gpu-routing mirror|compact|split   Owner routing policy for two devices
   --gpu-exchange auto|peer|staged   Transfer policy for two devices
   --gpu-memory-mib N             Resident flow budget, excluding I/O and context
@@ -64,6 +73,7 @@ struct Options(Movable):
     var compact: Bool
     var split: Bool
     var use_wire: Bool
+    var decoder: DecodePolicy
     var partitions: Int
     var budget: Int
     var io: String
@@ -87,6 +97,7 @@ struct Options(Movable):
         self.compact = False
         self.split = False
         self.use_wire = False
+        self.decoder = DecodePolicy()
         self.partitions = 1
         self.budget = Int.max
         self.io = "auto"
@@ -134,6 +145,8 @@ struct Options(Movable):
                         if v != "captured" and v != "wire":
                             raise Error("Choose captured or wire for lengths")
                         self.use_wire = v == "wire"
+                    case "--gpu-decode":
+                        self.decoder = DecodePolicy(v)
                     case "--gpus":
                         self.gpus = Int(v)
                         if self.gpus != 1 and self.gpus != 2:
@@ -215,6 +228,8 @@ struct Options(Movable):
                         raise Error(String("Unknown option ", arg))
         if not len(self.inputs):
             raise Error("Missing input capture")
+        if (self.decoder.host or self.decoder.device) and self.backend != "gpu":
+            raise Error("--gpu-decode requires --backend gpu")
         if self.use_wire and self.projection.schema == UNSW:
             raise Error("UNSW uses its own payload visibility and length rules")
         if self.gpus == 2 and self.backend != "gpu":
@@ -257,6 +272,7 @@ struct Report:
     var indexed: Int
     var split_records: Int
     var decoded1: Int
+    var range1: Int
     var clocks_s: Float64
     var read_time: Float64
     var decode_time: Float64
@@ -273,6 +289,7 @@ struct Report:
         self.indexed = 0
         self.split_records = 0
         self.decoded1 = 0
+        self.range1 = 0
         self.clocks_s = 0
         self.read_time = 0
         self.decode_time = 0
@@ -298,6 +315,7 @@ struct Report:
         self.indexed += other.indexed
         self.split_records += other.split_records
         self.decoded1 += other.decoded1
+        self.range1 += other.range1
         self.clocks_s += other.clocks_s
         self.read_time += other.read_time
         self.decode_time += other.decode_time
@@ -336,7 +354,14 @@ def parallel_capture[
     )
     other.attach(partner.ctx)
     var inputs = ReadPlan(
-        limit, budget, opt.batch, workers, opt.scan, False, opt.use_wire
+        limit,
+        budget,
+        opt.batch,
+        workers,
+        opt.scan,
+        False,
+        opt.use_wire,
+        opt.decoder,
     )
     var a = Fragment(gpu.ctx, opt.profile)
     var b = Fragment(partner.ctx, opt.profile)
@@ -388,6 +413,7 @@ def parallel_capture[
     report.decode_time = decoded
     report.split_records = report.records
     report.decoded1 = b.records - b.staged
+    report.range1 = b.records
     report.clocks_s = clocks
     report.partitions = parts
     report.device.compacted += report.records
@@ -488,6 +514,7 @@ def resident[
         opt.scan,
         opt.io == "auto",
         opt.use_wire,
+        opt.decoder,
     )
     if not chunk.read(gpu, file, inputs, 0, file.size):
         return False
@@ -704,6 +731,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             "wire" if opt.use_wire else "captured",
             "split_records",
             report.split_records,
+            "range1_records",
+            report.range1,
             "gpu0_decoded",
             0 if opt.backend
             == "cpu" else report.records - report.staged - report.decoded1,

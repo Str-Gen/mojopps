@@ -222,6 +222,14 @@ their ordinary host reduction semantics. Use `--stats` to see the actual
 work split. Ordering kernels can overlap other work, so the timings are
 host phases, not accumulated kernel durations.
 
+**Decoder.** On the resident path, `--gpu-decode auto` can gather
+headers on the CPU when payloads dominate a batch. Choose `host` to
+send decoded metadata or `device` to send raw windows for GPU decoding.
+Both allow GPU aggregation. Inspect `host_decoded`, `gpu0_decoded`,
+`gpu1_decoded` and `range1_records` to distinguish decoder placement
+from range assignment. These choices do not force a file to fit the
+resident workspace or change which schemas use it.
+
 **I/O.** `--io auto` uses memory mapping on CPU and on unified devices. On
 discrete GPUs it tries Linux io_uring and falls back to positioned reads.
 If the first batch has at least 1,024 records averaging over 320 bytes,

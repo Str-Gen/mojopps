@@ -7,7 +7,7 @@ from max.gpu import WARP_SIZE, block_idx, thread_idx, global_idx
 from max.gpu.primitives import block
 from std.time import perf_counter
 from max.gpu.host import DeviceContext
-from backend import GPU, Staging
+from backend import GPU, Staging, DecodePolicy
 from capture import Frame, Reader, Tick, MAX_SNAP, plausible
 from exchange import Buffer
 from flywheel import FileWindows
@@ -26,6 +26,7 @@ struct ReadPlan(TrivialRegisterPassable):
     var scan: Int64
     var auto: Bool
     var use_wire: Bool
+    var decoder: DecodePolicy
 
 
 struct Fragment(Movable):
@@ -187,6 +188,7 @@ struct Fragment(Movable):
                     dst,
                     staging,
                     plan.workers,
+                    plan.decoder,
                 )
                 _ = self.stages.lap["stage"](now)
                 dense = host_count == 0
