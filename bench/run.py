@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 from pathlib import Path
 from statistics import median
@@ -17,10 +18,13 @@ def measure(args, backend, workers):
         cmd.extend(["--threads", str(workers)])
     if not rust:
         cmd.extend(["--backend", backend, "--stats"])
-    if args.no_csv:
-        cmd.extend(["--output", "none"])
-    else:
-        cmd.extend(["--header", "--output", "csv", "--export-path", "/dev/null"])
+        for flag in ("io", "batch", "window_mib", "gpu_partitions"):
+            option = getattr(args, flag)
+            if option is not None and (flag != "gpu_partitions" or backend == "gpu"):
+                cmd.extend(["--" + flag.replace("_", "-"), str(option)])
+    cmd.extend(["--output", args.output])
+    if args.output != "none":
+        cmd.extend(["--header", "--export-path", os.devnull])
     start = perf_counter()
     p = subprocess.run(
         [*cmd, "pcap", *([args.capture] * args.copies)],
@@ -43,6 +47,9 @@ def measure(args, backend, workers):
         "lanes",
         "host_decoded",
         "gpu_packets",
+        "gpu_partitions",
+        "gpu_fp64",
+        "max_batch",
         "files",
     ):
         row[key] = int(row[key])
@@ -57,8 +64,14 @@ def bench(args):
         raise ValueError("Start with a Mojo backend and request at least one measured run")
     if args.copies < 1 or (args.copies > 1 and "rust" in targets):
         raise ValueError("Multiple inputs per process require --backends cpu gpu")
-    if args.no_csv and "rust" in targets:
+    if args.output == "none" and "rust" in targets:
         raise ValueError("Rust has no equivalent extraction-only mode")
+    if len(set(targets)) != len(targets):
+        raise ValueError("Select each backend once")
+    if args.require_gpu and "gpu" not in targets:
+        raise ValueError("--require-gpu needs a GPU benchmark")
+    if args.threads is not None and args.threads < 1:
+        raise ValueError("Use a positive thread count")
     runs = {b: [] for b in targets}
     workers = args.threads
     counts = None
@@ -72,13 +85,17 @@ def bench(args):
                 counts = counts or actual
                 if actual != counts:
                     raise RuntimeError(f"{backend} counters changed from {counts} to {actual}")
-                if args.require_gpu and backend == "gpu" and sample["reducer"] != "gpu":
+                if (
+                    args.require_gpu
+                    and backend == "gpu"
+                    and (sample["reducer"] != "gpu" or sample["gpu_packets"] != sample["packets"])
+                ):
                     raise RuntimeError("Some flow aggregation ran on the CPU")
             if i:
                 runs[backend].append(sample)
     print(
         f"{args.capture.name} x {args.copies}, {workers} workers, {args.features}, "
-        f"{'no CSV' if args.no_csv else 'CSV'}, medians of {args.runs}"
+        f"{args.output}, medians of {args.runs}"
     )
     print(f"{counts[0]} records, {counts[1]} decoded, {counts[2]} rows")
     for backend, samples in runs.items():
@@ -91,15 +108,25 @@ def bench(args):
                 f", pipeline {pipeline:.4f} s ({counts[1] / pipeline / 1e6:.2f} Mpps)"
                 f", reducer {'/'.join(reducers)}"
             )
+            if backend == "gpu":
+                summary += (
+                    f", {samples[0]['io']}/{samples[0]['transfer']}"
+                    f", {samples[0]['gpu_packets']} reduced on GPU"
+                    f", {samples[0]['gpu_partitions']} partitions"
+                )
         print(summary)
     if args.json:
         with args.json.open("x") as f:
             json.dump(
                 {
                     "capture": args.capture.name,
+                    "bytes": args.capture.stat().st_size,
                     "features": args.features,
                     "copies": args.copies,
-                    "csv": not args.no_csv,
+                    "output": args.output,
+                    "threads": workers,
+                    "window_mib": args.window_mib,
+                    "batch": args.batch,
                     "samples": runs,
                 },
                 f,
@@ -115,14 +142,24 @@ if __name__ == "__main__":
         "--rust", type=Path, default=ROOT / "rf-offline-processing/target/release/rustiflow"
     )
     cli.add_argument("--threads", type=int)
+    cli.add_argument("--io", choices=["auto", "mmap", "uring", "direct", "pread"])
+    cli.add_argument("--batch", type=int)
+    cli.add_argument("--window-mib", type=int)
+    cli.add_argument("--gpu-partitions", type=int)
     cli.add_argument(
         "--backends", choices=["cpu", "gpu", "rust"], nargs="+", default=["cpu", "gpu", "rust"]
     )
     cli.add_argument("--features", default="rustiflow")
     cli.add_argument("--runs", type=int, default=5)
     cli.add_argument("--copies", type=int, default=1, help="Independent inputs per invocation")
-    cli.add_argument("--no-csv", action="store_true")
-    cli.add_argument("--require-gpu", action="store_true")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--output", choices=["csv", "none", "parquet"], default="csv")
+    mode.add_argument("--no-csv", dest="output", action="store_const", const="none")
+    cli.add_argument(
+        "--require-gpu",
+        action="store_true",
+        help="Require every decoded packet to be reduced on device",
+    )
     cli.add_argument("--json", type=Path, help="Store raw measured samples in a new file")
     options = cli.parse_args()
     options.exe = options.exe.resolve()
