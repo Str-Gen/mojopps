@@ -9,6 +9,7 @@ from max.gpu import WARP_SIZE
 from max.gpu.host import DeviceContext, DeviceBuffer
 from capture import Tick, Frame
 from session import Metrics, Policy
+from backend import Staging
 from features import Detailed
 from group import assign, allocate_runs, scatter, restore_order, gather, MAX_RUN
 from table import Table
@@ -21,35 +22,54 @@ from export import Projection
 def write_results[
     M: Metrics
 ](
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     src: DeviceBuffer[DType.uint8],
+    mut host: List[Result[M]],
     n: Int,
     workers: Int,
     projection: Projection,
     mut file: Output,
 ) raises:
     comptime stride = size_of[Result[M]]()
-    var chunks = List[RowBuffer](length=workers, fill=RowBuffer())
-    var ptr = chunks.unsafe_ptr()
     var width = min(n, workers * 512)
-    # SAFETY: only plain numeric records can reach the kernel and no
-    # element is read until its device-to-host copy has completed.
-    var host = List[Result[M]](unsafe_uninit_length=width)
-    for base in range(0, n, width):
+    var chunks = List[RowBuffer](
+        length=workers,
+        fill_with=lambda i: RowBuffer(),
+    )
+    var ptr = chunks.unsafe_ptr()
+    # SAFETY: results are plain numeric records. Retain two disjoint
+    # halves and fence each copy before the host observes its bytes.
+    var size = min(n, 2 * width)
+    debug_assert(size <= host.capacity())
+    host.resize(unsafe_uninit_length=size)
+    var storage = host.unsafe_ptr()
+
+    def fetch(base: Int, slot: Int) raises {imm}:
         var count = min(n - base, width)
         var part = src.create_sub_buffer[DType.uint8](
             base * stride, count * stride
         )
-        ctx.enqueue_copy(host.unsafe_ptr().unsafe_bitcast[UInt8](), part)
-        ctx.synchronize()
-        # SAFETY: results have no owning fields. Each thread formats a
-        # disjoint initialized slice before the next host copy can start.
-        var rows = host.unsafe_ptr()
+        ctx.enqueue_copy(
+            storage.unsafe_offset(slot).unsafe_bitcast[UInt8](), part
+        )
 
+    var slot = 0
+    fetch(0, slot)
+    for base in range(0, n, width):
+        var count = min(n - base, width)
+        ctx.synchronize()
+        var rows = storage.unsafe_offset(slot)
+        if base + width < n:
+            slot = width - slot
+            fetch(base + width, slot)
+
+        # SAFETY: every worker owns its buffer and a distinct slice of
+        # the completed half until parallelize joins them.
         def format_part(w: Int) {imm}:
-            var buf = RowBuffer(
-                0 if projection.binary else (count // workers) * 512
-            )
+            # Keep the byte counters thread-local as they change per field.
+            var buf = RowBuffer()
+            swap(buf, ptr.unsafe_offset(w)[])
+            buf.clear()
             for i in range(w * count // workers, (w + 1) * count // workers):
                 ref r = rows.unsafe_offset(i)[]
                 projection.emit(buf, r.flow, Int(r.cause))
@@ -78,7 +98,7 @@ struct Runs(Movable):
 
     def __init__(
         out self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         packets: DeviceBuffer[DType.uint8],
         n: Int,
         part: Int,
@@ -144,7 +164,7 @@ struct Runs(Movable):
         M: Metrics
     ](
         self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         packets: DeviceBuffer[DType.uint8],
         ticks: List[Tick],
         last: Int64,
@@ -210,7 +230,7 @@ struct Runs(Movable):
         M: Metrics
     ](
         self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         packets: DeviceBuffer[DType.uint8],
         ticks: List[Tick],
         last: Int64,
@@ -254,6 +274,9 @@ struct Runs(Movable):
         )
         var results = ctx.enqueue_create_buffer[DType.uint8](capacity * row)
         comptime kernel = reduce_flows[M, row]
+        var buffer = Staging[Result[M]](
+            ctx, 0 if projection.discard else min(capacity, workers * 1024)
+        )
         var total = 0
         var offset = 0
         var width = capacity
@@ -295,7 +318,13 @@ struct Runs(Movable):
                 continue
             if not projection.discard:
                 write_results[M](
-                    ctx, results, Int(written), workers, projection, file
+                    ctx,
+                    results,
+                    buffer.data,
+                    Int(written),
+                    workers,
+                    projection,
+                    file,
                 )
             total += Int(written)
             offset += count
@@ -305,7 +334,7 @@ struct Runs(Movable):
 def aggregate[
     M: Metrics
 ](
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     packets: DeviceBuffer[DType.uint8],
     n: Int,
     partitions: Int,

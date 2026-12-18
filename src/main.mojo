@@ -6,7 +6,7 @@ from std.builtin.globals import global_constant
 from std.pathlib import Path
 from std.sys import argv, num_physical_cores, stderr, size_of
 from std.time import perf_counter
-from backend import CPU, GPU, Decoder, GPU_ENABLED, GPU_FP64, LANES
+from backend import Staging, CPU, GPU, Decoder, GPU_ENABLED, GPU_FP64, LANES
 from capture import Reader, Frame, Tick, MAX_SNAP
 from flywheel import FileWindows
 from packet import Packet
@@ -235,7 +235,8 @@ def resident[
     var packed = gpu.ctx.enqueue_create_buffer[DType.uint8](stride)
     var reader = Reader(file)
     var ticks = List[Tick]()
-    var frames = List[Frame](capacity=min(limit, opt.batch))
+    var storage = Staging[Frame](gpu.ctx, min(limit, opt.batch))
+    ref frames = storage.data
     var staging = List[Packet]()
     var dense = False
     while reader.pos < file.size:

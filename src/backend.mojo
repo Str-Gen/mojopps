@@ -16,6 +16,42 @@ comptime LANES = simd_width_of[DType.uint32]()
 comptime GPU_FP64 = GPU_ENABLED and default_accelerator().stdlib_plugin.supports_float64
 
 
+struct Staging[T: Copyable & Deinitable](Movable):
+    """Private host scratch, optionally registered for asynchronous copies.
+
+    Callers reserve the maximum size at construction. Never grow the list
+    past that capacity or exchange its allocation while it is registered.
+    """
+
+    var data: List[Self.T]
+    var _pages: Optional[DeviceBuffer[DType.uint8]]
+    var _ctx: DeviceContext[]
+
+    def __init__(out self, ctx: DeviceContext[], n: Int) raises:
+        self._ctx = ctx.copy()
+        self.data = List[Self.T](capacity=n)
+        self._pages = None
+        var size = n * size_of[Self.T]()
+        if size >= (1 << 20) and not ctx.device().is_host_unified():
+            try:
+                # SAFETY: this allocation outlives the registration, even
+                # on errors. No device observes uninitialized elements.
+                self._pages = ctx.wrap_host_memory[.uint8](
+                    self.data.unsafe_ptr().unsafe_bitcast[UInt8](), size
+                )
+            except:
+                pass
+
+    def __deinit__(deinit self):
+        # An output error may have interrupted a double-buffered copy.
+        try:
+            self._ctx.synchronize()
+        except:
+            pass
+        _ = self._pages^
+        _ = self.data^
+
+
 trait Decoder(Deinitable, Movable):
     def run[
         inspect: Bool
