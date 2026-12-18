@@ -63,6 +63,98 @@ def scan_between(
     return OPEN
 
 
+struct Cursor[M: Metrics](Copyable):
+    """State at a boundary in a single bidirectional key's ordered run."""
+
+    var flow: Flow[Self.M]
+    var sizes: SIMD[DType.int32, 2]
+    var previous: Int
+    var opened: Bool
+
+    @inline(.always)
+    def __init__(out self, first: Packet, policy: Policy):
+        self.flow = Flow[Self.M](first, policy)
+        self.sizes = 0
+        self.previous = -1
+        self.opened = False
+
+    @inline(.always)
+    def step(
+        mut self,
+        p: Packet,
+        idx: Int,
+        policy: Policy,
+        ticks: ImmPointer[Tick, _],
+        n: Int,
+        intervals: MutPointer[Interval, MutUntrackedOrigin],
+        extent: Int,
+        results: MutableBytes,
+        rows: Output,
+        capacity: UInt32,
+    ):
+        var cause = OPEN
+        if self.opened:
+            cause = scan_between(
+                self.flow.session, policy, ticks, n, self.previous, idx
+            )
+        self.previous = idx
+        if self.opened and not cause:
+            cause = self.flow.session.expired(p.ts, policy)
+        if cause:
+            save(self.flow, cause, results, rows, capacity)
+            self.opened = False
+        if not self.opened:
+            self.flow = Flow[Self.M](p, policy)
+            self.sizes = 0
+            self.opened = True
+        comptime if Self.M == Detailed:
+            if p.proto() == 6:
+                var d = self.flow.session.direction(p)
+                var tmp = Scratch(
+                    intervals.unsafe_offset(d * (extent - 1)),
+                    1 - 2 * d,
+                    Int(self.sizes[d]),
+                )
+                ref m = rebind[Detailed](self.flow.metrics)
+                m.dirs[d].retrans += tmp.observe(p)
+                self.sizes[d] = Int32(tmp.n)
+        cause = self.flow.update(p)
+        if cause:
+            save(self.flow, cause, results, rows, capacity)
+            self.opened = False
+        elif self.flow.session.snapshot(p.ts, policy.early):
+            save(self.flow, OPEN, results, rows, capacity)
+
+    @inline(.always)
+    def finish(
+        mut self,
+        policy: Policy,
+        ticks: ImmPointer[Tick, _],
+        n: Int,
+        last: Int64,
+        final: Bool,
+        results: MutableBytes,
+        rows: Output,
+        capacity: UInt32,
+    ):
+        if self.opened:
+            var cause = scan_between(
+                self.flow.session, policy, ticks, n, self.previous, Int.max
+            )
+            if final and not cause:
+                cause = self.flow.session.expired(last, policy)
+            if cause or final:
+                save(
+                    self.flow,
+                    cause if cause else SHUTDOWN,
+                    results,
+                    rows,
+                    capacity,
+                )
+                self.opened = False
+        self.previous = -1
+
+
 def reduce_flows[
     M: Metrics, row_bytes: Int
 ](
@@ -97,50 +189,24 @@ def reduce_flows[
     var packets = data.unsafe_bitcast[Packet]()
     var ticks = scans.unsafe_bitcast[Tick]()
     var policy = Policy(active, idle, early)
-    var flow = Flow[M](packets.unsafe_offset(Int(ids[]))[], policy)
-    var opened = False
-    var previous = -1
+    var state = Cursor[M](packets.unsafe_offset(Int(ids[]))[], policy)
     var intervals = history.unsafe_bitcast[Interval]()
-    var sizes = SIMD[DType.int32, 2](0)
+    comptime if M == Detailed:
+        intervals = intervals.unsafe_offset(base)
     for j in range(count):
         var idx = Int(ids.unsafe_offset(j)[])
-        var p = packets.unsafe_offset(idx)[]
-        var cause = OPEN
-        if opened:
-            cause = scan_between(
-                flow.session, policy, ticks, Int(scan_count), previous, idx
-            )
-        previous = idx
-        if opened and not cause:
-            cause = flow.session.expired(p.ts, policy)
-        if cause:
-            save(flow, cause, results, rows, capacity)
-            opened = False
-        if not opened:
-            flow = Flow[M](p, policy)
-            sizes = 0
-            opened = True
-        comptime if M == Detailed:
-            if p.proto() == 6:
-                var d = flow.session.direction(p)
-                var tmp = Scratch(
-                    intervals.unsafe_offset(base + d * (count - 1)),
-                    1 - 2 * d,
-                    Int(sizes[d]),
-                )
-                ref m = rebind[Detailed](flow.metrics)
-                m.dirs[d].retrans += tmp.observe(p)
-                sizes[d] = Int32(tmp.n)
-        cause = flow.update(p)
-        if cause:
-            save(flow, cause, results, rows, capacity)
-            opened = False
-        elif flow.session.snapshot(p.ts, early):
-            save(flow, OPEN, results, rows, capacity)
-    if opened:
-        var cause = scan_between(
-            flow.session, policy, ticks, Int(scan_count), previous, Int.max
+        state.step(
+            packets.unsafe_offset(idx)[],
+            idx,
+            policy,
+            ticks,
+            Int(scan_count),
+            intervals,
+            count,
+            results,
+            rows,
+            capacity,
         )
-        if not cause:
-            cause = flow.session.expired(final_ts, policy)
-        save(flow, cause if cause else SHUTDOWN, results, rows, capacity)
+    state.finish(
+        policy, ticks, Int(scan_count), final_ts, True, results, rows, capacity
+    )
