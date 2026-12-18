@@ -7,14 +7,16 @@ import subprocess
 from pathlib import Path
 
 
-def generate(args, mode, snap, threads, count, flows, direction="sampled"):
+def generate(args, mode, snap, threads, count, flows, direction="sampled", interval=None):
     output = subprocess.run(
         [args.exe, args.model, str(count), str(flows), str(snap), mode, direction,
-         "42", str(threads)],
+         "42", str(threads), *map(str, interval or ())],
         capture_output=True, check=True,
     )
     fields = output.stderr.decode().strip().splitlines()[-1].split()
     stats = dict(zip(fields[::2], fields[1::2], strict=True))
+    if interval is not None:
+        count = interval[1] - interval[0]
     assert int(stats["file"]) == len(output.stdout)
     assert int(stats["records"]) == count
     assert int(stats["captured"]) == len(output.stdout) - 24 - 16 * count
@@ -48,7 +50,43 @@ def transport(frame):
     return frame[20], 54, frame[22:54]
 
 
+def long_flows(args):
+    # At visit 2**33 a 64-bit accumulator for a half-rate flow would
+    # overflow. Check the TCP history against unbounded Python integers.
+    mask = (1 << 32) - 1
+    def mix(x):
+        x = ((x ^ (x >> 16)) * 0x7FEB352D) & mask
+        x = ((x ^ (x >> 15)) * 0x846CA68B) & mask
+        return x ^ (x >> 16)
+
+    phase = mix(mix(42) ^ 0x71551E)
+    for boundary in (1 << 32, 1 << 33, 1 << 42):
+        first, stop = boundary - 50, boundary + 51
+        data, _ = generate(args, "history", -1, 3, stop, 1, interval=(first, stop))
+        for i, (stamp, wire, frame) in enumerate(parse(data), first):
+            assert stamp == (1_700_000_000 + i // 10_000_000, (i // 10) % 1_000_000)
+            back = (i * (1 << 31) + phase) >> 32
+            reverse = (((i + 1) * (1 << 31) + phase) >> 32) > back
+            sent, received = (back, i - back) if reverse else (i - back, back)
+            sent -= int(sent % 11 == 10)
+            sport, dport, seq, ack = struct.unpack_from("!HHII", frame, 34)
+            assert (sport, dport) == ((443, 1024) if reverse else (1024, 443))
+            assert seq == (0xFFFFF000 + sent * (wire - 54)) & mask
+            assert ack == (0xFFFFF000 + received * (wire - 54)) & mask
+        assert i == stop - 1
+    limit = ((mask - 1_700_000_000) // 2 + 1) * 65536
+    last, _ = generate(args, "bursts", -1, 1, limit, 10, interval=(limit-1, limit))
+    assert next(parse(last))[0] == (mask - 1, 65535)
+    for first, stop in ((2, 2), (-1, 4), (limit, limit + 1)):
+        proc = subprocess.run(
+            [args.exe, "-", str(max(limit, stop)), "1", "-1", "bursts",
+             "paired", "42", "1", str(first), str(stop)], capture_output=True,
+        )
+        assert proc.returncode and not proc.stdout and b"Invalid traffic" in proc.stderr
+
+
 def main(args):
+    long_flows(args)
     modes = ("interleaved", "churn", "tail", "elephant", "minimum", "mtu",
              "apps", "history", "bursts")
     for mode in modes:
@@ -57,6 +95,8 @@ def main(args):
         data, original = generate(args, mode, 0, 1, count, flows)
         assert generate(args, mode, 0, 7, count, flows) == (data, original)
         prefix, total = generate(args, mode, -1, 4, count, flows)
+        part, _ = generate(args, mode, -1, 3, count, flows, interval=(303, 722))
+        assert list(parse(part)) == list(parse(prefix))[303:722]
         short, other = generate(args, mode, 47, 2, count, flows)
         assert total == other == original == len(data) - 16 * count - 24
         next_seq = {}
@@ -87,7 +127,7 @@ def main(args):
     assert generate(args, "interleaved", 96, 1, *values) == generate(
         args, "interleaved", 96, 11, *values
     )
-    print(f"{len(modes)} traffic families and batch boundary passed")
+    print(f"{len(modes)} traffic families, shards, batch and counter boundaries passed")
 
 
 if __name__ == "__main__":

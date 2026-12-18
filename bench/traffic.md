@@ -28,7 +28,7 @@ for snap in 0 64 96 128 256 -1; do
 done
 ```
 
-The remaining arguments are record count (1 to 4,294,967,295), key space
+The remaining arguments are logical record count (positive), key space
 (up to 16,777,216 and at most the record count), snap length, workload,
 direction policy, 32-bit seed and CPU workers (1 to 256). A positive snap
 length retains at most that many bytes per frame. Zero saves the whole
@@ -37,6 +37,25 @@ All variants preserve the original length in each pcap record. Original
 and captured totals exclude the 16-byte record headers and 24-byte file
 header. File bytes include both. The chosen key space is an upper bound
 on active keys. Flow expiration and protocol rules can change row counts.
+
+To generate one shard, append the zero-based start and exclusive stop
+after the worker count. Keep the same logical count and parameters for all
+shards. Each starts with a new pcap file header and emits exactly the
+records at those global ordinals, including the same timestamps, lengths
+and direction history. The byte and record totals describe the emitted
+interval. Independent processing of these shards would reset flow state.
+
+```sh
+# Inspect just the 34 records straddling a 32-bit ordinal.
+build/traffic - 4294967313 2097152 -1 interleaved sampled 42 4 \
+  4294967279 4294967313 >build/boundary.pcap
+```
+
+All modes use the same upper bound for logical records. The last 65,536
+record epoch of the burst workload must start at a valid unsigned 32-bit
+pcap second. This allows `((2**32 - 1 - 1700000000) // 2 + 1) * 65536`
+records and keeps all byte totals within a signed 64-bit integer.
+Wire sequence and acknowledgment fields still wrap at 32 bits.
 
 | Workload | Key and packet behavior |
 | --- | --- |

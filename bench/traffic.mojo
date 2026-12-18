@@ -128,9 +128,12 @@ def describe(plan: Plan, model: ImmSpan[UInt8, _], index: Int) -> Record:
     # Per key and direction the size is fixed, so sequence numbers can
     # track bytes exactly without sharing a mutable flow table.
     var phase = UInt64(0 if plan.mode == 6 else mix(hash ^ 0x71551E))
-    var ticks = UInt64(visit) * UInt64(back) + phase
-    var previous = Int(ticks >> 32)
-    var reverse = Int((ticks + UInt64(back)) >> 32) != previous
+    # Split the visit into base-2^32 digits. The carry need not fit a
+    # single word for very long flows. Keep the low phase separately so
+    # adding the next increment cannot wrap the full product.
+    var ticks = UInt64(UInt32(visit)) * UInt64(back) + phase
+    var previous = (visit >> 32) * Int(back) + Int(ticks >> 32)
+    var reverse = UInt64(UInt32(ticks)) + UInt64(back) >= (1 << 32)
     var forward = visit - previous
     var sent = previous if reverse else forward
     var received = forward if reverse else previous
@@ -262,7 +265,9 @@ def write_all(data: ImmSpan[UInt8, _]) raises:
         offset += n
 
 
-def generate(plan: Plan, model: ImmSpan[UInt8, _], workers: Int) raises:
+def generate(
+    plan: Plan, model: ImmSpan[UInt8, _], workers: Int, first: Int, stop: Int
+) raises:
     var start = perf_counter()
     var global_header = List[UInt8](length=24, fill=0)
     var p = global_header.unsafe_ptr()
@@ -274,12 +279,13 @@ def generate(plan: Plan, model: ImmSpan[UInt8, _], workers: Int) raises:
     write_all(Span(global_header))
     var original = 0
     var file = 24
-    var rows = List[Record](unsafe_uninit_length=min(BATCH, plan.n))
+    var records_written = stop - first
+    var rows = List[Record](unsafe_uninit_length=min(BATCH, records_written))
     var offsets = List[Int](unsafe_uninit_length=BATCH // TILE)
     var lengths = List[Int](unsafe_uninit_length=BATCH // TILE)
     var buf = List[UInt8]()
-    for base in range(0, plan.n, BATCH):
-        var count = min(BATCH, plan.n - base)
+    for base in range(first, stop, BATCH):
+        var count = min(BATCH, stop - base)
         var tiles = ceildiv(count, TILE)
         var records = rows.unsafe_ptr()
         var starts = offsets.unsafe_ptr()
@@ -320,11 +326,11 @@ def generate(plan: Plan, model: ImmSpan[UInt8, _], workers: Int) raises:
         file += bytes
     print(
         "records",
-        plan.n,
+        records_written,
         "original",
         original,
         "captured",
-        file - 24 - 16 * plan.n,
+        file - 24 - 16 * records_written,
         "file",
         file,
         "seconds",
@@ -335,10 +341,10 @@ def generate(plan: Plan, model: ImmSpan[UInt8, _], workers: Int) raises:
 
 def main() raises:
     var args = argv()
-    if len(args) != 9 or stdout.isatty():
+    if (len(args) != 9 and len(args) != 11) or stdout.isatty():
         raise Error(
             "traffic MODEL|- RECORDS FLOWS SNAP MODE paired|sampled SEED"
-            " WORKERS > file.pcap"
+            " WORKERS [FIRST STOP] > file.pcap"
         )
     var n = Int(args[2])
     var flows = Int(args[3])
@@ -350,8 +356,13 @@ def main() raises:
     var paired = args[6] == "paired"
     var seed = Int(args[7])
     var workers = Int(args[8])
+    var first = Int(args[9]) if len(args) == 11 else 0
+    var stop = Int(args[10]) if len(args) == 11 else n
+    # In the fastest simulated clock (bursts), a new two-second epoch
+    # starts every 65,536 packets. Bound pcap seconds and all byte totals.
+    comptime epochs = (0xFFFFFFFF - 1_700_000_000) // 2 + 1
     if not (
-        0 < n <= 0xFFFFFFFF
+        0 <= first < stop <= n <= epochs * 65536
         and 0 < flows <= min(n, 1 << 24)
         and -1 <= snap <= 65535
         and mode >= 0
@@ -370,5 +381,9 @@ def main() raises:
         if len(model) != 48 + 24 * QUANTILES:
             raise Error("Invalid size for traffic model")
     generate(
-        Plan(n, flows, snap, mode, paired, UInt32(seed)), Span(model), workers
+        Plan(n, flows, snap, mode, paired, UInt32(seed)),
+        Span(model),
+        workers,
+        first,
+        stop,
     )
