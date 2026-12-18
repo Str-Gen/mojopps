@@ -253,6 +253,8 @@ resident aggregation rates. They do not measure capture ingestion.
 
 ### Persistent GPU state
 
+See [the CSV and reducer experiment](results/export.md) for the numerical
+checks and trade-offs behind digit emission and per-key state layout.
 See the [matched 4.29 billion record runs](results/streaming.md) for
 correctness checks, counter readings and scaling at fixed worker counts.
 

@@ -17,6 +17,8 @@ the checked-out dependencies match the pinned commits.
   live in `application.mojo` and `unsw.mojo`.
 - `schema.mojo` names columns. `export.mojo` projects values into a common
   writer for CSV and typed Parquet. Check both full and clean projections.
+  `decimal_bytes.mojo` uses Mojo 1.3’s internal Dragonbox conversion. On
+  compiler upgrades run `pixi run --locked test-decimal` before timing CSV.
   Keep the `Metrics` choice in sync with exported fields. If a new schema
   needs TCP intervals, check storage in both `Entry` and the GPU workspace,
   plus the CPU/GPU update paths and Float64 capability guard.

@@ -8,6 +8,7 @@ from std.sys import size_of, simd_width_of
 from std.math import ceildiv
 from std.memory import bitcast
 from schedule import distribute
+from decimal_bytes import pair, large_integer, fraction
 from compact_protocol import CompactLimits, CompactType, CompactWriter
 from mojo_snappy import compress_into, max_compressed_length
 from pyroquet.format.codes import CompressionCodec
@@ -65,13 +66,15 @@ struct RowBuffer(Copyable, Writer):
             else:
                 args[i].write_to(self)
 
+    @inline(.always)
     def integer(mut self, x: Int64):
         # Flags, counts and zero-valued statistics dominate ordinary rows.
         if UInt64(x) < 10:
             self.data.append(UInt8(x) + 48)
         elif UInt64(x) < 100:
-            self.data.append(UInt8(x) // 10 + 48)
-            self.data.append(UInt8(x) % 10 + 48)
+            append_word(self.data, pair(UInt8(x)))
+        elif x >= 0:
+            large_integer(self.data, UInt64(x))
         else:
             x.write_to(self)
 
@@ -80,7 +83,7 @@ struct RowBuffer(Copyable, Writer):
             var x = rebind[Float64](value)
             if abs(x) < 9007199254740992.0 and Float64(Int64(x)) == x:
                 self.integer(Int64(x))
-            else:
+            elif not fraction(self.data, x):
                 x.write_to(self)
         elif conforms_to(T, Intable) and T != UInt64:
             self.integer(Int64(Int(value)))
