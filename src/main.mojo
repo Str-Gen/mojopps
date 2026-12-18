@@ -34,6 +34,8 @@ from unsw import Unsw
 from export import Projection
 from table import Table
 from device import (
+    MAX_OWNER,
+    MAX_TABLE_KEYS,
     size_hint,
     aggregate,
     per_record,
@@ -528,7 +530,7 @@ def replay_capture[
         return False
     var (safe, _) = workspace[M](
         peak,
-        min(1 << 30, peak * opt.gpus),
+        peak * opt.gpus,
         router.events,
         minimum,
         budget - peak * stride - spare,
@@ -557,7 +559,7 @@ def replay_capture[
             var available = budget - reserved - spare
             var (fits, _) = workspace[M](
                 n,
-                min(1 << 30, n * opt.gpus),
+                n * opt.gpus,
                 router.events,
                 minimum,
                 available,
@@ -583,7 +585,7 @@ def replay_capture[
         var hint = size_hint(gpu.ctx, left.data, n0, space)
         if gpu.partner:
             hint = max(hint, size_hint(other, right.data, n1, space))
-        hint = min(1 << 30, hint * opt.gpus)
+        hint *= opt.gpus
         _ = report.device.stages.lap["sketch"](start)
         var (parts, rows) = workspace[M](
             n,
@@ -667,10 +669,11 @@ def resident[
     if gpu.partner:
         var (other_free, _) = gpu.partner.value().ctx.get_memory_info()
         budget = min(budget, Int(other_free) * 7 // 8)
-    # Slots use one-based UInt32 IDs. At a load factor of 1/2 even
-    # the largest single partition must round to at most 2**31 slots.
+    # Only bounded routing checks each owner's count independently.
+    # Grouping can split a large owner over several hash passes.
     var limit = min(
-        1 << 30, min(file.size // 16 + 1, budget // (stride + per_record[M]()))
+        MAX_OWNER if opt.stripes else MAX_TABLE_KEYS,
+        min(file.size // 16 + 1, budget // (stride + per_record[M]())),
     )
     if opt.stats:
         print(

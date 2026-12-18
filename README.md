@@ -214,6 +214,11 @@ allocations.
   an ordinary replay, with no partial outputs. Transfer counters include
   packets sent during any discarded attempt on a successfully routed file.
 
+The record count and pass totals use native 64-bit integers. Within a stripe
+each device can hold at most 2³¹ − 1 packets, subject to the budget. The
+planner can split a large hash table into extra grouping passes without
+rereading that stripe. At most 2³² − 1 scan events fit on the device.
+
 This trades repeated reads for a smaller device working set. Prefer
 memory-backed or local inputs. The host needs batch storage, the scan
 history and space for spilled flows. The largest stripe, scratch buffers

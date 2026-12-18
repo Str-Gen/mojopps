@@ -104,10 +104,18 @@ def write_results[
 
 comptime BLOCK = 4 * WARP_SIZE
 comptime MAX_ROWS = 1 << 16
+# One bit selects the owner and all ones marks a skipped packet. A full
+# owner uses zero-based positions through 2**31 - 2. Hash slots need an
+# independent limit because we target half-full power-of-two tables.
+comptime MAX_OWNER = (1 << 31) - 1
+comptime MAX_TABLE_KEYS = 1 << 30
 
 
 def _slots(n: Int, partitions: Int) -> Int:
-    return Int(next_power_of_two(UInt32(ceildiv(n, partitions) * 2)))
+    var keys = ceildiv(n, partitions)
+    if keys > MAX_TABLE_KEYS:
+        return 0
+    return Int(next_power_of_two(UInt32(max(1, keys) * 2)))
 
 
 def size_hint(
@@ -163,6 +171,8 @@ def workspace[
     """Choose disjoint hash passes and a safe result wave from actual layouts.
     """
     comptime row = size_of[Result[M]]()
+    if n > MAX_OWNER or scans > Int(UInt32.max):
+        return 0, 0
     # Four record-index arrays and one routing mask. Reserve for a skewed
     # distribution in which every record needs interval scratch in one pass.
     var fixed = n * per_record[M]()
@@ -173,7 +183,11 @@ def workspace[
     while parts <= 128:
         # Representatives, counts and starts. Limit the footprint of random
         # hash probes as well as respecting the total memory budget.
-        var table = 3 * _slots(hint, parts) * size_of[UInt32]()
+        var size = _slots(hint, parts)
+        if not size:
+            parts *= 2
+            continue
+        var table = 3 * size * size_of[UInt32]()
         var left = available - fixed - table
         if left >= required * row and (table <= budget // 12 or parts == 128):
             return parts, MAX_ROWS if discard else min(MAX_ROWS, left // row)
@@ -637,6 +651,7 @@ def consume[
     debug_assert(plan.partitions % devices == 0)
     var passes = plan.partitions // devices
     var size = _slots(plan.hint, plan.partitions)
+    debug_assert(size > 0)
     for part in range(passes):
         var start = perf_counter()
         var first = Runs(

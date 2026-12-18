@@ -57,9 +57,14 @@ description = "Compare GPU Parquet output with RustiFlow and three readers"
 cmd = "uv run --script tests/compare_parquet.py --backends gpu"
 depends-on = ["build", "reference"]
 
+[tasks.test-planner]
+description = "Check GPU index and memory planning without an accelerator"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_planner.mojo"
+depends-on = ["deps"]
+
 [tasks.check]
 description = "Run all CPU checks"
-depends-on = ["test", "test-io", "test-parquet"]
+depends-on = ["test", "test-io", "test-parquet", "test-planner"]
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
