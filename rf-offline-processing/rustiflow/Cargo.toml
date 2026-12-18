@@ -1,0 +1,68 @@
+[package]
+name = "rustiflow"
+version = "1.1.0"
+edition = "2021"
+publish = false
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+clap = { version = "4.5.0", features = ["derive"] }
+serde = { version = "1.0.196", features = ["derive"] }
+common = { path = "../common" }
+zerocopy = { workspace = true, features = ["simd"] }
+anyhow = "1"
+log = "0.4"
+tokio = { version = "1.54", features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "net",
+    "signal",
+    "time",
+    "sync"
+] }
+bytes = "1"
+env_logger = "0.11"
+foldhash = "0.2"
+hashbrown = { version = "0.17.1", optional = true, default-features = false }
+chrono = "0.4.34"
+pcap-parser = "0.17.0"
+libc = "0.2.153"
+num_cpus = "1.14"
+confy = "2.0.0"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap"] }
+arrow-schema = "60.2"
+httparse = "1.10"
+itoa = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "0.16.0"
+aya-log = "0.4.0"
+pprof = { version = "0.15.0", features = ["flamegraph"], optional = true }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+io-uring = { version = "0.7.17", optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
+[features]
+default = ["compact-biflow"]
+compact-flow = []
+compact-biflow = ["compact-flow"]
+verbs-ingress = ["dep:cc"]
+io-uring-prefetch = ["dep:io-uring"]
+staged-flow-lookup = ["dep:hashbrown"]
+# Builds in the pprof sampler behind RUSTIFLOW_PROFILE_FLAMEGRAPH (Linux only).
+profiling = ["dep:pprof"]
+experiment-deadline-index = []
+
+[[bin]]
+name = "rustiflow"
+path = "src/main.rs"
+
+[dev-dependencies]
+arrow-array = "60.2"
+tempfile = "3"

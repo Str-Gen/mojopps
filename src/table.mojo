@@ -1,0 +1,163 @@
+"""Single-owner flow shards. Only small packet indices cross worker boundaries."""
+
+from std.hash import Hasher
+from max.algorithm import parallelize
+from packet import Packet
+from session import Metrics, Flow, Policy, SHUTDOWN, OPEN
+from capture import Tick
+from export import Projection
+
+
+@fieldwise_init
+struct Key(Equatable, Hashable, TrivialRegisterPassable):
+    var p: Packet
+    var hash_code: UInt32
+
+    def __hash__[H: Hasher](self, mut hasher: H):
+        self.hash_code.__hash__(hasher)
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.p.matches(other.p)
+
+
+struct Shard[M: Metrics](Movable):
+    var index: Dict[Key, Int]
+    var live: List[Flow[Self.M]]
+    var buf: String
+    var packets: Int
+    var rows: Int
+    var policy: Policy
+    var output: Projection
+
+    def __init__(out self, policy: Policy, output: Projection):
+        self.index = {}
+        self.live = []
+        self.buf = String()
+        self.packets = 0
+        self.rows = 0
+        self.policy = policy
+        self.output = output
+
+    def finish(mut self, i: Int, cause: Int):
+        self.output.emit(self.buf, self.live[i], cause)
+        self.rows += 1
+        var p = self.live[i].session.key
+        _ = self.index.pop(Key(p, p.fingerprint()), -1)
+        if i != len(self.live) - 1:
+            self.live.swap_elements(i, len(self.live) - 1)
+            p = self.live[i].session.key
+            self.index[Key(p, p.fingerprint())] = i
+        _ = self.live.pop()
+
+    def scan(mut self, now: Int64):
+        var i = len(self.live)
+        while i:
+            i -= 1
+            var cause = self.live[i].session.expired(now, self.policy)
+            if cause:
+                self.finish(i, cause)
+
+    def push(mut self, p: Packet, h: UInt32):
+        var key = Key(p, h)
+        var i = self.index.get(key, -1)
+        if i >= 0:
+            var reason = self.live[i].session.expired(p.ts, self.policy)
+            if reason:
+                self.finish(i, reason)
+                i = -1
+        if i < 0:
+            i = len(self.live)
+            self.index[key] = i
+            self.live.append(Flow[Self.M](p, self.policy))
+        var cause = self.live[i].update(p)
+        if cause:
+            self.finish(i, cause)
+        elif self.live[i].session.snapshot(p.ts, self.policy.early):
+            var snapshot = self.live[i].copy()
+            self.output.emit(self.buf, snapshot, OPEN)
+            self.rows += 1
+
+    def flush(mut self, mut file: FileHandle) raises:
+        if self.buf.byte_length():
+            file.write_all(self.buf.as_bytes())
+            self.buf.resize(0)
+
+
+struct Table[M: Metrics](Movable):
+    var shards: List[Shard[Self.M]]
+    var routes: List[List[UInt64]]
+    var workers: Int
+
+    def __init__(out self, workers: Int, policy: Policy, output: Projection):
+        self.workers = workers
+        var count = workers * 2 if workers > 1 else 1
+        self.shards = List[Shard[Self.M]](
+            length=count,
+            fill_with=lambda i {policy, output}: Shard[Self.M](policy, output),
+        )
+        self.routes = List[List[UInt64]](
+            length=count * workers, fill_with=lambda i: List[UInt64]()
+        )
+
+    def batch(mut self, packets: List[Packet], n: Int, ticks: List[Tick]):
+        var workers = min(self.workers, max(1, n // 1024))
+        var count = len(self.shards)
+        var ptr = self.routes.unsafe_ptr()
+
+        # SAFETY: each producer has a disjoint row of 'count' lists.
+        # The parallel calls join before we read the lists or resize them.
+        def partition(w: Int) {imm}:
+            var row = ptr.unsafe_offset(w * count)
+            for s in range(count):
+                row.unsafe_offset(s)[].clear()
+            for i in range(w * n // workers, (w + 1) * n // workers):
+                ref p = packets[i]
+                if p.kind:
+                    var h = p.fingerprint()
+                    var s = (Int(h) * count) >> 32
+                    row.unsafe_offset(s)[].append((UInt64(h) << 32) | UInt64(i))
+
+        parallelize(partition, workers, workers)
+        var shards = self.shards.unsafe_ptr()
+
+        # SAFETY: worker s alone touches shard s. Reading producer rows
+        # in ascending order preserves capture order even across time jumps.
+        def consume(s: Int) {imm}:
+            ref shard = shards.unsafe_offset(s)[]
+            var t = 0
+            for w in range(workers):
+                ref route = ptr.unsafe_offset(w * count + s)[]
+                shard.packets += len(route)
+                for item in route:
+                    var i = Int(UInt32(item))
+                    while t < len(ticks) and ticks[t].index <= i:
+                        shard.scan(ticks[t].ts)
+                        t += 1
+                    shard.push(packets[i], UInt32(item >> 32))
+            while t < len(ticks):
+                shard.scan(ticks[t].ts)
+                t += 1
+
+        parallelize(consume, count, workers)
+
+    def flush(mut self, mut file: FileHandle) raises:
+        for k in range(len(self.shards)):
+            ref shard = self.shards[k]
+            shard.flush(file)
+
+    def close(
+        mut self, ts: Int64, mut file: FileHandle
+    ) raises -> Tuple[Int, Int]:
+        var num = 0
+        var rows = 0
+        for k in range(len(self.shards)):
+            ref shard = self.shards[k]
+            shard.scan(ts)
+            num += shard.packets
+            rows += shard.rows + len(shard.live)
+            for j in range(len(shard.live)):
+                shard.output.emit(shard.buf, shard.live[j], SHUTDOWN)
+                if shard.buf.byte_length() >= 1048576:
+                    shard.flush(file)
+            shard.flush(file)
+        return num, rows

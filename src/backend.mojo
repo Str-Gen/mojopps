@@ -1,0 +1,105 @@
+"""Batched backends over one checked frame index and one packet layout."""
+
+from std.math import ceildiv
+from std.sys import size_of, simd_width_of, has_accelerator, get_defined_bool
+from max.algorithm import parallelize
+from max.gpu import WARP_SIZE, global_idx
+from max.gpu.host import DeviceContext
+from capture import Frame
+from packet import Packet, decode
+
+comptime GPU_ENABLED = has_accelerator() and not get_defined_bool["CPU_ONLY"]()
+comptime LANES = simd_width_of[DType.uint32]()
+
+
+trait Decoder(Deinitable, Movable):
+    def run(
+        self,
+        data: ImmPointer[UInt8, _],
+        frames: List[Frame],
+        mut packets: List[Packet],
+        workers: Int,
+    ) raises:
+        ...
+
+
+struct CPU(Decoder):
+    def __init__(out self):
+        pass
+
+    def run(
+        self,
+        data: ImmPointer[UInt8, _],
+        frames: List[Frame],
+        mut packets: List[Packet],
+        workers: Int,
+    ) raises:
+        # Keep each work unit near 64 KiB on a 256-bit CPU. Give wider
+        # vector machines more independent headers per scheduling decision.
+        comptime tile = 128 * LANES
+        var n = len(frames)
+        var dst = packets.unsafe_ptr()
+
+        def work(t: Int) {imm}:
+            for i in range(t * tile, min((t + 1) * tile, n)):
+                # SAFETY: disjoint tiles in a pre-sized batch.
+                dst.unsafe_offset(i)[] = decode(data, frames[i])
+
+        parallelize(work, ceildiv(n, tile), min(workers, ceildiv(n, tile)))
+
+
+def decode_kernel(
+    data: ImmPointer[UInt8, ImmUntrackedOrigin],
+    index: ImmPointer[UInt8, ImmUntrackedOrigin],
+    output: MutPointer[UInt8, MutUntrackedOrigin],
+    n: UInt32,
+):
+    var i = global_idx.x
+    if i < Int(n):
+        # SAFETY: aligned device buffers contain n complete records.
+        var f = index.unsafe_bitcast[Frame]().unsafe_offset(i)[]
+        output.unsafe_bitcast[Packet]().unsafe_offset(i)[] = decode(data, f)
+
+
+struct GPU(Decoder):
+    var ctx: DeviceContext[]
+
+    def __init__(out self) raises:
+        self.ctx = DeviceContext()
+
+    def run(
+        self,
+        data: ImmPointer[UInt8, _],
+        frames: List[Frame],
+        mut packets: List[Packet],
+        workers: Int,
+    ) raises:
+        comptime assert size_of[Packet]() == 64 and size_of[Frame]() == 16
+        comptime threads = WARP_SIZE * 4
+        var n = len(frames)
+        var last = frames[n - 1]
+        var raw = self.ctx.enqueue_create_buffer[DType.uint8](
+            Int(last.offset) + Int(last.length)
+        )
+        var index = self.ctx.enqueue_create_buffer[DType.uint8](
+            n * size_of[Frame]()
+        )
+        var dst = self.ctx.enqueue_create_buffer[DType.uint8](
+            n * size_of[Packet]()
+        )
+        self.ctx.enqueue_copy(raw, data)
+        # SAFETY: sizes above match the initialized frame prefix and the
+        # reserved packet array. Both remain borrowed through synchronize.
+        self.ctx.enqueue_copy(
+            index, frames.unsafe_ptr().unsafe_bitcast[UInt8]()
+        )
+        self.ctx.enqueue_function[decode_kernel](
+            raw,
+            index,
+            dst,
+            UInt32(n),
+            grid_dim=ceildiv(n, threads),
+            block_dim=threads,
+        )
+        self.ctx.enqueue_copy(packets.unsafe_ptr().unsafe_bitcast[UInt8](), dst)
+        self.ctx.synchronize()
