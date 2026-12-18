@@ -11,6 +11,7 @@ pixi run --locked mojo build bench/duplex.mojo -o build/duplex
 build/ceilings host 16
 build/ceilings gpu 0
 build/ceilings gpu 1
+build/ceilings pair 0
 ```
 
 The columns are operation, repetition, seconds per iteration, billions of
@@ -31,6 +32,20 @@ others. Do not equate useful bytes with memory-controller traffic.
   drained before validating the result.
 - Launch measures amortized submission and completion of small kernels.
   The synchronization test repeatedly fences a drained stream.
+
+`pair 0` runs the same operation on devices 0 and 1 concurrently.
+`loopback 0` exercises both workers on device 0 as a functional check.
+Every worker owns independent buffers and two queues. In paired mode
+the output starts with the mode name. The next five columns have the
+usual meanings, with time from the first start to the last completion
+and work summed across both devices. The final three columns are the two
+individual durations per iteration and the fraction of the interval
+where both workers were inside their timed sections. This is a measure
+of host submission and waiting intervals. Use a device timeline for
+actual kernel overlap.
+
+See [the reference measurements](machine.md) for the machines, variability
+and restrictions that applied to the December 2026 run.
 
 ## Two devices
 

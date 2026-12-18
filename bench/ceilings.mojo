@@ -1,4 +1,4 @@
-"""Measure useful bytes and operations with native one-device kernels."""
+"""Measure useful bytes and operations with native kernels and concurrent devices."""
 
 from std.atomic import Atomic
 from std.math import ceildiv
@@ -6,7 +6,7 @@ from std.sys import argv, simd_width_of
 from std.time import perf_counter
 from max.algorithm import parallelize
 from max.gpu import WARP_SIZE, global_idx, thread_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from max.gpu.primitives import block
 
 comptime _THREADS = WARP_SIZE * 8
@@ -114,32 +114,101 @@ def _expected(op: StaticString, runs: Int, count: Int) -> Int:
     return 17
 
 
+@fieldwise_init
+struct Interval(TrivialRegisterPassable):
+    var begin: Float64
+    var end: Float64
+
+
+struct Streams(Movable):
+    """Every participant owns its queues and allocations."""
+
+    var ctx: DeviceContext[]
+    var second: DeviceContext[]
+    var a: DeviceBuffer[.uint32]
+    var b: DeviceBuffer[.uint32]
+    var c: DeviceBuffer[.uint32]
+    var p: HostBuffer[.uint32]
+    var q: HostBuffer[.uint32]
+
+    def __init__(out self, index: Int) raises:
+        self.ctx = DeviceContext(index)
+        self.second = DeviceContext(index)
+        self.a = self.ctx.enqueue_create_buffer[.uint32](_WORDS)
+        self.b = self.ctx.enqueue_create_buffer[.uint32](_WORDS)
+        self.p = self.ctx.enqueue_create_host_buffer[.uint32](_WORDS)
+        # Independent streams must also own independent allocations. Reusing
+        # a across contexts orders the copies and defeats full-duplex overlap.
+        self.c = self.second.enqueue_create_buffer[.uint32](_WORDS)
+        self.c.enqueue_fill(19)
+        self.q = self.second.enqueue_create_host_buffer[.uint32](_WORDS)
+        self.a.enqueue_fill(17)
+        self.b.enqueue_fill(0)
+        self.ctx.enqueue_copy(self.p, self.a)
+        self.ctx.synchronize()
+        self.second.synchronize()
+
+    def prepare(self) raises:
+        self.b.enqueue_fill(0)
+        self.ctx.synchronize()
+
+    def measure[
+        op: StaticString, count: Int, runs: Int, width: Int, link: Bool
+    ](self) raises -> Interval:
+        var start = perf_counter()
+        for _ in range(runs):
+            comptime if op == "sync":
+                self.ctx.synchronize()
+            elif op == "copy":
+                self.ctx.enqueue_copy(self.b, self.a)
+            elif link:
+                comptime if op != "d2h":
+                    self.ctx.enqueue_copy(self.b, self.p)
+                comptime if op != "h2d":
+                    self.second.enqueue_copy(self.q, self.c)
+            else:
+                self.ctx.enqueue_function[_work[op]](
+                    self.a,
+                    self.b,
+                    grid_dim=ceildiv(count, width * _THREADS),
+                    block_dim=_THREADS,
+                )
+        self.ctx.synchronize()
+        comptime if link:
+            self.second.synchronize()
+        return Interval(start, perf_counter())
+
+    def check[op: StaticString, runs: Int, count: Int](self) raises:
+        comptime if op == "d2h" or op == "duplex":
+            if self.q[0] != 19 or self.q[_WORDS - 1] != 19:
+                raise Error("download failed")
+        comptime if op != "sync" and op != "d2h":
+            comptime expected = _expected(op, runs, count)
+            var first: UInt32 = 0
+            self.ctx.enqueue_copy(
+                Pointer(to=first), self.b.create_sub_buffer[.uint32](0, 1)
+            )
+            self.ctx.synchronize()
+            if first != UInt32(expected):
+                raise Error(t"unexpected {op} result {first}")
+
+
 def main() raises:
     var args = argv()
     if len(args) != 3:
-        raise Error("usage: ceilings host workers | gpu ordinal")
+        raise Error("usage: ceilings host workers | gpu|pair|loopback ordinal")
     var index = Int(args[2])
     if args[1] == "host":
         if index < 1 or index > 256:
             raise Error("invalid worker count")
         return _host(index)
-    if args[1] != "gpu":
-        raise Error("expected gpu or host")
-    var ctx = DeviceContext(index)
-    var second = DeviceContext(index)
-    var a = ctx.enqueue_create_buffer[.uint32](_WORDS)
-    var b = ctx.enqueue_create_buffer[.uint32](_WORDS)
-    var p = ctx.enqueue_create_host_buffer[.uint32](_WORDS)
-    # Independent streams must also own independent allocations. Reusing
-    # a across contexts orders the copies and defeats full-duplex overlap.
-    var c = second.enqueue_create_buffer[.uint32](_WORDS)
-    c.enqueue_fill(19)
-    var q = second.enqueue_create_host_buffer[.uint32](_WORDS)
-    a.enqueue_fill(17)
-    b.enqueue_fill(0)
-    ctx.enqueue_copy(p, a)
-    ctx.synchronize()
-    second.synchronize()
+    var paired = args[1] == "pair" or args[1] == "loopback"
+    if not paired and args[1] != "gpu":
+        raise Error("expected host, gpu, pair or loopback")
+    var lanes = List[Streams](capacity=2)
+    lanes.append(Streams(index))
+    if paired:
+        lanes.append(Streams(index + Int(args[1] == "pair")))
     comptime operations: Array[StaticString, 14] = [
         "read",
         "write",
@@ -171,44 +240,47 @@ def main() raises:
         comptime dual = op == "copy" or op == "transform" or op == "gather" or op == "scatter" or op == "duplex"
         comptime volume = 0 if latency or atomic else count * (8 if dual else 4)
         for trial in range(6):
-            b.enqueue_fill(0)
-            ctx.synchronize()
-            var start = perf_counter()
-            for _ in range(runs):
-                comptime if op == "sync":
-                    ctx.synchronize()
-                elif op == "copy":
-                    ctx.enqueue_copy(b, a)
-                elif link:
-                    comptime if op != "d2h":
-                        ctx.enqueue_copy(b, p)
-                    comptime if op != "h2d":
-                        second.enqueue_copy(q, c)
-                else:
-                    ctx.enqueue_function[_work[op]](
-                        a,
-                        b,
-                        grid_dim=ceildiv(count, width * _THREADS),
-                        block_dim=_THREADS,
-                    )
-            ctx.synchronize()
-            comptime if link:
-                second.synchronize()
-            var elapsed = perf_counter() - start
-            _sample(op, trial, elapsed, runs, count, volume)
-            comptime if op == "d2h" or op == "duplex":
-                if q[0] != 19 or q[_WORDS - 1] != 19:
-                    raise Error("download failed")
-            comptime if op != "sync" and op != "d2h":
-                comptime expected = _expected(op, runs, count)
-                var first: UInt32 = 0
-                ctx.enqueue_copy(
-                    Pointer(to=first), b.create_sub_buffer[.uint32](0, 1)
+            lanes[0].prepare()
+            if not paired:
+                var t = lanes[0].measure[op, count, runs, width, link]()
+                _sample(op, trial, t.end - t.begin, runs, count, volume)
+            else:
+                lanes[1].prepare()
+                var results = List[Interval](length=2, fill=Interval(0, 0))
+                var dest = results.unsafe_ptr()
+                var streams = lanes.unsafe_ptr()
+
+                def submit(worker: Int) {imm}:
+                    # SAFETY: disjoint queues and result slots. The join
+                    # completes before either pointer may be invalidated.
+                    try:
+                        ref device = streams.unsafe_offset(worker)[]
+                        dest.unsafe_offset(worker)[] = device.measure[
+                            op, count, runs, width, link
+                        ]()
+                    except:
+                        pass
+
+                parallelize(submit, 2, 2)
+                var u = results[0]
+                var v = results[1]
+                if u.end == 0 or v.end == 0:
+                    raise Error(t"failed paired operation {op}")
+                var elapsed = max(u.end, v.end) - min(u.begin, v.begin)
+                var overlap = max(
+                    0.0, min(u.end, v.end) - max(u.begin, v.begin)
                 )
-                ctx.synchronize()
-                if first != UInt32(expected):
-                    raise Error(t"unexpected {op} result {first}")
-    _ = a^
-    _ = c^
-    _ = p^
-    _ = q^
+                if trial:
+                    print(
+                        args[1],
+                        op,
+                        trial,
+                        elapsed / Float64(runs),
+                        Float64(2 * runs * count) / elapsed / 1e9,
+                        Float64(2 * runs * volume) / elapsed / 1e9,
+                        (u.end - u.begin) / Float64(runs),
+                        (v.end - v.begin) / Float64(runs),
+                        overlap / elapsed,
+                    )
+                lanes[1].check[op, runs, count]()
+            lanes[0].check[op, runs, count]()
