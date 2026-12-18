@@ -157,7 +157,7 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
         var base = reader.pos
         var before = perf_counter()
         try:
-            reader.fill(file, frames, capacity, opt.scan)
+            reader.fill(file, frames, capacity, opt.scan, opt.workers)
         except e:
             err = String(e)
         var split = perf_counter()

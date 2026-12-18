@@ -148,16 +148,32 @@ struct Table[M: Metrics](Movable):
     def close(
         mut self, ts: Int64, mut file: FileHandle
     ) raises -> Tuple[Int, Int]:
-        var num = 0
+        var packets = 0
         var rows = 0
-        for k in range(len(self.shards)):
+        var shards = self.shards.unsafe_ptr()
+        var count = len(self.shards)
+        var workers = self.workers
+        # Parallel formatting in bounded waves. Output stays single-writer.
+        var offset = 0
+        var remaining = 0
+        for k in range(count):
             ref shard = self.shards[k]
-            shard.scan(ts)
-            num += shard.packets
+            packets += shard.packets
             rows += shard.rows + len(shard.live)
-            for j in range(len(shard.live)):
-                shard.output.emit(shard.buf, shard.live[j], SHUTDOWN)
-                if shard.buf.byte_length() >= 1048576:
-                    shard.flush(file)
-            shard.flush(file)
-        return num, rows
+            remaining = max(remaining, len(shard.live))
+
+        def export_wave(k: Int) {imm}:
+            # SAFETY: each task owns one distinct, stable shard.
+            ref shard = shards.unsafe_offset(k)[]
+            var stop = min(offset + 512, len(shard.live))
+            for j in range(offset, stop):
+                ref flow = shard.live[j]
+                var cause = flow.session.expired(ts, shard.policy)
+                shard.output.emit(shard.buf, flow, cause if cause else SHUTDOWN)
+
+        while offset < remaining:
+            parallelize(export_wave, count, workers)
+            for k in range(count):
+                shards.unsafe_offset(k)[].flush(file)
+            offset += 512
+        return packets, rows

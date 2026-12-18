@@ -1,6 +1,7 @@
 """Frame a bounded window without copying payloads or retaining file offsets."""
 
 from std.bit import byte_swap
+from max.algorithm import parallelize
 from mapping import Mapping
 
 comptime MAX_SNAP = 262144
@@ -64,7 +65,67 @@ struct Interface(TrivialRegisterPassable):
         return Int64(sec) * 1_000_000 + Int64(frac)
 
 
+struct Segment(Movable):
+    """Speculative classic-pcap index for an independent byte range."""
+
+    var frames: List[Frame]
+    var start: Int
+    var end: Int
+    var latest: Int64
+
+    def __init__(out self):
+        self.frames = []
+        self.start = 0
+        self.end = 0
+        self.latest = -9223372036854775807
+
+    def scan(
+        mut self,
+        data: ImmPointer[UInt8, _],
+        size: Int,
+        begin: Int,
+        stop: Int,
+        limit: UInt32,
+        budget: Int,
+    ):
+        self.frames.clear()
+        self.latest = -9223372036854775807
+        var pos = begin
+        # A candidate need not be unique. Only the exact end of the
+        # preceding validated segment can certify a starting offset.
+        if pos:
+            while pos < stop and pos + 16 <= size:
+                var cap = word(data, pos + 8, False)
+                if (
+                    cap
+                    and cap <= MAX_SNAP
+                    and word(data, pos + 12, False) >= cap
+                    and word(data, pos + 4, False) < 1_000_000
+                ):
+                    var nxt = pos + 16 + Int(cap)
+                    if nxt == size or (
+                        nxt + 16 <= size
+                        and word(data, nxt + 8, False) <= MAX_SNAP
+                        and word(data, nxt + 4, False) < 1_000_000
+                    ):
+                        break
+                pos += 1
+        self.start = pos
+        while pos < stop and pos + 16 <= size and len(self.frames) < budget:
+            var cap = word(data, pos + 8, False)
+            var frac = word(data, pos + 4, False)
+            var nxt = pos + 16 + Int(cap)
+            if cap > MAX_SNAP or frac >= 1_000_000 or nxt > size:
+                break
+            var ts = Int64(word(data, pos, False)) * 1_000_000 + Int64(frac)
+            self.latest = max(self.latest, ts)
+            self.frames.append(Frame(ts, UInt32(pos + 16), min(limit, cap)))
+            pos = nxt
+        self.end = pos
+
+
 struct Reader(Movable):
+    var scratch: List[Segment]
     var pos: Int
     var ng: Bool
     var big: Bool
@@ -98,6 +159,7 @@ struct Reader(Movable):
             raise Error("Short capture header")
         self.pos = 0 if self.ng else 24
         self.limit = 0 if self.ng else snap(word(p, 16, self.big))
+        self.scratch = []
         self.interfaces = []
         self.ticks = []
         self.next_scan = -9223372036854775807
@@ -189,12 +251,76 @@ struct Reader(Movable):
             )
         return None
 
+    def _index(
+        mut self,
+        data: ImmPointer[UInt8, _],
+        remaining: Int,
+        mut frames: List[Frame],
+        capacity: Int,
+        interval: Int64,
+        workers: Int,
+    ) -> Bool:
+        # Parallelize the dependent length walk. A 64-record sample only
+        # sizes work units. It is never trusted for offsets or timestamps.
+        var span = 0
+        for _ in range(64):
+            if span + 16 > remaining:
+                return False
+            span += 16 + Int(word(data, span + 8, False))
+        span = min(min(MAX_WINDOW, remaining), capacity * span // 64)
+        var count = min(workers * 3, min(span // 65536, capacity // 1024))
+        if count < 2:
+            return False
+        while len(self.scratch) < count:
+            self.scratch.append(Segment())
+        var parts = self.scratch.unsafe_ptr()
+        var limit = self.limit
+        var budget = 4 * capacity // count
+
+        def build(i: Int) {imm}:
+            # SAFETY: the segment array cannot grow during parallelize.
+            # Worker i writes only segment i. All reads are file-bounded.
+            parts.unsafe_offset(i)[].scan(
+                data,
+                remaining,
+                i * span // count,
+                (i + 1) * span // count,
+                limit,
+                budget,
+            )
+
+        parallelize(build, count, min(count, workers))
+        var consumed = 0
+        for i in range(count):
+            ref seg = self.scratch[i]
+            if seg.start != consumed or not len(seg.frames):
+                break
+            var n = min(len(seg.frames), capacity - len(frames))
+            if seg.latest >= self.next_scan:
+                for j in range(n):
+                    var ts = seg.frames[j].ts
+                    if ts >= self.next_scan:
+                        self.ticks.append(Tick(len(frames) + j, ts))
+                        self.next_scan = ts + interval
+            frames.extend(Span(seg.frames)[:n])
+            consumed = seg.end
+            if len(frames) == capacity:
+                if n < len(seg.frames):
+                    consumed = Int(seg.frames[n].offset) - 16
+                break
+        if not consumed:
+            return False
+        self.pos += consumed
+        self.last = frames[len(frames) - 1].ts
+        return True
+
     def fill(
         mut self,
         file: Mapping,
         mut frames: List[Frame],
         capacity: Int,
         interval: Int64,
+        workers: Int,
     ) raises:
         frames.clear()
         self.ticks.clear()
@@ -203,6 +329,17 @@ struct Reader(Movable):
         # SAFETY: fill is entered only when pos < size. Each iteration
         # checks the remaining bytes before reading the record header.
         var data = file.data().unsafe_offset(base)
+        if (
+            workers > 1
+            and capacity >= 2048
+            and size - base >= 131072
+            and not (self.ng or self.nano or self.big)
+            and self.header == 16
+        ):
+            if self._index(
+                data, size - base, frames, capacity, interval, workers
+            ):
+                return
         while self.pos < size and len(frames) < capacity:
             var start = self.pos - base
             if start >= MAX_WINDOW:
