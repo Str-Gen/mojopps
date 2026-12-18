@@ -328,6 +328,15 @@ def resident[
                 opt.workers,
             )
             dense = host_count == 0
+            if (
+                not report.records
+                and host_count >= 1024
+                and opt.io == "auto"
+                and reader.pos < file.size
+            ):
+                # The host can skip payload pages when gathering sparse
+                # headers. Reuse this descriptor and the current position.
+                file.use_mapping()
             report.staged += host_count
             report.records += len(frames)
             report.largest_batch = max(report.largest_batch, len(frames))

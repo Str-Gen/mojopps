@@ -165,6 +165,27 @@ def budgets(exe, folder):
     print("4 GPU workspace comparisons passed")
 
 
+def sparse(exe, folder):
+    """Keep record offsets valid when auto switches to mapped header reads."""
+    fixture = folder / "sparse.pcap"
+    frames = [frame(900 + i, proto=17, payload=bytes(1400)) for i in range(7)]
+    with fixture.open("wb") as out:
+        out.write(HEADER)
+        for i in range(18000):
+            out.write(record(i, frames[i % len(frames)]))
+    cmd = [exe, "--stats", "-f", "basic", "--threads", "4", "--window-mib", "4"]
+    expected = run([*cmd, "--backend", "cpu", fixture])
+    for mode in ("auto", "pread"):
+        actual = run([*cmd, "--backend", "gpu", "--io", mode, fixture])
+        selected = "mmap" if mode == "auto" else mode
+        gathered = 0 if "transfer shared " in actual.stderr else 18000
+        assert f"io {selected} " in actual.stderr, actual.stderr
+        assert f"host_decoded {gathered}" in actual.stderr, actual.stderr
+        assert "gpu_packets 18000 " in actual.stderr, actual.stderr
+        compare(expected.stdout, actual.stdout, ("sparse", mode))
+    print("2 sparse header comparisons passed")
+
+
 def check(args, folder):
     data = classic()
     cases = [
@@ -215,6 +236,7 @@ def check(args, folder):
         partitions(args.exe, folder)
         framing(args.exe, folder)
         budgets(args.exe, folder)
+        sparse(args.exe, folder)
 
 
 if __name__ == "__main__":

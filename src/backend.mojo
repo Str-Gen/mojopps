@@ -182,7 +182,11 @@ struct GPU(Decoder):
         var raw_size = Int(last.offset) + Int(last.length)
         # When payload bytes dominate, have host workers gather just the
         # 64-byte metadata. Keep raw decode on device for short frames.
-        if raw_size > 3 * n * size_of[Packet]() and workers > 1:
+        if (
+            raw_size > 5 * n * size_of[Packet]()
+            and workers > 1
+            and file.transfer_kind() != "shared"
+        ):
             # SAFETY: CPU.run initializes the whole prefix in disjoint tiles
             # and Packet has no owning fields. Keep it alive through sync.
             staging.resize(unsafe_uninit_length=n)
