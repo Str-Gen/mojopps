@@ -2,10 +2,11 @@
 
 from parquet import Output, RowBuffer
 from std.hash import Hasher
-from std.sys import size_of
+from std.sys import size_of, simd_width_of
+from std.sys.intrinsics import prefetch
 from std.bit import next_power_of_two
 from std.math import ceildiv
-from max.algorithm import parallelize
+from schedule import distribute
 from packet import Packet
 from history import History
 from features import Detailed
@@ -229,7 +230,7 @@ struct Table[M: Metrics](Movable):
                     var s = (Int(h) * count) >> 32
                     row.unsafe_offset(s)[].append((UInt64(h) << 32) | UInt64(i))
 
-        parallelize(partition, workers, workers)
+        distribute(partition, workers, workers)
         var shards = self.shards.unsafe_ptr()
 
         # SAFETY: worker s alone touches shard s. Reading producer rows
@@ -240,7 +241,18 @@ struct Table[M: Metrics](Movable):
             for w in range(workers):
                 ref route = ptr.unsafe_offset(w * count + s)[]
                 shard.packets += len(route)
-                for item in route:
+                # Bring future, noncontiguous packet headers into cache.
+                # Prefetch a vector-width of route indices ahead.
+                comptime look = simd_width_of[DType.uint32]()
+                for j in range(len(route)):
+                    if j + look < len(route):
+                        var nxt = Int(UInt32(route[j + look]))
+                        prefetch(
+                            packets.unsafe_ptr()
+                            .unsafe_offset(nxt)
+                            .unsafe_bitcast[UInt8]()
+                        )
+                    var item = route[j]
                     var i = Int(UInt32(item))
                     while t < len(ticks) and ticks[t].index <= i:
                         shard.scan(ticks[t].ts)
@@ -256,7 +268,7 @@ struct Table[M: Metrics](Movable):
                 shard.scan(ticks[t].ts)
                 t += 1
 
-        parallelize(consume, count, workers)
+        distribute(consume, count, workers)
 
     def flush(mut self, mut file: Output) raises:
         for k in range(len(self.shards)):
@@ -306,7 +318,7 @@ struct Table[M: Metrics](Movable):
                 shard.emit(j, cause if cause else SHUTDOWN)
 
         while offset < remaining:
-            parallelize(export_wave, count, workers)
+            distribute(export_wave, count, workers)
             for k in range(count):
                 shards.unsafe_offset(k)[].flush(file)
             offset += wave

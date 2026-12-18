@@ -5,7 +5,7 @@ transposed columns and the per-page metadata required by the footer.
 """
 
 from std.sys import size_of
-from max.algorithm import parallelize
+from schedule import distribute
 from compact_protocol import CompactLimits, CompactType, CompactWriter
 from mojo_snappy import compress_into, max_compressed_length
 from pyroquet.format.codes import CompressionCodec
@@ -220,7 +220,7 @@ struct Output(Movable):
             ref col = cols.unsafe_offset(i)[]
             col.encode()
 
-        parallelize(
+        distribute(
             encode, len(self.columns), min(self.workers, len(self.columns))
         )
         for i in range(len(self.columns)):

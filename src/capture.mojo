@@ -1,7 +1,7 @@
 """Frame a bounded window without copying payloads or retaining file offsets."""
 
 from std.bit import byte_swap
-from max.algorithm import parallelize
+from schedule import distribute
 from flywheel import FileWindows
 
 comptime MAX_SNAP = 262144
@@ -295,7 +295,7 @@ struct Reader(Movable):
         var budget = 4 * capacity // count
 
         def build(i: Int) {imm}:
-            # SAFETY: the segment array cannot grow during parallelize.
+            # SAFETY: the segment array cannot grow during dispatch.
             # Worker i writes only segment i. All reads are file-bounded.
             parts.unsafe_offset(i)[].scan(
                 data,
@@ -306,7 +306,7 @@ struct Reader(Movable):
                 budget,
             )
 
-        parallelize(build, count, min(count, workers))
+        distribute(build, count, min(count, workers))
         var consumed = 0
         for i in range(count):
             ref seg = self.scratch[i]

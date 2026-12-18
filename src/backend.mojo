@@ -2,7 +2,7 @@
 
 from std.math import ceildiv
 from std.sys import size_of, simd_width_of, has_accelerator, get_defined_bool
-from max.algorithm import parallelize
+from schedule import distribute
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceContext, DeviceBuffer, default_accelerator
 from capture import Frame
@@ -58,7 +58,7 @@ struct CPU(Decoder):
                     decode[inspect](data, frames[i])
                 )
 
-        parallelize(work, ceildiv(n, tile), min(workers, ceildiv(n, tile)))
+        distribute(work, ceildiv(n, tile), min(workers, ceildiv(n, tile)))
 
 
 def decode_kernel[
