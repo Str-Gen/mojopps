@@ -1,0 +1,118 @@
+# Measuring offline extraction
+
+For one small capture, start with the CPU. The 5090 won the larger tests,
+especially when the same context served multiple inputs. Payload size, key
+count, output volume and physical I/O all affect the result.
+
+## Local results
+
+Measured 2026-12-18 on a Ryzen 9 5950X with 16 host workers and an RTX 5090
+on PCIe 4.0 ×16. Linux x86-64, Btrfs, driver 620.85.02, Mojo 1.3.0 and
+MAX 26.8.0. The comparison used mojopps `419d154` and the bundled RustiFlow
+1.1.0 release build with its default features. [Individual timings](samples.csv)
+are in seconds.
+
+Every value below is a median of five measurements after one warm-up per
+backend. Each measurement starts a fresh process. The harness rotates the
+order, reads the same file and serializes all 203 columns to the null device.
+This measures warm input, parsing, flow updates and formatting. Writing a
+durable output file incurs additional I/O. Wall time includes process and
+device setup. Pipeline time begins after the context is created and ends
+after closing the output. Each column has its own median.
+
+| Workload | Packets | Rows | CPU wall (s) | GPU wall (s) | Rust wall (s) | CPU pipeline (s) | GPU pipeline (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| short | 4,194,304 | 32,768 | 0.1367 | 0.3439 | 0.1827 | 0.1162 | 0.0687 |
+| mix | 4,194,304 | 32,768 | 0.1645 | 0.4040 | 0.2073 | 0.1428 | 0.1170 |
+| p1440 | 4,194,304 | 32,768 | 0.2774 | 0.5291 | 0.5688 | 0.1597 | 0.1521 |
+| many | 4,194,304 | 131,072 | 0.2776 | 0.4141 | 0.2728 | 0.2568 | 0.1268 |
+| huge | 33,554,432 | 262,144 | 1.1344 | 0.7675 | 1.6958 | 1.0472 | 0.4296 |
+| outsize | 117,440,512 | 262,144 | 3.2081 | 1.6519 | 5.8005 | 2.9347 | 1.2262 |
+| huge-parquet | 33,554,432 | 262,144 | 1.1977 | 0.7977 | 1.7133 | 1.1032 | 0.4565 |
+| outsize-none | 117,440,512 | 262,144 | 3.1326 | 1.4633 | — | 2.8511 | 1.0982 |
+| short-six | 25,165,824 | 196,608 | 0.6775 | 0.6279 | — | 0.6501 | 0.3564 |
+
+The default output is CSV. The last three rows measure Snappy Parquet,
+counting exports without serialization, and six independent short captures
+sharing one process. Rust has no equivalent extraction-only or multi-file
+invocation in this harness.
+
+- The 10,569,646,104-byte `outsize` input reached **71.10 Mpps** including
+  startup, **95.77 Mpps** inside the GPU pipeline. Two key partitions shared
+  one packet store. Device kernels indexed 117,254,098 records, decoded all
+  packets and performed every flow update.
+- In `p1440`, host workers gathered the headers and the GPU processed all
+  flow updates. `--require-gpu` checks aggregation. Inspect `host_decoded`
+  and `gpu_indexed` to see where each earlier stage ran.
+- These generated flows are balanced and interleaved. Traffic with heavy
+  keys, irregular timestamps or much higher flow churn can perform
+  differently. When the packet store exceeds the device budget, the
+  streaming path retains flow state on the host.
+
+## Other hosts
+
+Five-run medians in seconds for the same CSV workloads. Each row uses the
+default physical core count. The SLICES machines ran CPU tests only.
+
+| Host | Workers | short CPU | short Rust | huge CPU | huge Rust | outsize CPU | outsize Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Threadripper PRO 9955WX, first | 16 | 0.1037 | 0.1271 | 0.6596 | 1.4997 | 1.8233 | 4.9538 |
+| Threadripper PRO 9955WX, second | 16 | 0.1035 | 0.1269 | 0.6653 | 1.4401 | 1.8588 | 4.6901 |
+| Core Ultra 7 255H | 16 | 0.1991 | 0.1603 | 1.7163 | 1.6162 | — | — |
+| M2 Pro | 12 | 0.1152 | — | — | — | — | — |
+| Orin, 6 cores | 6 | 0.4867 | — | — | — | — | — |
+| Orin, 12 cores | 12 | 0.2377 | — | — | — | — | — |
+
+The M2 Pro used shared mappings. For `short` with integer `basic` features
+it took 0.0826 s on CPU and 0.1584 s on GPU. With the full profile, device
+decode and host Float64 statistics took 0.3339 s. The two Orins also ran
+device aggregation with the [optional test launcher](../tools/jetson).
+
+## Reproduce
+
+Run from the repository root. Generation uses Python's standard library.
+The generator refuses to replace files. Each round visits every key,
+alternates direction and advances TCP sequence numbers. Timestamps advance
+by one microsecond per packet. IPv4 and IPv6, TCP and UDP are equally
+represented. Checksums are zero. The six files take about 22 GB together.
+
+```sh
+pixi run --locked build
+pixi run --locked reference
+python bench/generate.py build/short.pcap --payload 16
+python bench/generate.py build/mix.pcap
+python bench/generate.py build/p1440.pcap --payload 1440
+python bench/generate.py build/many.pcap --flows 131072 --rounds 32 --payload 16
+python bench/generate.py build/huge.pcap --flows 262144 --rounds 128 --payload 16
+python bench/generate.py build/outsize.pcap --flows 262144 --rounds 448 --payload 16
+
+for name in short mix p1440 many huge outsize; do
+    python bench/run.py "build/$name.pcap" --require-gpu --json "build/$name.json"
+done
+python bench/run.py build/huge.pcap --output parquet --require-gpu
+python bench/run.py build/outsize.pcap --backends cpu gpu --output none --require-gpu
+python bench/run.py build/short.pcap --backends cpu gpu --copies 6 --require-gpu
+```
+
+For a CPU-only host, build with `pixi run --locked build-cpu` and use
+`python bench/run.py build/short.pcap --exe build/mojopps-cpu --backends cpu rust`.
+The harness checks Mojo record, decoded packet and row counts. Use the
+[differential suites](../README.md#verification-and-performance) to compare
+field values with RustiFlow. The large synthetic CSV also had a byte-exact
+match after sorting, including the header, on both SLICES CPUs and the local
+CPU, GPU and Rust reference.
+
+```sh
+set -o pipefail
+for backend in cpu gpu; do
+    build/mojopps --backend "$backend" --stats build/outsize.pcap | LC_ALL=C sort | sha256sum
+done
+rf-offline-processing/target/release/rustiflow --threads 16 -f rustiflow --header \
+    --output csv --export-path build/reference.csv pcap build/outsize.pcap
+LC_ALL=C sort build/reference.csv | sha256sum
+# 381011d3ee067353b62f6548de06fd597a9aa9e35abb71842dd902c37d85c364
+```
+
+[Flywheel](../packages/flywheel/README.md#reproduce-the-throughput-test)
+has a separate full-byte read and checksum benchmark for measuring the
+storage and transfer path.
