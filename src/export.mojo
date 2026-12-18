@@ -29,16 +29,9 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
                 self.buf[].value(args[i])
             else:
                 if not self.first:
-                    self.buf[].text.write(",")
+                    self.buf[].data.append(44)
                 self.first = False
-                comptime if Ts[i] == Float64:
-                    var x = rebind[Float64](args[i])
-                    if abs(x) < 9007199254740992.0 and Float64(Int64(x)) == x:
-                        self.buf[].text.write(Int64(x))
-                    else:
-                        self.buf[].text.write(x)
-                else:
-                    self.buf[].text.write(args[i])
+                self.buf[].csv(args[i])
 
     def date(mut self, ts: Int64):
         comptime if Self.typed:
@@ -314,7 +307,7 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
                         )
                     )
                 else:
-                    self.buf[].text.write(
+                    self.buf[].write(
                         src,
                         ":",
                         p.sport,
@@ -400,4 +393,4 @@ struct Projection(TrivialRegisterPassable):
                 case _:
                     row.icmp(s.key, m, False)
         comptime if not typed:
-            buf.text.write("\n")
+            buf.data.append(10)

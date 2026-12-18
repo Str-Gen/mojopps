@@ -39,17 +39,49 @@ def append_word[dtype: DType, //](mut data: List[UInt8], value: Scalar[dtype]):
     ]().unsafe_store[alignment=1](value)
 
 
-struct RowBuffer(Copyable):
+struct RowBuffer(Copyable, Writer):
     """A worker owns the buffer until its rows are handed to the writer."""
 
-    var text: String
     var data: List[UInt8]
     var describe: Bool
 
     def __init__(out self, capacity: Int = 0, describe: Bool = False):
-        self.text = String(capacity_bytes=capacity)
-        self.data = []
+        self.data = List[UInt8](capacity=capacity)
         self.describe = describe
+
+    def write_string(mut self, string: StringSpan):
+        self.data.extend(string.as_bytes())
+
+    def write[*Ts: Writable](mut self, *args: *Ts):
+        # The standard shortest-roundtrip float formatter emits decimal
+        # digits as individual bytes. Bypass per-digit string conversion.
+        comptime for i in range(len(Ts)):
+            comptime if Ts[i] == UInt8:
+                self.integer(Int64(rebind[UInt8](args[i])))
+            else:
+                args[i].write_to(self)
+
+    def integer(mut self, x: Int64):
+        # Flags, counts and zero-valued statistics dominate ordinary rows.
+        if UInt64(x) < 10:
+            self.data.append(UInt8(x) + 48)
+        elif UInt64(x) < 100:
+            self.data.append(UInt8(x) // 10 + 48)
+            self.data.append(UInt8(x) % 10 + 48)
+        else:
+            x.write_to(self)
+
+    def csv[T: Writable, //](mut self, value: T):
+        comptime if T == Float64:
+            var x = rebind[Float64](value)
+            if abs(x) < 9007199254740992.0 and Float64(Int64(x)) == x:
+                self.integer(Int64(x))
+            else:
+                x.write_to(self)
+        elif conforms_to(T, Intable) and T != UInt64:
+            self.integer(Int64(Int(value)))
+        else:
+            value.write_to(self)
 
     def fixed[dtype: DType, //](mut self, kind: UInt8, value: Scalar[dtype]):
         if self.describe:
@@ -77,7 +109,6 @@ struct RowBuffer(Copyable):
             comptime assert False, "Unknown Parquet field type"
 
     def clear(mut self):
-        self.text.resize(0)
         self.data.clear()
 
 
@@ -221,8 +252,8 @@ struct Output(Movable):
 
     def write(mut self, buf: RowBuffer) raises:
         if not len(self.columns):
-            if buf.text.byte_length():
-                self.file.write_all(buf.text.as_bytes())
+            if len(buf.data):
+                self.file.write_all(Span(buf.data))
             return
         # The same projection emitted the schema and these packed rows.
         # Transpose into bounded column chunks without parsing CSV.

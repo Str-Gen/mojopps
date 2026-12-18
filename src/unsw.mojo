@@ -356,16 +356,16 @@ def write_connections(
                 break
             counts += row.indicators(rows[order[j]])
             j = successor[j]
+        buf.data.extend(Span(row.prefix.data))
         if len(file.columns):
-            buf.data.extend(Span(row.prefix.data))
             comptime for k in range(7):
                 buf.value(counts[k])
         else:
-            buf.text.write(row.prefix.text)
             comptime for k in range(7):
-                buf.text.write(",", counts[k])
-            buf.text.write("\n")
-        if buf.text.byte_length() + len(buf.data) >= (1 << 20):
+                buf.data.append(44)
+                buf.csv(counts[k])
+            buf.data.append(10)
+        if len(buf.data) >= (1 << 20):
             file.write(buf)
             buf.clear()
     file.write(buf)
