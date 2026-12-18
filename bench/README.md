@@ -253,6 +253,9 @@ resident aggregation rates. They do not measure capture ingestion.
 
 ### Persistent GPU state
 
+See the [matched 4.29 billion record runs](results/streaming.md) for
+correctness checks, counter readings and scaling at fixed worker counts.
+
 ```sh
 python bench/run.py capture.pcap --backends gpu --require-gpu --runs 5 \
     --gpu-memory-mib 6200 --gpu-stream-keys 1000000 --gpu-tile-mib 256 \
