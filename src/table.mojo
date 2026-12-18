@@ -160,7 +160,7 @@ struct Shard[M: Metrics](Movable):
             self.rows += 1
 
     def flush(mut self, mut file: Output) raises:
-        if len(self.buf.data):
+        if self.buf.byte_count():
             file.write(self.buf)
             self.buf.clear()
 

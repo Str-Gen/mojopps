@@ -358,6 +358,7 @@ def write_connections(
             j = successor[j]
         buf.data.extend(Span(row.prefix.data))
         if len(file.columns):
+            buf.numbers.extend(Span(row.prefix.numbers))
             comptime for k in range(7):
                 buf.value(counts[k])
         else:
@@ -365,7 +366,7 @@ def write_connections(
                 buf.data.append(44)
                 buf.csv(counts[k])
             buf.data.append(10)
-        if len(buf.data) >= (1 << 20):
+        if buf.byte_count() >= (1 << 20):
             file.write(buf)
             buf.clear()
     file.write(buf)

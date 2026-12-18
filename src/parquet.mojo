@@ -1,10 +1,12 @@
 """Streaming, required Parquet columns using Pyroquet's flat page writer.
 
-The projection emits packed rows in parallel. Keep only a row group of
-transposed columns and the per-page metadata required by the footer.
+Project strings and numeric values separately. Transpose at most one row
+group at a time, keeping only the page metadata needed for the footer.
 """
 
-from std.sys import size_of
+from std.sys import size_of, simd_width_of
+from std.math import ceildiv
+from std.memory import bitcast
 from schedule import distribute
 from compact_protocol import CompactLimits, CompactType, CompactWriter
 from mojo_snappy import compress_into, max_compressed_length
@@ -43,11 +45,13 @@ struct RowBuffer(Copyable, Writer):
     """A worker owns the buffer until its rows are handed to the writer."""
 
     var data: List[UInt8]
+    var numbers: List[UInt64]
     var describe: Bool
 
     def __init__(out self, capacity: Int = 0, describe: Bool = False):
         self.data = List[UInt8](capacity=capacity)
         self.describe = describe
+        self.numbers = []
 
     def write_string(mut self, string: StringSpan):
         self.data.extend(string.as_bytes())
@@ -87,7 +91,7 @@ struct RowBuffer(Copyable, Writer):
         if self.describe:
             self.data.append(kind)
         else:
-            append_word(self.data, value)
+            self.numbers.append(bitcast[.uint64](value))
 
     def string(mut self, bytes: ImmSpan[UInt8, _]):
         if self.describe:
@@ -110,6 +114,10 @@ struct RowBuffer(Copyable, Writer):
 
     def clear(mut self):
         self.data.clear()
+        self.numbers.clear()
+
+    def byte_count(self) -> Int:
+        return len(self.data) + len(self.numbers) * 8
 
 
 struct Column(Movable):
@@ -130,7 +138,8 @@ struct Column(Movable):
         # The parallel body cannot raise. Only the owning worker writes size.
         try:
             var capacity = max_compressed_length(len(self.data))
-            self.encoded.resize(capacity, fill=0)
+            self.encoded.resize(unsafe_uninit_length=capacity)
+            # Only the initialized prefix returned by Snappy is written.
             self.size = compress_into(self.data[:], self.encoded[:])
         except:
             self.size = -1
@@ -174,6 +183,9 @@ struct Column(Movable):
 struct Output(Movable):
     var file: FileHandle
     var columns: List[Column]
+    var strings: List[Int]
+    var numeric: List[Int]
+    var matrix: List[UInt64]
     var chunks: List[_WrittenGroup]
     var offset: Int
     var total: Int
@@ -190,6 +202,9 @@ struct Output(Movable):
         workers: Int,
     ) raises:
         self.columns = []
+        self.strings = []
+        self.matrix = []
+        self.numeric = []
         self.chunks = []
         self.offset = 4
         self.total = 0
@@ -202,6 +217,13 @@ struct Output(Movable):
                 raise Error("Parquet field count disagrees with schema")
             for i in range(len(layout)):
                 self.columns.append(Column(String(fields[i]), layout[i]))
+                if layout[i] == UTF8:
+                    self.strings.append(i)
+                else:
+                    self.numeric.append(i)
+            if not len(self.numeric):
+                raise Error("Expected numeric flow columns")
+            self.matrix = List[UInt64](capacity=GROUP_ROWS * len(self.numeric))
         self.file = open(path, "w")
         if len(layout):
             self.file.write_all("PAR1".as_bytes())
@@ -213,10 +235,47 @@ struct Output(Movable):
         if not self.count:
             return
         var cols = self.columns.unsafe_ptr()
+        var matrix = self.matrix.unsafe_ptr()
+        var n = self.count
+        var width = len(self.numeric)
+
+        var numeric = self.numeric.unsafe_ptr()
+        comptime tile = 2 * simd_width_of[DType.uint64]()
+
+        # SAFETY: every numeric column appears once. Its disjoint byte
+        # storage is stable through the join. The matrix has n full rows.
+        def copy_tile[lanes: Int](base: Int) {imm}:
+            comptime Target = MutPointer[UInt64, MutUntrackedOrigin]
+
+            def target(j: Int) {imm} -> Target:
+                var index = numeric.unsafe_offset(base + j)[]
+                ref col = cols.unsafe_offset(index)[]
+                col.data.resize(unsafe_uninit_length=n * 8)
+                return (
+                    col.data.unsafe_ptr()
+                    .unsafe_bitcast[UInt64]()
+                    .unsafe_origin_cast[MutUntrackedOrigin]()
+                )
+
+            var targets = Array[Target, lanes](fill_with=target)
+            for r in range(n):
+                comptime for j in range(lanes):
+                    targets[j].unsafe_store[alignment=1](
+                        r, matrix.unsafe_offset(r * width + base + j)[]
+                    )
+
+        def transpose(i: Int) {imm}:
+            var base = i * tile
+            if base + tile <= width:
+                copy_tile[tile](base)
+            else:
+                for j in range(base, width):
+                    copy_tile[1](j)
+
+        var tasks = ceildiv(width, tile)
+        distribute(transpose, tasks, min(tasks, self.workers))
 
         def encode(i: Int) {imm}:
-            # SAFETY: the columns are stable, each task has a private
-            # output buffer, and the writer runs only after they join.
             ref col = cols.unsafe_offset(i)[]
             col.encode()
 
@@ -246,6 +305,7 @@ struct Output(Movable):
             )
             self.offset += size
             column.data.clear()
+        self.matrix.clear()
         self.total += self.count
         self.groups += 1
         self.count = 0
@@ -255,19 +315,26 @@ struct Output(Movable):
             if len(buf.data):
                 self.file.write_all(Span(buf.data))
             return
-        # The same projection emitted the schema and these packed rows.
-        # Transpose into bounded column chunks without parsing CSV.
+        # Variable-length strings are already length-prefixed. The fixed
+        # fields form a dense matrix transposed by the compression workers.
         var pos = 0
-        var n = len(buf.data)
-        while pos < n:
-            for i in range(len(self.columns)):
-                ref col = self.columns[i]
-                if pos + 4 > n:
-                    raise Error("Incomplete packed record")
-                # SAFETY: at least four bytes remain. Read the next eight
-                # only after validating the type and the remaining length.
-                var src = buf.data.unsafe_ptr().unsafe_offset(pos)
-                if col.kind == UTF8:
+        var width = len(self.numeric)
+        var values = len(buf.numbers)
+        if values % width:
+            raise Error("Incomplete numeric row")
+        var rows = values // width
+        var start = 0
+        while start < rows:
+            var chunk = min(rows - start, GROUP_ROWS - self.count)
+            self.matrix.extend(
+                Span(buf.numbers)[start * width : (start + chunk) * width]
+            )
+            for _ in range(chunk):
+                for i in self.strings:
+                    if pos + 4 > len(buf.data):
+                        raise Error("Incomplete packed record")
+                    # SAFETY: the four-byte string length is in bounds.
+                    var src = buf.data.unsafe_ptr().unsafe_offset(pos)
                     var length = (
                         Int(
                             src.unsafe_bitcast[UInt32]().unsafe_load[
@@ -276,21 +343,18 @@ struct Output(Movable):
                         )
                         + 4
                     )
-                    if pos + length > n:
+                    if pos + length > len(buf.data):
                         raise Error("Incomplete string")
-                    col.data.extend(Span(buf.data)[pos : pos + length])
-                    pos += length
-                else:
-                    if pos + 8 > n:
-                        raise Error("Incomplete numeric column")
-                    append_word(
-                        col.data,
-                        src.unsafe_bitcast[UInt64]().unsafe_load[alignment=1](),
+                    self.columns[i].data.extend(
+                        Span(buf.data)[pos : pos + length]
                     )
-                    pos += 8
-            self.count += 1
+                    pos += length
+            start += chunk
+            self.count += chunk
             if self.count == GROUP_ROWS:
                 self.flush_group()
+        if pos != len(buf.data):
+            raise Error("Extra string data")
 
     def footer(self) raises -> List[UInt8]:
         var writer = CompactWriter(CompactLimits(max_bytes=Int(UInt32.max)))
