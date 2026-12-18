@@ -145,7 +145,10 @@ If the first batch has at least 1,024 records averaging over 320 bytes,
 the resident path with multiple host workers can switch to a mapping and
 transfer only packet metadata. Each later batch can still use device decode.
 Explicit I/O choices always keep the selected transport.
-`--window-mib N` controls the staged window size, default 8 MiB. Explicit
+`--window-mib N` controls the staged window size, default 8 MiB.
+Large positioned reads use up to `--threads` workers, including the
+fallback when the kernel denies io_uring. Use one worker for serial reads
+on a shared filesystem. Explicit
 `mmap`, `pread`, `uring` and `direct` modes are available. Direct mode
 requests Linux `O_DIRECT` and requires filesystem support. The discrete
 path stages through registered host pages where available and transfers

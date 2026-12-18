@@ -449,6 +449,7 @@ def open_capture[
         method=mode,
         window_bytes=opt.window << 20,
         lookahead=MAX_SNAP + 24,
+        readers=opt.workers,
     )
     comptime if D == GPU:
         file.attach(rebind[GPU](decoder).ctx)
