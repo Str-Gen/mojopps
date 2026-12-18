@@ -220,3 +220,33 @@ number of packets and their sum matches the decoded count. It rejects a
 correct result with one inactive device, even when all keys happen to
 belong to one owner. JSON samples include per-child user and system time,
 CPU utilization as a percentage of one logical CPU and peak RSS in bytes.
+
+## Aggregating resident packets
+
+To isolate grouping and reduction, preload and decode a synthetic input once.
+On a pair the probe stably partitions the input by key before timing.
+The complete initial packet store must fit on device zero. With the
+117,440,512-record workload above:
+
+```sh
+pixi run --locked mojo build -I src -I deps/pyroquet/src \
+  -I deps/mojo-snappy/src -I packages/flywheel/src \
+  bench/resident.mojo -o build/resident
+build/resident build/outsize.pcap 117440512 262144 16 1 9 captured rustiflow none
+build/resident build/outsize.pcap 117440512 262144 64 2 9 captured rustiflow csv
+```
+
+Arguments are capture path, expected records, expected rows, host workers,
+device count, measured repetitions, length policy, feature set (`basic`
+or `rustiflow`) and output (`none` or `csv`). Use valid captures only.
+The probe checks decoding on device, exact counts, zero spill and work on
+each selected GPU. Check content separately with the differential suites.
+One warm-up precedes the printed trials. `--profile` adds diagnostic fences.
+
+Every trial runs the production hash table, ordering, flow reducer, scan
+and interval scratch allocation, synchronization and export count readback.
+Counts-only mode avoids writing result rows. CSV includes device result
+materialization, readback and formatting to an already open null sink.
+Both exclude process and device startup, reading, decoding, the initial
+distinct-key sketch, owner routing and file open/close. Report these as
+resident aggregation rates. They do not measure capture ingestion.
