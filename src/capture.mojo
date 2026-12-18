@@ -2,7 +2,7 @@
 
 from std.bit import byte_swap
 from max.algorithm import parallelize
-from mapping import Mapping
+from flywheel import FileWindows
 
 comptime MAX_SNAP = 262144
 comptime MAX_WINDOW = 128 * 1024 * 1024
@@ -144,8 +144,11 @@ struct Reader(Movable):
     var last: Int64
     var truncated: Bool
 
-    def __init__(out self, file: Mapping) raises:
-        var p = file.data()
+    def __init__(out self, mut file: FileWindows) raises:
+        if file.size < 12:
+            raise Error("Incomplete capture header")
+        file.select(0, minimum=min(file.size, 28))
+        var p = file.view(0).unsafe_ptr()
         var magic = word(p, 0)
         self.ng = magic == SECTION
         self.nano = magic == 0xA1B23C4D or magic == 0x4D3CB2A1
@@ -201,6 +204,13 @@ struct Reader(Movable):
                 iface.seconds = word[.int64](p, j, self.big)
             j += (size + 3) & ~3
         self.interfaces.append(iface)
+
+    def _block_size(self, p: ImmPointer[UInt8, _]) -> Int:
+        # A new section can switch endianness at any window boundary.
+        var big = (word(p, 8) == 0x1A2B3C4D) if word(
+            p, 0
+        ) == SECTION else self.big
+        return Int(word(p, 4, big))
 
     def _block(
         mut self, p: ImmPointer[UInt8, _], start: Int, remaining: Int
@@ -261,6 +271,7 @@ struct Reader(Movable):
         mut self,
         data: ImmPointer[UInt8, _],
         remaining: Int,
+        window: Int,
         mut frames: List[Frame],
         capacity: Int,
         interval: Int64,
@@ -273,7 +284,7 @@ struct Reader(Movable):
             if span + 16 > remaining:
                 return False
             span += 16 + Int(word(data, span + 8, False))
-        span = min(min(MAX_WINDOW, remaining), capacity * span // 56)
+        span = min(min(MAX_WINDOW, window), capacity * span // 56)
         var count = min(workers * 3, min(span // 65536, capacity // 1024))
         if count < 2:
             return False
@@ -322,7 +333,7 @@ struct Reader(Movable):
 
     def fill(
         mut self,
-        file: Mapping,
+        mut file: FileWindows,
         mut frames: List[Frame],
         capacity: Int,
         interval: Int64,
@@ -334,26 +345,47 @@ struct Reader(Movable):
         var size = file.size
         # SAFETY: fill is entered only when pos < size. Each iteration
         # checks the remaining bytes before reading the record header.
-        var data = file.data().unsafe_offset(base)
+        file.select(base, minimum=min(size - base, 12))
+        if self.ng and size - base >= 12:
+            var required = self._block_size(file.view(base).unsafe_ptr())
+            if required <= size - base and required > len(file.view(base)):
+                file.select(base, minimum=required)
+        var raw = file.view(base)
+        var data = raw.unsafe_ptr()
+        var end = base + len(raw)
         if (
             workers > 1
             and capacity >= 2048
-            and size - base >= 131072
+            and file.limit - base >= 131072
             and not (self.ng or self.nano or self.big)
             and self.header == 16
         ):
             if self._index(
-                data, size - base, frames, capacity, interval, workers
+                data,
+                len(raw),
+                file.limit - base,
+                frames,
+                capacity,
+                interval,
+                workers,
             ):
                 return
-        while self.pos < size and len(frames) < capacity:
+        while self.pos < file.limit and len(frames) < capacity:
             var start = self.pos - base
             if start >= MAX_WINDOW:
                 break
             var p = data.unsafe_offset(start)
-            var remaining = size - self.pos
+            var remaining = end - self.pos
             var f: Frame
             if self.ng:
+                # Defer a block larger than our lookahead to the next
+                # window. The first block in a window can be mapped alone.
+                if end < size:
+                    if remaining < 12:
+                        break
+                    var block = self._block_size(p)
+                    if remaining < block and block <= size - self.pos:
+                        break
                 var packet = self._block(p, start, remaining)
                 if self.truncated:
                     break

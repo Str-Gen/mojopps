@@ -6,6 +6,7 @@ from max.algorithm import parallelize
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceContext, DeviceBuffer, default_accelerator
 from capture import Frame
+from flywheel import FileWindows
 from packet import Packet, decode
 
 comptime GPU_ENABLED = has_accelerator() and not get_defined_bool["CPU_ONLY"]()
@@ -20,7 +21,8 @@ trait Decoder(Deinitable, Movable):
         inspect: Bool
     ](
         self,
-        data: ImmPointer[UInt8, _],
+        mut file: FileWindows,
+        base: Int,
         frames: List[Frame],
         mut packets: List[Packet],
         workers: Int,
@@ -36,7 +38,8 @@ struct CPU(Decoder):
         inspect: Bool
     ](
         self,
-        data: ImmPointer[UInt8, _],
+        mut file: FileWindows,
+        base: Int,
         frames: List[Frame],
         mut packets: List[Packet],
         workers: Int,
@@ -46,6 +49,7 @@ struct CPU(Decoder):
         comptime tile = 128 * LANES
         var n = len(frames)
         var dst = packets.unsafe_ptr()
+        var data = file.view(base).unsafe_ptr()
 
         def work(t: Int) {imm}:
             for i in range(t * tile, min((t + 1) * tile, n)):
@@ -84,7 +88,8 @@ struct GPU(Decoder):
         inspect: Bool
     ](
         self,
-        data: ImmPointer[UInt8, _],
+        mut file: FileWindows,
+        base: Int,
         frames: List[Frame],
         mut packets: List[Packet],
         workers: Int,
@@ -92,15 +97,16 @@ struct GPU(Decoder):
         var dst = self.ctx.enqueue_create_buffer[DType.uint8](
             len(frames) * size_of[Packet]()
         )
-        self.decode_into[inspect](data, frames, dst)
+        self.decode_into[inspect](file, base, frames, dst)
         self.ctx.enqueue_copy(packets.unsafe_ptr().unsafe_bitcast[UInt8](), dst)
-        self.ctx.synchronize()
+        file.synchronize()
 
     def decode_into[
         inspect: Bool
     ](
         self,
-        data: ImmPointer[UInt8, _],
+        mut file: FileWindows,
+        base: Int,
         frames: List[Frame],
         dst: DeviceBuffer[DType.uint8],
     ) raises:
@@ -108,13 +114,10 @@ struct GPU(Decoder):
         comptime threads = WARP_SIZE * 4
         var n = len(frames)
         var last = frames[n - 1]
-        var raw = self.ctx.enqueue_create_buffer[DType.uint8](
-            Int(last.offset) + Int(last.length)
-        )
+        var raw = file.enqueue(base, Int(last.offset) + Int(last.length))
         var index = self.ctx.enqueue_create_buffer[DType.uint8](
             n * size_of[Frame]()
         )
-        self.ctx.enqueue_copy(raw, data)
         # SAFETY: sizes above match the initialized frame prefix and the
         # reserved packet array. Both remain borrowed through synchronize.
         self.ctx.enqueue_copy(
@@ -131,7 +134,8 @@ struct GPU(Decoder):
 
     def stage(
         self,
-        data: ImmPointer[UInt8, _],
+        mut file: FileWindows,
+        base: Int,
         frames: List[Frame],
         dst: DeviceBuffer[DType.uint8],
         mut staging: List[Packet],
@@ -146,12 +150,12 @@ struct GPU(Decoder):
             # SAFETY: CPU.run initializes the whole prefix in disjoint tiles
             # and Packet has no owning fields. Keep it alive through sync.
             staging.resize(unsafe_uninit_length=n)
-            CPU().run[False](data, frames, staging, workers)
+            CPU().run[False](file, base, frames, staging, workers)
             self.ctx.enqueue_copy(
                 dst, staging.unsafe_ptr().unsafe_bitcast[UInt8]()
             )
             self.ctx.synchronize()
             return n
-        self.decode_into[False](data, frames, dst)
-        self.ctx.synchronize()
+        self.decode_into[False](file, base, frames, dst)
+        file.synchronize()
         return 0

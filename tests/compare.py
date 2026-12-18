@@ -297,7 +297,10 @@ def check(args, folder):
                         ]
                     )
                     if p not in args.extra:
-                        expected_reducer = "cpu" if schema == "unsw-nb15" else backend
+                        needs_host = schema == "unsw-nb15" or (
+                            schema not in ("basic", "cidds") and "gpu_fp64 0 " in actual.stderr
+                        )
+                        expected_reducer = "cpu" if needs_host else backend
                         assert f"reducer {expected_reducer} " in actual.stderr, actual.stderr
                     compare(expected, actual.stdout, (p.name, schema, clean, backend, extra))
                     count += 1
@@ -354,7 +357,8 @@ def check(args, folder):
             )
             for backend in args.backends:
                 actual = run([args.exe, "--stats", "--backend", backend, *flags, fixture])
-                expected_reducer = reducer if backend == "gpu" else "cpu"
+                uses_gpu = backend == "gpu" and "gpu_fp64 0 " not in actual.stderr
+                expected_reducer = reducer if uses_gpu else "cpu"
                 assert f"reducer {expected_reducer} " in actual.stderr, actual.stderr
                 compare(ref_csv.read_text(), actual.stdout, (make.__name__, backend))
                 count += 1

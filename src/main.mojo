@@ -7,8 +7,8 @@ from std.pathlib import Path
 from std.sys import argv, num_physical_cores, stderr, size_of
 from std.time import perf_counter
 from backend import CPU, GPU, Decoder, GPU_ENABLED, GPU_FP64, LANES
-from capture import Reader, Frame, Tick
-from mapping import Mapping
+from capture import Reader, Frame, Tick, MAX_SNAP
+from flywheel import FileWindows
 from packet import Packet
 from schema import BASIC, CIDDS, RUSTIFLOW, UNSW, NAMES, header
 from session import Policy, Metrics, Totals, Flow, SHUTDOWN
@@ -26,6 +26,8 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --export-path PATH             Write output to PATH (overwrites it)
   --no-header                    Suppress column names
   --drop-contaminant-features    Use RustiFlow's clean projection
+  --io auto|mmap|uring|direct|pread      File transport (default auto)
+  --window-mib N                 Staging window size, default 8 MiB
   --threads N                    Host workers (default physical cores)
   --batch N                      Maximum records per window
   --active-timeout S             Default 3600 seconds
@@ -39,6 +41,8 @@ struct Options(Movable):
     var inputs: List[String]
     var path: String
     var backend: String
+    var io: String
+    var window: Int
     var workers: Int
     var batch: Int
     var projection: Projection
@@ -51,6 +55,8 @@ struct Options(Movable):
         self.inputs = []
         self.path = "/dev/stdout"
         self.backend = "cpu"
+        self.io = "auto"
+        self.window = 8
         self.workers = min(256, max(1, num_physical_cores()))
         self.batch = 0
         self.projection = Projection(RUSTIFLOW, False, False, False)
@@ -84,6 +90,12 @@ struct Options(Movable):
                 match arg:
                     case "--backend":
                         self.backend = String(v)
+                    case "--io":
+                        self.io = String(v)
+                    case "--window-mib":
+                        self.window = Int(v)
+                        if self.window < 1 or self.window > 1024:
+                            raise Error("Window size must be 1 to 1024 MiB")
                     case "--threads":
                         self.workers = Int(v)
                     case "--batch":
@@ -184,7 +196,7 @@ def resident[
 ](
     gpu: GPU,
     opt: Options,
-    file: Mapping,
+    mut file: FileWindows,
     mut output: Output,
     mut report: Report,
 ) raises -> Bool:
@@ -201,10 +213,15 @@ def resident[
     var ticks = List[Tick]()
     var frames = List[Frame](capacity=min(limit, opt.batch))
     var staging = List[Packet]()
+    var dense = False
     while reader.pos < file.size:
         var base = reader.pos
         var now = perf_counter()
         try:
+            # For short packets, overlap the next raw transfer with
+            # independent record indexing on the CPU.
+            if dense:
+                file.prefetch(base)
             reader.fill(
                 file, frames, min(opt.batch, limit), opt.scan, opt.workers
             )
@@ -247,13 +264,16 @@ def resident[
                 len(frames) * size_of[Packet](),
             )
             # SAFETY: the window is validated and the copy finishes before refill.
-            report.staged += gpu.stage(
-                file.data().unsafe_offset(base),
+            var host_count = gpu.stage(
+                file,
+                base,
                 frames,
                 dst,
                 staging,
                 opt.workers,
             )
+            dense = host_count == 0
+            report.staged += host_count
             report.records += len(frames)
             report.decode_time += perf_counter() - now
         if reader.truncated:
@@ -284,7 +304,7 @@ def stream[
 ](
     opt: Options,
     decoder: D,
-    file: Mapping,
+    mut file: FileWindows,
     mut output: Output,
     mut report: Report,
 ) raises:
@@ -307,17 +327,11 @@ def stream[
             # SAFETY: offsets are relative to the start of this window.
             if len(packets) < len(frames):
                 packets.resize(unsafe_uninit_length=len(frames))
-            decoder.run[M == Unsw](
-                file.data().unsafe_offset(base), frames, packets, opt.workers
-            )
+            decoder.run[M == Unsw](file, base, frames, packets, opt.workers)
             report.decode_time += perf_counter() - split
             report.records += len(frames)
-            # SAFETY: this span borrows the remainder of the mapping. Only
-            # the application profile reads validated TCP payload ranges.
-            var raw = Span(
-                unsafe_ptr=file.data().unsafe_offset(base),
-                length=file.size - base,
-            )
+            # Only the application profile reads validated TCP payloads.
+            var raw = file.view(base)
             table.batch(packets, len(frames), reader.ticks, Span(frames), raw)
             table.flush(output)
         if err or reader.truncated:
@@ -331,9 +345,29 @@ def stream[
         raise Error(String(err, " near offset ", reader.pos))
 
 
+def open_capture[
+    D: Decoder
+](path: String, opt: Options, decoder: D) raises -> FileWindows:
+    # Avoid a second host copy on CPU. For accelerators Flywheel chooses
+    # the transport when we attach the context.
+    var mode = opt.io.copy()
+    comptime if D == CPU:
+        if mode == "auto":
+            mode = "mmap"
+    var file = FileWindows(
+        path,
+        method=mode,
+        window_bytes=opt.window << 20,
+        lookahead=MAX_SNAP + 24,
+    )
+    comptime if D == GPU:
+        file.attach(rebind[GPU](decoder).ctx)
+    return file^
+
+
 def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
     var start = perf_counter()
-    var file = Mapping(opt.inputs[0])
+    var file = open_capture[D](opt.inputs[0], opt, decoder)
     # Visit a zero flow with the same projection so empty files also
     # carry the complete typed schema. No CSV conversion is involved.
     var layout = RowBuffer(describe=True)
@@ -357,7 +391,7 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
     try:
         for i in range(len(opt.inputs)):
             if i:
-                file = Mapping(opt.inputs[i])
+                file = open_capture[D](opt.inputs[i], opt, decoder)
             var part = Report()
             comptime if D == GPU and (
                 M == Totals or (M == Detailed and GPU_FP64)
@@ -383,8 +417,14 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             "cpu" if not report.reduced else (
                 "gpu" if report.reduced == report.decoded else "mixed"
             ),
+            "io",
+            file.method,
+            "transfer",
+            file.transfer_kind(),
             "gpu_packets",
             report.reduced,
+            "gpu_fp64",
+            Int(GPU_FP64),
             "workers",
             opt.workers,
             "lanes",
