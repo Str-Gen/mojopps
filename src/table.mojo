@@ -125,7 +125,10 @@ struct Table[M: Metrics](Movable):
 
     def __init__(out self, workers: Int, policy: Policy, output: Projection):
         self.workers = workers
-        var count = workers * 2 if workers > 1 else 1
+        # Detailed flow state spans many cache lines. More shards keep
+        # its working set smaller during each ordered traversal.
+        comptime per_worker = 8 if Self.M == Detailed else 2
+        var count = min(512, workers * per_worker) if workers > 1 else 1
         self.shards = List[Shard[Self.M]](
             length=count,
             fill_with=lambda i {policy, output}: Shard[Self.M](policy, output),
@@ -190,6 +193,7 @@ struct Table[M: Metrics](Movable):
         var workers = self.workers
         # Parallel formatting in bounded waves. Output stays single-writer.
         var offset = 0
+        var wave = workers * 512 // count
         var remaining = 0
         for k in range(count):
             ref shard = self.shards[k]
@@ -200,7 +204,7 @@ struct Table[M: Metrics](Movable):
         def export_wave(k: Int) {imm}:
             # SAFETY: each task owns one distinct, stable shard.
             ref shard = shards.unsafe_offset(k)[]
-            var stop = min(offset + 512, len(shard.live))
+            var stop = min(offset + wave, len(shard.live))
             for j in range(offset, stop):
                 ref flow = shard.live[j].flow
                 var cause = flow.session.expired(ts, shard.policy)
@@ -210,5 +214,5 @@ struct Table[M: Metrics](Movable):
             parallelize(export_wave, count, workers)
             for k in range(count):
                 shards.unsafe_offset(k)[].flush(file)
-            offset += 512
+            offset += wave
         return packets, rows

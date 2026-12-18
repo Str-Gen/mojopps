@@ -99,14 +99,14 @@ def adversarial():
 
 
 def skew():
-    """One heavy key, two repeated resets, and a clock jump on a skipped frame."""
+    """One heavy key, three repeated resets, and a clock jump on a skipped frame."""
     base = 1_700_000_000_000_000
     items = []
-    for i in range(5000):
+    for i in range(9000):
         items.append(
             record(base + 1000 * i, frame(123, bool(i & 1), proto=17, payload=bytes(i % 7)))
         )
-        items.append(record(base + 1000 * i + 1, frame(444 + (i & 1), flags=4, seq=i)))
+        items.append(record(base + 1000 * i + 1, frame(444 + (i % 3), flags=4, seq=i)))
         if i % 100 == 50:
             items.append(record(base + 1000 * i + 2, b""))
         if i == 2800:
@@ -282,6 +282,15 @@ def check(args, folder):
         for backend in args.backends:
             actual = run([args.exe, "--backend", backend, "-f", "basic", fixture], False)
             assert len(actual.stdout.splitlines()) == 2
+    fixture.write_bytes(HEADER + good)
+    for backend in args.backends:
+        cmd = [args.exe, "--backend", backend, "--stats", "-f", "basic"]
+        single = run([*cmd, fixture]).stdout.splitlines()
+        both = run([*cmd, fixture, fixture])
+        assert both.stdout.splitlines() == single + single[1:]
+        assert "files 2 records 2 packets 2 rows 2" in both.stderr
+        assert run([*cmd, "--no-header", "--", fixture]).stdout.splitlines() == single[1:]
+        assert not run([*cmd, "-o", "none", fixture]).stdout
     fixture.write_bytes(HEADER + good + good[:-1])
     for backend in args.backends:
         p = run([args.exe, "--backend", backend, "-f", "basic", fixture])
@@ -294,6 +303,7 @@ def check(args, folder):
         ["--threads", "-1"],
         ["--export-path", fixture],
         ["--export-path", alias],
+        ["--export-path", alias, section_file],
     ):
         run([args.exe, *flags, fixture], False)
         assert fixture.read_bytes() == original

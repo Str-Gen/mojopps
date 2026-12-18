@@ -15,7 +15,8 @@ from export import Projection
 from table import Table
 from device import aggregate
 
-comptime HELP = """mojopps [options] [pcap] FILE
+comptime HELP = """mojopps [options] [pcap] FILE...
+  Multiple captures share one output header and close flows at each file boundary.
   --backend cpu|gpu              Default cpu
   -f, --features NAME            rustiflow (default), basic, cidds, cic, nfstream, custom
   -o, --output csv|print|none    Default print to stdout
@@ -32,7 +33,7 @@ comptime HELP = """mojopps [options] [pcap] FILE
 
 
 struct Options(Movable):
-    var input: String
+    var inputs: List[String]
     var path: String
     var backend: String
     var workers: Int
@@ -44,7 +45,7 @@ struct Options(Movable):
     var scan: Int64
 
     def __init__(out self, args: Span[StaticString, ImmStaticOrigin]) raises:
-        self.input = ""
+        self.inputs = []
         self.path = "/dev/stdout"
         self.backend = "cpu"
         self.workers = min(256, max(1, num_physical_cores()))
@@ -64,12 +65,14 @@ struct Options(Movable):
                 self.names = arg == "--header"
             elif arg == "--drop-contaminant-features":
                 self.projection.clean = True
-            elif arg == "pcap" and i < len(args):
+            elif arg == "--":
+                for j in range(i, len(args)):
+                    self.inputs.append(String(args[j]))
+                break
+            elif arg == "pcap" and not len(self.inputs) and i < len(args):
                 continue
             elif not arg.startswith("-"):
-                if self.input:
-                    raise Error("Expected one input file")
-                self.input = String(arg)
+                self.inputs.append(String(arg))
             else:
                 if i == len(args):
                     raise Error(String("Missing value for ", arg))
@@ -114,7 +117,7 @@ struct Options(Movable):
                             self.scan = us
                     case _:
                         raise Error(String("Unknown option ", arg))
-        if not self.input:
+        if not len(self.inputs):
             raise Error("Missing input capture")
         if self.workers < 1 or self.workers > 256:
             raise Error("Use 1 to 256 workers")
@@ -126,14 +129,16 @@ struct Options(Movable):
         if self.projection.discard:
             self.path = "/dev/null"
             self.names = False
-        if Path(self.path).exists():
-            var a = Path(self.input).stat()
-            var b = Path(self.path).stat()
-            if a.st_ino == b.st_ino and a.st_dev == b.st_dev:
-                raise Error("Cannot export over the input capture")
+        # Check every input, including hard links, before opening the output.
+        for path in self.inputs:
+            var a = Path(path).stat()
+            if Path(self.path).exists():
+                var b = Path(self.path).stat()
+                if a.st_ino == b.st_ino and a.st_dev == b.st_dev:
+                    raise Error("Cannot export over the input capture")
         if not self.batch:
             self.batch = 524288 if self.backend == "gpu" else min(
-                524288, 8192 * self.workers
+                524288, 32768 * self.workers
             )
 
 
@@ -155,6 +160,15 @@ struct Report:
         self.decode_time = 0
         self.reduced = 0
 
+    def add(mut self, other: Self):
+        self.records += other.records
+        self.decoded += other.decoded
+        self.rows += other.rows
+        self.staged += other.staged
+        self.read_time += other.read_time
+        self.decode_time += other.decode_time
+        self.reduced += other.reduced
+
 
 def resident[
     M: Metrics
@@ -167,7 +181,9 @@ def resident[
 ) raises -> Bool:
     # Bound packed records, grouping workspace and output arena separately.
     var (free, _) = gpu.ctx.get_memory_info()
-    var limit = min(1 << 24, min(file.size // 16 + 1, Int(free) // 512))
+    # Packet, tick, worst-case hash table, sort and history workspaces
+    # consume < 192 bytes per record. Reserve room for growth and staging.
+    var limit = min(1 << 27, min(file.size // 16 + 1, Int(free) // 320))
     if limit < 1:
         return False
     comptime stride = size_of[Packet]()
@@ -302,19 +318,24 @@ def stream[
 
 def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
     var start = perf_counter()
-    var file = Mapping(opt.input)
+    var file = Mapping(opt.inputs[0])
     var output = open(opt.path, "w")
     if opt.names:
         var names = header(opt.projection.schema, opt.projection.clean)
         names.write("\n")
         output.write_all(names.as_bytes())
     var report = Report()
-    comptime if D == GPU:
-        if not resident[M](rebind[GPU](decoder), opt, file, output, report):
-            report = Report()
-            stream[M, D](opt, decoder, file, output, report)
-    else:
-        stream[M, D](opt, decoder, file, output, report)
+    for i in range(len(opt.inputs)):
+        if i:
+            file = Mapping(opt.inputs[i])
+        var part = Report()
+        comptime if D == GPU:
+            if not resident[M](rebind[GPU](decoder), opt, file, output, part):
+                part = Report()
+                stream[M, D](opt, decoder, file, output, part)
+        else:
+            stream[M, D](opt, decoder, file, output, part)
+        report.add(part)
     output^.close()
     var elapsed = perf_counter() - start
     if opt.stats:
@@ -331,6 +352,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             opt.workers,
             "lanes",
             LANES,
+            "files",
+            len(opt.inputs),
             "records",
             report.records,
             "packets",

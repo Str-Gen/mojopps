@@ -9,7 +9,7 @@ from max.gpu.host import DeviceContext, DeviceBuffer
 from capture import Tick
 from session import Metrics, Policy
 from features import Detailed
-from group import assign, allocate_runs, scatter, restore_order, gather
+from group import assign, allocate_runs, scatter, restore_order, gather, MAX_RUN
 from table import Table
 from packet import Packet
 from history import Interval
@@ -58,7 +58,7 @@ def write_results[
 
 
 comptime BLOCK = 4 * WARP_SIZE
-comptime MAX_ROWS = 1 << 19
+comptime MAX_ROWS = 1 << 16
 
 
 struct Runs(Movable):
@@ -129,7 +129,7 @@ struct Runs(Movable):
         ctx.synchronize()
         self.packets = Int(meta[0])
         self.distinct = Int(meta[1])
-        self.overflow = meta[2] != 0 or self.distinct > MAX_ROWS
+        self.overflow = meta[2] != 0
         self.spilled = Int(meta[3])
 
     def on_host[
@@ -224,7 +224,11 @@ struct Runs(Movable):
         var budget = min(
             MAX_ROWS, (Int(free) * 3 // 4 - scratch_size - scan_size) // row
         )
-        if self.distinct > budget:
+        # A packet emits at most one snapshot or closure plus a possible
+        # expired predecessor. This bound guarantees even one maximal key
+        # fits. No fallback is allowed after the first row is published.
+        var minimum = min(2 * MAX_RUN, 2 * self.packets)
+        if minimum > budget:
             return -1
         var scratch = ctx.enqueue_create_buffer[DType.uint8](scratch_size)
         var scans = ctx.enqueue_create_buffer[DType.uint8](scan_size)
@@ -232,46 +236,56 @@ struct Runs(Movable):
         ctx.enqueue_copy(scans, ticks.unsafe_ptr().unsafe_bitcast[UInt8]())
         var rows = ctx.enqueue_create_buffer[DType.uint32](1)
         var capacity = min(
-            self.packets * 2, min(budget, max(self.distinct * 2, 4096))
+            budget, max(minimum, self.distinct + self.distinct // 8)
         )
+        var results = ctx.enqueue_create_buffer[DType.uint8](capacity * row)
         comptime kernel = reduce_flows[M, row]
-        while True:
-            var results = ctx.enqueue_create_buffer[DType.uint8](capacity * row)
+        var total = 0
+        var offset = 0
+        var width = capacity
+        while offset < self.distinct:
+            var count = min(self.distinct - offset, width)
+            var part = self.groups.create_sub_buffer[DType.uint32](
+                offset, count
+            )
             rows.enqueue_fill(0)
             ctx.enqueue_function[kernel](
                 packets,
                 self.order,
-                self.groups,
+                part,
                 self.counts,
                 self.starts,
                 scans,
                 scratch,
                 results,
                 rows,
-                UInt32(self.distinct),
+                UInt32(count),
                 UInt32(len(ticks)),
                 last,
                 policy.active,
                 policy.idle,
                 policy.early,
                 UInt32(capacity),
-                grid_dim=grid,
+                grid_dim=ceildiv(count, BLOCK),
                 block_dim=BLOCK,
             )
             var written: UInt32 = 0
             ctx.enqueue_copy(Pointer(to=written), rows)
             ctx.synchronize()
-            if Int(written) > budget:
-                return -1
-            if Int(written) <= capacity:
-                if not projection.discard:
-                    write_results[M](
-                        ctx, results, Int(written), workers, projection, file
-                    )
-                return Int(written)
-            # Closures and early snapshots can produce several rows per
-            # key. The first pass counted the exact space for a single retry.
-            capacity = Int(written)
+            if Int(written) > capacity:
+                # Retry only this wave. Snapshot-heavy flows can produce
+                # many more rows than keys. Reduce the width geometrically.
+                width = max(
+                    1, min(count // 2, count * capacity // Int(written))
+                )
+                continue
+            if not projection.discard:
+                write_results[M](
+                    ctx, results, Int(written), workers, projection, file
+                )
+            total += Int(written)
+            offset += count
+        return total
 
 
 def aggregate[
