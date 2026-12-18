@@ -4,6 +4,9 @@ For one small capture, start with the CPU. The 5090 won the larger tests,
 especially when the same context served multiple inputs. Payload size, key
 count, output volume and physical I/O all affect the result.
 
+See [practical ceilings](hardware.md) for native device, host and transfer
+probes, peer validation and independent capture scaling.
+
 ## Local results
 
 Measured 2026-12-18 on a Ryzen 9 5950X with 16 host workers and an RTX 5090
