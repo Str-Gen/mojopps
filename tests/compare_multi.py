@@ -159,10 +159,12 @@ def stores(args, folder):
                 "--gpu-routing", "split", "--gpu-exchange", method, "--window-mib", "1",
                 "--io", "pread", "--threads", "4", "-f", "basic", fixture,
             ])
-            if name != "consecutive":
-                reuse = int(name == "uniform")
-                assert f" reuse {reuse} " in actual.stderr, actual.stderr
-            assert counters(actual)["split_records"] == "65536"
+            reuse = int(name != "elephant")
+            assert f" reuse {reuse} " in actual.stderr, actual.stderr
+            stats = counters(actual)
+            assert stats["split_records"] == "65536"
+            if name == "consecutive":
+                assert 0.45 < int(stats["gpu1_packets"]) / int(stats["packets"]) < 0.55, stats
             compare(csv.read_text(), actual.stdout, ("storage", method, name))
     print("6 balanced and skewed owner storage comparisons passed")
 

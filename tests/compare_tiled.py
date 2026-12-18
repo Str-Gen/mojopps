@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from compare import HEADER, REFERENCE, ROOT, SCHEMAS, compare, frame, record, run
-from compare_io import collisions, ng
+from compare_io import collisions, ipv4_hash, ng
 from compare_multi import counters, split_input
 
 
@@ -34,11 +34,18 @@ def absent(seed):
     """A missing key can expire on an invalid frame in a different tile."""
     rng = random.Random(seed)
     data = bytearray(HEADER)
-    frames = [frame(1300 + i // 2, i % 2, proto=17) for i in range(512)]
+    # Even if the hash changes, route every filler key to the other
+    # device. The owner of the idle key receives only the invalid records
+    # in the middle tiles, or no records at all.
+    owner = int(seed == 1337)
+    port = next(k for k in range(700, 800) if ipv4_hash(0x0A000001, k, 6) >> 31 == owner)
+    ports = [k for k in range(1300, 3000) if ipv4_hash(0x0A000001, k) >> 31 != owner]
+    assert len(ports) >= 256
+    frames = [frame(ports[i // 2], i % 2, proto=17) for i in range(512)]
     for i in range(65536):
         t = i * 31
         if i in (0, 100, 55000):
-            packet = frame(700, i > 0, seq=19, payload=b"state")
+            packet = frame(port, i > 0, seq=19, payload=b"state")
         elif i in (16384, 16385, 32768, 65535):
             t = {16384: 8, 16385: 10, 32768: 15, 65535: 28}[i] * 1_000_000
             packet = b""
@@ -98,7 +105,9 @@ def verify(args, folder):
         for clean in ([], ["--drop-contaminant-features"]):
             prove(samples, (feature, clean), ["-f", feature, *clocks, *clean], rust=True)
     for seed in (17, 1337):
-        prove(absent(seed), ("absent", seed), ["-f", "rustiflow", *clocks], rust=True)
+        stats = prove(absent(seed), ("absent", seed), ["-f", "rustiflow", *clocks], rust=True)
+        if args.gpus == 2:
+            assert min(int(stats[k]) for k in ("gpu0_packets", "gpu1_packets")) == 3, stats
     long_history = history()
     stats = prove(long_history, "wide history", ["-f", "rustiflow"], rust=True)
     assert int(stats["stream_promoted"]) == 3, stats

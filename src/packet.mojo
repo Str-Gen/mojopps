@@ -52,7 +52,10 @@ struct Packet(TrivialRegisterPassable):
             self.kind
         )
         h = (h ^ (h >> 16)) * 0x7FEB352D
-        return h ^ (h >> 15)
+        # A second avalanche matters for high bits. A fixed address pair
+        # and a consecutive port range otherwise reach very few owners.
+        h = (h ^ (h >> 15)) * 0x846CA68B
+        return h ^ (h >> 16)
 
     def forward(self, other: Self) -> Bool:
         return self.src == other.src and self.sport == other.sport

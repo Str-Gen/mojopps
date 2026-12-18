@@ -46,19 +46,25 @@ def ng():
     )
 
 
-def collisions():
-    """Make 160 UDP keys contend for the same 128-probe neighborhood."""
+def ipv4_hash(addr, port, proto=17):
+    """Independent model for the packet endpoints in compare.frame."""
 
     def lane(v, port):
         x = (((v ^ (v >> 16)) * 0x9E3779B1) + port) & 0xFFFFFFFF
         return x ^ (x >> 13)
 
-    salt = 3 * lane(0, 56789) + lane(0x08080808, 222) + 3 * lane(0, 222) + 17
+    salt = 3 * lane(0, 56789) + lane(0x08080808, port) + 3 * lane(0, port) + proto
+    h = (lane(addr, 56789) + salt) & 0xFFFFFFFF
+    h = ((h ^ (h >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
+    h = ((h ^ (h >> 15)) * 0x846CA68B) & 0xFFFFFFFF
+    return h ^ (h >> 16)
+
+
+def collisions():
+    """Make 160 UDP keys contend for the same 128-probe neighborhood."""
     packets = []
     for addr in range(0x0A000001, 0x0A100000):
-        h = (lane(addr, 56789) + salt) & 0xFFFFFFFF
-        h = ((h ^ (h >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
-        if (h ^ (h >> 15)) & 1023 == 3:
+        if ipv4_hash(addr, 222) & 1023 == 3:
             p = bytearray(frame(222, proto=17))
             p[26:30] = addr.to_bytes(4, "big")
             packets.append(bytes(p))

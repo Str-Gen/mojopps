@@ -3,9 +3,28 @@
 from std.testing import assert_equal, assert_true
 from device import _slots, MAX_OWNER, MAX_TABLE_KEYS, workspace
 from features import Detailed
+from packet import Packet
 
 
 def main() raises:
+    # Routing selects high bits. A full endpoint check determines equality
+    # and reversing a packet must always take exactly the same route.
+    for start in [1024, 1300, 6400, 49152]:
+        var second = 0
+        for port in range(start, start + 256):
+            var p = Packet()
+            p.src[3] = 0x0A000001
+            p.dst[3] = 0x08080808
+            p.sport = 56789
+            p.dport = UInt16(port)
+            p.kind = 17
+            var h = p.fingerprint()
+            second += Int(h >> 31)
+            swap(p.sport, p.dport)
+            swap(p.src, p.dst)
+            assert_equal(h, p.fingerprint())
+        assert_true(96 <= second and second <= 160)
+
     comptime m = MAX_TABLE_KEYS
     assert_equal(_slots(m, 1), 1 << 31)
     assert_equal(_slots(m + 1, 1), 0)
