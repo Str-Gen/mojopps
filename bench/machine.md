@@ -107,3 +107,59 @@ advanced by 36 GiB in each direction per GPU across the peer trials
 including warm-up. Staging produced zero corresponding link traffic.
 The [overlap experiment](hardware.md#ordering-and-overlap) checks whether
 the application can execute independent work during those copies.
+
+### Cost of the reusable transport
+
+[Flywheel's DeviceLink](../packages/flywheel/README.md#moving-buffers-between-two-gpus)
+at `dfb2d21` adds context and range checks, a producer fence and completion
+on each call. The low-level peer control batches independent copies of a
+fixed source and fences once at the end. The pinned control synchronizes
+both phases of every copy. The following numbers use five timed blocks
+after warm-up and include all validation inside the API. Destination
+content checks run outside the timer. The two columns for small messages
+are forward and simultaneous **time per call** over 1,024 repetitions,
+so the batched peer timing is amortized submission cost.
+
+| Policy | 4 B forward µs | 4 B both µs | 4 KiB both GB/s | 1 MiB + 12 B both GB/s | 128 MiB both GB/s |
+|---|---:|---:|---:|---:|---:|
+| `peer` | 7.55 ± 0.03 | 9.23 ± 0.01 | 0.888 ± 0.002 | 217.27 ± 3.07 | 751.04 ± 1.04 |
+| `link-peer` | 12.90 ± 0.02 | 18.68 ± 0.02 | 0.430 ± 0.000 | 96.71 ± 0.23 | 737.09 ± 0.30 |
+| `staged` | 15.16 ± 0.02 | 18.65 ± 0.11 | 0.413 ± 0.002 | 35.62 ± 0.30 | 51.53 ± 0.13 |
+| `link-staged` | 18.52 ± 0.02 | 22.20 ± 0.14 | 0.355 ± 0.000 | 33.71 ± 0.27 | 49.74 ± 0.04 |
+
+Each direction of the 128 MiB peer controls produced the expected 36 GiB
+of NVLink traffic per GPU including warm-up. Neither staged control
+moved bytes on those counters. The synchronized API retains 98% of
+bulk bidirectional peer bandwidth. Pack small transfers if possible.
+With 1, 4, 8, 16, 32, 64 and 128 MiB staging windows per direction,
+the 128 MiB bidirectional control achieved 35.11, 48.34, 50.75, 49.74,
+50.49, 50.65 and 50.96 GB/s. The default 16 MiB bounds a two-way link
+at 32 MiB retained pinned memory.
+
+```bash
+for policy in peer link-peer staged link-staged
+do
+    build/duplex "$policy" 1 1024
+    build/duplex "$policy" 1024 1024
+    build/duplex "$policy" 262147 256
+    nvidia-smi nvlink -gt d
+    build/duplex "$policy" 33554432 24
+    nvidia-smi nvlink -gt d
+done
+for window in 1 4 8 32 64 128
+do
+    build/duplex link-staged 33554432 24 "$window"
+done
+```
+
+In mojopps the same link replaces private transfer code in both replay
+and tiled execution. On the [100M mixed case](results/export.md#paired-h200-writer-control)
+with two H200s, 24,576 MiB per device and the same 64 workers, nine
+rotated trials per version followed a warm-up. Peer wall time was
+1.735 ± 0.030 s before and 1.738 ± 0.037 s after. Forcing host staging
+gave 2.949 ± 0.060 and 2.965 ± 0.092 s. Peer exchange alone took 15.9 ms
+with the link, against 921 ms with staging. End-to-end differences
+between implementations were smaller than run-to-run variability. The
+shared implementation removes the second definition of buffer ownership,
+blocking transfer and exception cleanup. The replay and tiled differential
+suites passed under both policies, including typed Parquet with peer copies.

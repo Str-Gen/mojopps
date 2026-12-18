@@ -763,7 +763,8 @@ def aggregate[
     # ordinals, including invalid frames that trigger capture-wide scans.
     var size = n * size_of[Packet]()
     var replica = other.ctx.enqueue_create_buffer[.uint8](size)
-    other.send(gpu.ctx, packets.create_sub_buffer[.uint8](0, size), replica)
+    var link = other.channel()
+    link.send(packets.create_sub_buffer[.uint8](0, size), replica)
     stats.exchange(size, other.peer, start)
     var b = RecordSet(replica^, n, Span(ticks))
     return consume[M](gpu, plan, all, b, file, stats)

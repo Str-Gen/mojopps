@@ -289,6 +289,7 @@ def partition(
     var tmp = ctx.enqueue_create_buffer[.uint8](
         min(n, tile * _STRIPE) * _RECORD
     )
+    var link = partner.channel()
     for begin in range(0, nstripes, tile):
         var (base, count, sent, remote) = routes.tile(begin, tile)
         var local = count - remote
@@ -303,8 +304,7 @@ def partition(
                 tmp.create_sub_buffer[.uint8](0, local * _RECORD),
             )
         if remote:
-            partner.send(
-                ctx,
+            link.send(
                 tmp.create_sub_buffer[.uint8](
                     local * _RECORD, remote * _RECORD
                 ),
@@ -398,9 +398,9 @@ def _reuse(
                     ),
                     right.create_sub_buffer[.uint8](0, length),
                 )
+    var link = partner.channel()
     exchange(
-        ctx,
-        partner,
+        link,
         first,
         second,
         to1,
@@ -438,6 +438,7 @@ def _separate(
     var tmp1 = partner.ctx.enqueue_create_buffer[.uint8](
         min(tile * _STRIPE, b.size) * _RECORD
     )
+    var link = partner.channel()
     for begin in range(0, max(len(a.stripes), len(b.stripes)), tile):
         var offset0 = 0
         var offset1 = 0
@@ -463,8 +464,7 @@ def _separate(
             offset0 = a.left() + base - sent
             send0 = count - local
         exchange(
-            ctx,
-            partner,
+            link,
             first,
             second,
             tmp0,

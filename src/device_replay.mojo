@@ -9,7 +9,7 @@ from max.gpu.host import DeviceContext, DeviceBuffer
 from max.gpu.primitives import block
 from backend import GPU, Staging
 from capture import Frame, Reader, Tick
-from exchange import Buffer
+from exchange import Buffer, Link
 from flywheel import FileWindows
 from framing import try_window
 from group import Bytes, MutableBytes, Input, Output
@@ -186,6 +186,7 @@ struct Compactor(Movable):
     var indices: _WordBuffer
     var offsets: _WordBuffer
     var send: Buffer
+    var link: Optional[Link]
     var host_sizes: List[UInt32]
     var host_starts: List[UInt32]
     var host_indices: List[UInt32]
@@ -196,6 +197,7 @@ struct Compactor(Movable):
         self.sizes = ctx.enqueue_create_buffer[.uint32](blocks + n)
         self.indices = ctx.enqueue_create_buffer[.uint32](n)
         self.offsets = ctx.enqueue_create_buffer[.uint32](2 * blocks)
+        self.link = None
         self.send = ctx.enqueue_create_buffer[.uint8](
             _STRIDE * (n if dual else 1)
         )
@@ -310,7 +312,9 @@ struct Compactor(Movable):
             )
             var start = perf_counter()
             ref peer = gpu.partner.value()
-            peer.send(ctx, src, dst)
+            if not self.link:
+                self.link = peer.channel()
+            self.link.value().send(src, dst)
             log.stats.exchange(size, peer.peer, start)
         left.used = end
         right.used += send
