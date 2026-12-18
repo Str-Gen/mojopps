@@ -62,9 +62,13 @@ description = "Check GPU index and memory planning without an accelerator"
 cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_planner.mojo"
 depends-on = ["deps"]
 
+[tasks.test-report]
+description = "Check GPU benchmark and telemetry accounting"
+cmd = "python -m unittest discover -s tests -p test_report.py"
+
 [tasks.check]
 description = "Run all CPU checks"
-depends-on = ["test", "test-io", "test-parquet", "test-planner"]
+depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report"]
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"

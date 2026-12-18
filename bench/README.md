@@ -265,3 +265,32 @@ A two-GPU run must also report both readers, both owners and the requested
 exchange method. Record `stream_tiles`, `stream_peak_keys` and `stream_promoted`
 along with the configured key bound. The tile argument sets a target per
 reader. Compare against a stripe count that fits the same budget.
+
+### Check and summarize results
+
+```sh
+python bench/report.py build/trials.jsonl --reference one --traffic build/generation.log
+python bench/report.py build/profile.jsonl
+pixi run --locked test-report
+```
+
+Supply a complete `sweep.py` file and optionally name a one-GPU reference.
+Use a matched thread count when reporting scaling. `same_threads` flags
+mismatches. The optional traffic file is stderr from one `build/traffic`
+invocation. Counts and byte lengths must match the measured input. Keep
+the seed, model and input digest with it since size alone cannot identify
+a capture. For repeated copies the byte totals scale with `--copies`.
+
+Rates divide counts by median process or pipeline seconds, with sample
+standard deviation reported for both durations. Logical file rate counts
+each input once per requested copy, regardless of internal rereads.
+Captured and original rates omit pcap record headers. Rows may include
+multiple exports for one key. CPU time is a percentage of one logical CPU.
+RSS and fallback counts show the maximum across measured samples.
+
+For a separate `telemetry.py` run, the same command weights each GPM
+observation by its interval. The memory estimate multiplies the observed
+fraction of peak by twice the reported memory clock and bus width in bytes.
+Check interval coverage and device clock conventions before comparing
+this estimate to a measured kernel bandwidth. Unavailable counters stay
+null. Device memory is the sampled total, including the reported baseline.
