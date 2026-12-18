@@ -101,9 +101,11 @@ def _pair[
     var data0 = RecordSet(split.first.copy(), n0, Span(split.first_ticks))
     var data1 = RecordSet(split.second.copy(), n1, Span(split.second_ticks))
     var spilling = stats.now()
-    if a.spilled and not resume(ctx, left, a, data0, opt.policy):
+    if a.spilled and not resume(ctx, left, a, data0, opt.policy, opt.workers):
         return _reject(opt, report, "spill", a.spilled)
-    if b.spilled and not resume(other, right, b, data1, opt.policy):
+    if b.spilled and not resume(
+        other, right, b, data1, opt.policy, opt.workers
+    ):
         return _reject(opt, report, "spill", b.spilled)
     if a.spilled or b.spilled:
         _ = stats.lap["spill"](spilling)
@@ -145,7 +147,9 @@ def _single[
     groups.finish(ctx, stats)
     var data = RecordSet(chunk.packets.copy(), chunk.records, Span(chunk.ticks))
     var spilling = stats.now()
-    if groups.spilled and not resume(ctx, owner, groups, data, opt.policy):
+    if groups.spilled and not resume(
+        ctx, owner, groups, data, opt.policy, opt.workers
+    ):
         return _reject(opt, report, "spill", groups.spilled)
     if groups.spilled:
         _ = stats.lap["spill"](spilling)

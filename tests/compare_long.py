@@ -49,6 +49,23 @@ def boundary(n, count=1):
     return block
 
 
+def interleaved_histories():
+    """Seventeen independent histories with synchronized early and final exports."""
+    data = bytearray(HEADER)
+    background = [frame(k, k % 2, proto=17) for k in range(500, 787)]
+    for i in range(5201):
+        ts = i * 5000 + (6_000_000 if i >= 3880 else 0)
+        for key in range(17):
+            # Sparse, wrapping histories and a repeat on the same side.
+            index = i - 2 if i % 31 == 4 else i
+            packet = frame(5200 + key, i % 2, payload=b"abc",
+                           flags=20 if i % 1427 == 1426 else 16,
+                           seq=(0xFFFFFF00 + 7 * index + key) % (1 << 32))
+            data.extend(record(ts, packet.ljust(112, b"\0")))
+        data.extend(record(ts, background[i % len(background)].ljust(112, b"\0")))
+    return data
+
+
 def check(args, folder):
     fixture = folder / "test.pcap"
     csv = folder / "out.csv"
@@ -121,6 +138,12 @@ def check(args, folder):
     if args.gpus == 1:
         assert final["stream_peak_keys"] == "513", final
         assert final["stream_host_runs"] == "1", final
+    fixture.write_bytes(interleaved_histories())
+    for workers in (args.gpus, 3, 8):
+        command[command.index("--threads") + 1] = str(workers)
+        stats = prove(["-f", "rustiflow", *clocks], 16, host=17 * 5201)
+        assert stats["stream_host_runs"] == "17", stats
+    command[command.index("--threads") + 1] = "4"
     if args.limits and args.gpus == 1:
         for ways in (253, 254):
             fixture.write_bytes(boundary(4097, ways))

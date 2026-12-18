@@ -13,6 +13,7 @@ from history import Interval
 from ledger import Ledger
 from packet import Packet
 from reduce import Cursor, Result
+from schedule import distribute
 from session import Metrics, Policy
 
 
@@ -107,6 +108,32 @@ def _sync_states[
             ctx.synchronize()
 
 
+def _group_by_tag(
+    tags: ImmSpan[UInt8, _],
+    starts: MutSpan[Int, _],
+    order: MutSpan[UInt16, _],
+):
+    """Build ordered per-key ranges for one bounded host batch."""
+    var count = len(starts) - 1
+    debug_assert(len(tags) <= len(order) and len(tags) <= Int(UInt16.max) + 1)
+    for j in range(count):
+        starts[j] = 0
+    for tag in tags:
+        starts[Int(tag)] += 1
+    var limit = 0
+    for j in range(count):
+        limit += starts[j]
+        starts[j] = limit
+    # Stable counting sort. Scatter backwards so each prefix end
+    # becomes the start of its range, preserving capture order.
+    for k in range(len(tags)):
+        var i = len(tags) - 1 - k
+        var j = Int(tags[i])
+        starts[j] -= 1
+        order[starts[j]] = UInt16(i)
+    starts[count] = limit
+
+
 def resume[
     M: Metrics
 ](
@@ -115,6 +142,7 @@ def resume[
     runs: Runs,
     data: RecordSet,
     policy: Policy,
+    workers: Int,
 ) raises -> Bool:
     """Lend just the oversized cursors to the CPU, then return them to their
     device before the common end-of-tile sweep. Nothing is published here.
@@ -171,10 +199,15 @@ def resume[
     width = min(width, runs.spilled)
     var selected = List[UInt32](capacity=width)
     var packets = List[Packet](unsafe_uninit_length=width)
-    # One step can close a session and save its replacement. Keep at most
-    # 2 * BATCH host rows live even on a large key with no exports.
-    comptime BATCH = 1024
-    var capacity = min(ledger.shape.rows, 2 * min(width, BATCH))
+    var tags = List[UInt8](unsafe_uninit_length=width if count > 1 else 0)
+    comptime GRAIN = 1024
+    # Amortize the join across up to eight workers. A single elephant
+    # needs neither sorting nor a second worker.
+    var batch = min(width, GRAIN if count == 1 else 8 * GRAIN)
+    var starts = List[Int](unsafe_uninit_length=count + 1)
+    var order = List[UInt16](unsafe_uninit_length=batch)
+    # One step can close a session and save its replacement.
+    var capacity = min(ledger.shape.rows, 2 * batch)
     var rows = List[Result[M]](unsafe_uninit_length=max(1, capacity))
     var result = rows.unsafe_ptr().unsafe_bitcast[UInt8]()
     comptime row = size_of[Result[M]]()
@@ -187,6 +220,11 @@ def resume[
             if mask[pos] == 1:
                 return False
             if mask[pos] >= LONG_TAG:
+                var tag = mask[pos] - LONG_TAG
+                if Int(tag) >= count:
+                    return False
+                if count > 1:
+                    tags[len(selected)] = tag
                 selected.append(UInt32(pos))
             pos += 1
         var n = len(selected)
@@ -211,30 +249,50 @@ def resume[
             )
         finally:
             ctx.synchronize()
-        for begin in range(0, n, BATCH):
+        for begin in range(0, n, batch):
             var written: UInt32 = 0
-            # The zero-based tag identifies a complete, verified bidirectional
-            # key. Every step still sees the original local indices and ticks.
-            for i in range(begin, min(n, begin + BATCH)):
-                var idx = Int(selected[i])
-                var j = Int(mask[idx]) - LONG_TAG
+            var pending = Pointer(to=written).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var saved = states.unsafe_ptr()
+            var intervals = histories.unsafe_ptr().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var output = result.unsafe_origin_cast[MutUntrackedOrigin]()
+            var scans = data.ticks.unsafe_ptr()
+            var events = len(data.ticks)
+            var end = min(n, begin + batch)
+
+            # SAFETY: each tag is assigned to one worker. Cursor and history
+            # stores are disjoint. The result counter in save() is atomic.
+            # All captures stay alive through the synchronous join.
+            def visit(i: Int, j: Int) {imm}:
                 var start = 2 * LONG * j if M == Detailed else 0
-                states[j].cursor.step(
+                saved.unsafe_offset(j)[].cursor.step(
                     packets[i],
-                    idx,
+                    Int(selected[i]),
                     policy,
-                    data.ticks.unsafe_ptr(),
-                    len(data.ticks),
-                    histories.unsafe_ptr()
-                    .unsafe_offset(start)
-                    .unsafe_origin_cast[MutUntrackedOrigin](),
+                    scans,
+                    events,
+                    intervals.unsafe_offset(start),
                     2 * LONG,
-                    result.unsafe_origin_cast[MutUntrackedOrigin](),
-                    Pointer(to=written).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
+                    output,
+                    pending,
                     UInt32(capacity),
                 )
+
+            if count == 1:
+                for i in range(begin, end):
+                    visit(i, 0)
+            else:
+                _group_by_tag(tags[begin:end], Span(starts), Span(order))
+
+                def consume(j: Int) {imm}:
+                    for k in range(starts[j], starts[j + 1]):
+                        visit(begin + Int(order[k]), j)
+
+                var lanes = min(workers, ceildiv(end - begin, GRAIN))
+                distribute(consume, count, lanes)
             if written and capacity:
                 if (
                     Int(written) > capacity
