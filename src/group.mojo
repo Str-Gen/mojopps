@@ -8,6 +8,7 @@ comptime Input = ImmPointer[UInt32, ImmUntrackedOrigin]
 comptime Output = MutPointer[UInt32, MutUntrackedOrigin]
 comptime Bytes = ImmPointer[UInt8, ImmUntrackedOrigin]
 comptime MutableBytes = MutPointer[UInt8, MutUntrackedOrigin]
+comptime MAX_RUN = 4096
 
 
 def assign(
@@ -71,23 +72,47 @@ def allocate_runs(
     if slot < 0 or ranks.unsafe_offset(i)[]:
         return
     var count = counts.unsafe_offset(slot)[]
+    if count > MAX_RUN:
+        # A long serial TCP history can stall an entire warp. Keep this
+        # complete key on a host worker, including every re-opened session.
+        _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(3), count)
+        starts.unsafe_offset(slot)[] = UInt32.max
+        return
     var offset = Atomic[UInt32].fetch_add(totals, count)
     var id = Atomic[UInt32].fetch_add(totals.unsafe_offset(1), 1)
-    if count > 4096:
-        _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(2), 1)
     starts.unsafe_offset(slot)[] = offset
     groups.unsafe_offset(Int(id))[] = UInt32(slot)
 
 
-def scatter(keys: Input, ranks: Input, starts: Input, order: Output, n: UInt32):
+def scatter(
+    keys: Input,
+    ranks: Input,
+    starts: Input,
+    order: Output,
+    spill: MutableBytes,
+    n: UInt32,
+):
     var i = global_idx.x
     if i >= Int(n):
         return
     # SAFETY: rank is unique and below the size of this run.
     var slot = Int(keys.unsafe_offset(i)[]) - 1
-    if slot >= 0:
+    var heavy = slot >= 0 and starts.unsafe_offset(slot)[] == UInt32.max
+    spill.unsafe_offset(i)[] = UInt8(heavy)
+    if slot >= 0 and not heavy:
         var j = starts.unsafe_offset(slot)[] + ranks.unsafe_offset(i)[]
         order.unsafe_offset(Int(j))[] = UInt32(i)
+
+
+def gather(data: Bytes, indices: Input, dst: MutableBytes, n: UInt32):
+    var i = global_idx.x
+    if i < Int(n):
+        # SAFETY: selected indices come from the mask over the input and
+        # the output has one slot for each index, in capture order.
+        var idx = Int(indices.unsafe_offset(i)[])
+        dst.unsafe_bitcast[Packet]().unsafe_offset(i)[] = data.unsafe_bitcast[
+            Packet
+        ]().unsafe_offset(idx)[]
 
 
 def sift(a: MutPointer[UInt32, _], var i: Int, n: Int):

@@ -33,7 +33,7 @@ struct Entry[M: Metrics](Copyable):
     def update(mut self, p: Packet) -> Int:
         comptime if Self.M == Detailed:
             if p.proto() == 6:
-                var d = Int(not self.flow.session.key.forward(p))
+                var d = self.flow.session.direction(p)
                 ref m = rebind[Detailed](self.flow.metrics)
                 m.dirs[d].retrans += self.history[d].observe(p)
         return self.flow.update(p)

@@ -122,7 +122,7 @@ def reduce_flows[
             opened = True
         comptime if M == Detailed:
             if p.proto() == 6:
-                var d = Int(not flow.session.key.forward(p))
+                var d = flow.session.direction(p)
                 var tmp = Scratch(
                     intervals.unsafe_offset(2 * base + d * count), Int(sizes[d])
                 )

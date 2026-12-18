@@ -9,7 +9,9 @@ from max.gpu.host import DeviceContext, DeviceBuffer
 from capture import Tick
 from session import Metrics, Policy
 from features import Detailed
-from group import assign, allocate_runs, scatter, restore_order
+from group import assign, allocate_runs, scatter, restore_order, gather
+from table import Table
+from packet import Packet
 from history import Interval
 from reduce import Result, reduce_flows
 from export import Projection
@@ -55,6 +57,223 @@ def write_results[
             file.write_all(ptr.unsafe_offset(w)[].as_bytes())
 
 
+comptime BLOCK = 4 * WARP_SIZE
+comptime MAX_ROWS = 1 << 19
+
+
+struct Runs(Movable):
+    """The device owns one ordered index range per short key."""
+
+    var counts: DeviceBuffer[DType.uint32]
+    var starts: DeviceBuffer[DType.uint32]
+    var groups: DeviceBuffer[DType.uint32]
+    var order: DeviceBuffer[DType.uint32]
+    var spill: DeviceBuffer[DType.uint8]
+    var packets: Int
+    var distinct: Int
+    var overflow: Bool
+    var spilled: Int
+
+    def __init__(
+        out self, ctx: DeviceContext, packets: DeviceBuffer[DType.uint8], n: Int
+    ) raises:
+        var grid = ceildiv(n, BLOCK)
+        var size = Int(next_power_of_two(UInt32(n * 2)))
+        var slots = ctx.enqueue_create_buffer[DType.uint32](size)
+        var keys = ctx.enqueue_create_buffer[DType.uint32](n)
+        var ranks = ctx.enqueue_create_buffer[DType.uint32](n)
+        var totals = ctx.enqueue_create_buffer[DType.uint32](4)
+        self.counts = ctx.enqueue_create_buffer[DType.uint32](size)
+        self.starts = ctx.enqueue_create_buffer[DType.uint32](size)
+        self.groups = ctx.enqueue_create_buffer[DType.uint32](n)
+        self.order = ctx.enqueue_create_buffer[DType.uint32](n)
+        self.spill = ctx.enqueue_create_buffer[DType.uint8](n)
+        slots.enqueue_fill(0)
+        self.counts.enqueue_fill(0)
+        totals.enqueue_fill(0)
+        ctx.enqueue_function[assign](
+            packets,
+            slots,
+            self.counts,
+            keys,
+            ranks,
+            totals,
+            UInt32(n),
+            UInt32(size - 1),
+            grid_dim=grid,
+            block_dim=BLOCK,
+        )
+        ctx.enqueue_function[allocate_runs](
+            keys,
+            ranks,
+            self.counts,
+            self.starts,
+            self.groups,
+            totals,
+            UInt32(n),
+            grid_dim=grid,
+            block_dim=BLOCK,
+        )
+        ctx.enqueue_function[scatter](
+            keys,
+            ranks,
+            self.starts,
+            self.order,
+            self.spill,
+            UInt32(n),
+            grid_dim=grid,
+            block_dim=BLOCK,
+        )
+        var meta = List[UInt32](length=4, fill=0)
+        ctx.enqueue_copy(meta.unsafe_ptr(), totals)
+        ctx.synchronize()
+        self.packets = Int(meta[0])
+        self.distinct = Int(meta[1])
+        self.overflow = meta[2] != 0 or self.distinct > MAX_ROWS
+        self.spilled = Int(meta[3])
+
+    def on_host[
+        M: Metrics
+    ](
+        self,
+        ctx: DeviceContext,
+        packets: DeviceBuffer[DType.uint8],
+        ticks: List[Tick],
+        last: Int64,
+        policy: Policy,
+        projection: Projection,
+        workers: Int,
+        mut file: FileHandle,
+    ) raises -> Int:
+        # Compact just the heavy keys, retaining scan events from *all*
+        # frames, including invalid frames and keys that stayed on device.
+        var mask = List[UInt8](unsafe_uninit_length=len(self.spill))
+        ctx.enqueue_copy(mask.unsafe_ptr(), self.spill)
+        ctx.synchronize()
+        var table = Table[M](workers, policy, projection)
+        var t = 0
+        var i = 0
+        var width = min(65536, self.spilled)
+        var selected = List[UInt32](capacity=width)
+        var subset = List[Packet](unsafe_uninit_length=width)
+        var scans = List[Tick]()
+        while i < len(mask):
+            selected.clear()
+            scans.clear()
+            while i < len(mask) and len(selected) < width:
+                if t < len(ticks) and ticks[t].index == i:
+                    scans.append(Tick(len(selected), ticks[t].ts))
+                    t += 1
+                if mask[i]:
+                    selected.append(UInt32(i))
+                i += 1
+            var count = len(selected)
+            if count:
+                var index = ctx.enqueue_create_buffer[DType.uint32](count)
+                var dst = ctx.enqueue_create_buffer[DType.uint8](
+                    count * size_of[Packet]()
+                )
+                ctx.enqueue_copy(index, selected.unsafe_ptr())
+                ctx.enqueue_function[gather](
+                    packets,
+                    index,
+                    dst,
+                    UInt32(count),
+                    grid_dim=ceildiv(count, BLOCK),
+                    block_dim=BLOCK,
+                )
+                # SAFETY: count <= width and all copies finish before reuse.
+                ctx.enqueue_copy(
+                    subset.unsafe_ptr().unsafe_bitcast[UInt8](), dst
+                )
+                ctx.synchronize()
+            table.batch(subset, count, scans)
+            table.flush(file)
+        var (_, rows) = table.close(last, file)
+        return rows
+
+    def on_device[
+        M: Metrics
+    ](
+        self,
+        ctx: DeviceContext,
+        packets: DeviceBuffer[DType.uint8],
+        ticks: List[Tick],
+        last: Int64,
+        policy: Policy,
+        projection: Projection,
+        workers: Int,
+        mut file: FileHandle,
+    ) raises -> Int:
+        var grid = ceildiv(self.distinct, BLOCK)
+        ctx.enqueue_function[restore_order](
+            self.groups,
+            self.counts,
+            self.starts,
+            self.order,
+            UInt32(self.distinct),
+            grid_dim=grid,
+            block_dim=BLOCK,
+        )
+        comptime row = size_of[Result[M]]()
+        var scratch_size = (2 * self.packets if M == Detailed else 1) * size_of[
+            Interval
+        ]()
+        var scan_size = len(ticks) * size_of[Tick]()
+        var (free, _) = ctx.get_memory_info()
+        var budget = min(
+            MAX_ROWS, (Int(free) * 3 // 4 - scratch_size - scan_size) // row
+        )
+        if self.distinct > budget:
+            return -1
+        var scratch = ctx.enqueue_create_buffer[DType.uint8](scratch_size)
+        var scans = ctx.enqueue_create_buffer[DType.uint8](scan_size)
+        # SAFETY: same Tick layout on host and device, borrowed until sync.
+        ctx.enqueue_copy(scans, ticks.unsafe_ptr().unsafe_bitcast[UInt8]())
+        var rows = ctx.enqueue_create_buffer[DType.uint32](1)
+        var capacity = min(
+            self.packets * 2, min(budget, max(self.distinct * 2, 4096))
+        )
+        comptime kernel = reduce_flows[M, row]
+        while True:
+            var results = ctx.enqueue_create_buffer[DType.uint8](capacity * row)
+            rows.enqueue_fill(0)
+            ctx.enqueue_function[kernel](
+                packets,
+                self.order,
+                self.groups,
+                self.counts,
+                self.starts,
+                scans,
+                scratch,
+                results,
+                rows,
+                UInt32(self.distinct),
+                UInt32(len(ticks)),
+                last,
+                policy.active,
+                policy.idle,
+                policy.early,
+                UInt32(capacity),
+                grid_dim=grid,
+                block_dim=BLOCK,
+            )
+            var written: UInt32 = 0
+            ctx.enqueue_copy(Pointer(to=written), rows)
+            ctx.synchronize()
+            if Int(written) > budget:
+                return -1
+            if Int(written) <= capacity:
+                if not projection.discard:
+                    write_results[M](
+                        ctx, results, Int(written), workers, projection, file
+                    )
+                return Int(written)
+            # Closures and early snapshots can produce several rows per
+            # key. The first pass counted the exact space for a single retry.
+            capacity = Int(written)
+
+
 def aggregate[
     M: Metrics
 ](
@@ -67,113 +286,19 @@ def aggregate[
     projection: Projection,
     workers: Int,
     mut file: FileHandle,
-) raises -> Tuple[Int, Int]:
-    comptime block = 4 * WARP_SIZE
-    var grid = ceildiv(n, block)
-    var size = Int(next_power_of_two(UInt32(n * 2)))
-    var slots = ctx.enqueue_create_buffer[DType.uint32](size)
-    var counts = ctx.enqueue_create_buffer[DType.uint32](size)
-    var keys = ctx.enqueue_create_buffer[DType.uint32](n)
-    var ranks = ctx.enqueue_create_buffer[DType.uint32](n)
-    var starts = ctx.enqueue_create_buffer[DType.uint32](size)
-    var groups = ctx.enqueue_create_buffer[DType.uint32](n)
-    var order = ctx.enqueue_create_buffer[DType.uint32](n)
-    var totals = ctx.enqueue_create_buffer[DType.uint32](3)
-    slots.enqueue_fill(0)
-    counts.enqueue_fill(0)
-    totals.enqueue_fill(0)
-    ctx.enqueue_function[assign](
-        packets,
-        slots,
-        counts,
-        keys,
-        ranks,
-        totals,
-        UInt32(n),
-        UInt32(size - 1),
-        grid_dim=grid,
-        block_dim=block,
-    )
-    ctx.enqueue_function[allocate_runs](
-        keys,
-        ranks,
-        counts,
-        starts,
-        groups,
-        totals,
-        UInt32(n),
-        grid_dim=grid,
-        block_dim=block,
-    )
-    ctx.enqueue_function[scatter](
-        keys, ranks, starts, order, UInt32(n), grid_dim=grid, block_dim=block
-    )
-    var meta = List[UInt32](length=3, fill=0)
-    ctx.enqueue_copy(meta.unsafe_ptr(), totals)
-    ctx.synchronize()
-    var num = Int(meta[0])
-    var distinct = Int(meta[1])
-    if not num:
-        return 0, 0
-    if meta[2] or distinct > 524288:
-        return -1, 0
-    var runs = ceildiv(distinct, block)
-    ctx.enqueue_function[restore_order](
-        groups,
-        counts,
-        starts,
-        order,
-        UInt32(distinct),
-        grid_dim=runs,
-        block_dim=block,
-    )
-    comptime row = size_of[Result[M]]()
-    var capacity = min(n * 2, min(524288, max(distinct * 2, 4096)))
-    var (free, _) = ctx.get_memory_info()
-    if (
-        capacity * row
-        + n * 2 * size_of[Interval]()
-        + len(ticks) * size_of[Tick]()
-        > Int(free) * 3 // 4
-    ):
-        return -1, 0
-    var results = ctx.enqueue_create_buffer[DType.uint8](capacity * row)
-    var rows = ctx.enqueue_create_buffer[DType.uint32](1)
-    var scratch = ctx.enqueue_create_buffer[DType.uint8](
-        2 * n * size_of[Interval]() if M == Detailed else size_of[Interval]()
-    )
-    var scans = ctx.enqueue_create_buffer[DType.uint8](
-        len(ticks) * size_of[Tick]()
-    )
-    # SAFETY: same Tick layout on host and device, borrowed until sync.
-    ctx.enqueue_copy(scans, ticks.unsafe_ptr().unsafe_bitcast[UInt8]())
-    rows.enqueue_fill(0)
-    comptime kernel = reduce_flows[M, row]
-    ctx.enqueue_function[kernel](
-        packets,
-        order,
-        groups,
-        counts,
-        starts,
-        scans,
-        scratch,
-        results,
-        rows,
-        UInt32(distinct),
-        UInt32(len(ticks)),
-        last,
-        policy.active,
-        policy.idle,
-        policy.early,
-        UInt32(capacity),
-        grid_dim=runs,
-        block_dim=block,
-    )
-    var written: UInt32 = 0
-    ctx.enqueue_copy(Pointer(to=written), rows)
-    ctx.synchronize()
-    if Int(written) > capacity:
-        return -1, 0
-    if not projection.discard:
-        write_results[M](ctx, results, Int(written), workers, projection, file)
-    return num, Int(written)
+) raises -> Tuple[Int, Int, Int]:
+    var runs = Runs(ctx, packets, n)
+    if runs.overflow:
+        return -1, 0, 0
+    var rows = 0
+    if runs.packets:
+        rows = runs.on_device[M](
+            ctx, packets, ticks, last, policy, projection, workers, file
+        )
+        if rows < 0:
+            return -1, 0, 0
+    if runs.spilled:
+        rows += runs.on_host[M](
+            ctx, packets, ticks, last, policy, projection, workers, file
+        )
+    return runs.packets + runs.spilled, rows, runs.packets

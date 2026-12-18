@@ -144,7 +144,7 @@ struct Report:
     var staged: Int
     var read_time: Float64
     var decode_time: Float64
-    var device: Bool
+    var reduced: Int
 
     def __init__(out self):
         self.records = 0
@@ -153,7 +153,7 @@ struct Report:
         self.staged = 0
         self.read_time = 0
         self.decode_time = 0
-        self.device = False
+        self.reduced = 0
 
 
 def resident[
@@ -234,7 +234,7 @@ def resident[
         if reader.truncated:
             break
     if report.records:
-        report.decoded, report.rows = aggregate[M](
+        report.decoded, report.rows, report.reduced = aggregate[M](
             gpu.ctx,
             packed,
             report.records,
@@ -251,7 +251,6 @@ def resident[
         print(
             "Warning: truncated final record at offset", reader.pos, file=stderr
         )
-    report.device = report.records != 0
     return True
 
 
@@ -323,7 +322,11 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             "backend",
             opt.backend,
             "reducer",
-            "gpu" if report.device else "cpu",
+            "cpu" if not report.reduced else (
+                "gpu" if report.reduced == report.decoded else "mixed"
+            ),
+            "gpu_packets",
+            report.reduced,
             "workers",
             opt.workers,
             "lanes",
@@ -343,9 +346,7 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             "decode_s",
             report.decode_time,
             "host_decoded",
-            report.staged if report.device else (
-                report.records if opt.backend == "cpu" else 0
-            ),
+            report.records if opt.backend == "cpu" else report.staged,
             file=stderr,
         )
 

@@ -50,9 +50,20 @@ struct Session(Copyable):
     var response: Int64
     var syn: Bool
     var handshake: Bool
+    var initial_response: Bool
 
     def __init__(out self, p: Packet, policy: Policy):
         self.key = p
+        # A capture can start in the middle of the handshake. RustiFlow
+        # treats the sender of a first SYN+ACK as the responder.
+        self.initial_response = p.proto() == 6 and (p.flags & (SYN | ACK)) == (
+            SYN | ACK
+        )
+        if self.initial_response:
+            self.key.src = p.dst
+            self.key.sport = p.dport
+            self.key.dst = p.src
+            self.key.dport = p.sport
         self.first = p.ts
         self.last = p.ts
         self.next_export = p.ts + policy.early
@@ -61,6 +72,10 @@ struct Session(Copyable):
         self.response = -1
         self.syn = False
         self.handshake = False
+
+    def direction(self, p: Packet) -> Int:
+        # Even identical endpoints have an unambiguous first SYN+ACK.
+        return Int(self.initial_response or not self.key.forward(p))
 
     def deadline(self, policy: Policy) -> Int64:
         return min(self.first + policy.active, self.last + policy.idle)
@@ -73,6 +88,7 @@ struct Session(Copyable):
         return OPEN
 
     def observe(mut self, p: Packet, d: Int) -> Int:
+        self.initial_response = False
         self.first = min(self.first, p.ts)
         self.last = max(self.last, p.ts)
         if p.proto() != 6:
@@ -158,6 +174,6 @@ struct Flow[M: Metrics](Copyable):
         self.metrics = Self.M()
 
     def update(mut self, p: Packet) -> Int:
-        var d = Int(not self.session.key.forward(p))
+        var d = self.session.direction(p)
         self.metrics.update(p, d, self.session.last)
         return self.session.observe(p, d)
