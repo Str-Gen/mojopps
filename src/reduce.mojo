@@ -116,7 +116,10 @@ struct Cursor[M: Metrics](Copyable):
                     Int(self.sizes[d]),
                 )
                 ref m = rebind[Detailed](self.flow.metrics)
-                m.dirs[d].retrans += tmp.observe(p)
+                var added = tmp.observe(p)
+                comptime for side in range(2):
+                    if d == side:
+                        m.dirs[side].retrans += added
                 self.sizes[d] = Int32(tmp.n)
         cause = self.flow.update(p)
         if cause:

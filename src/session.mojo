@@ -103,7 +103,11 @@ struct Session(Copyable):
             elif bits == ACK | SYN:
                 self.expected = Int64(p.seq + 1)
             self.handshake = self.syn and covers(self.response, self.expected)
-        self.peers[d].observe(p)
+        # Direction is always 0 or 1. Constant field offsets let the
+        # optimizer separate each side of the session in the packet loop.
+        comptime for side in range(2):
+            if d == side:
+                self.peers[side].observe(p)
         if covers(self.peers[0].highest, self.peers[1].fin_end) and covers(
             self.peers[1].highest, self.peers[0].fin_end
         ):

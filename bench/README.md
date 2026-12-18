@@ -224,6 +224,14 @@ correct result with one inactive device, even when all keys happen to
 belong to one owner. JSON samples include per-child user and system time,
 CPU utilization as a percentage of one logical CPU and peak RSS in bytes.
 
+## Measuring tiled updates
+
+[Constant direction offsets](results/directions.md) compares a predecoded
+transaction with full CLI timings. The diagnostic `persistent.mojo`
+measures repeated grouping and aggregation into a fresh table. It
+requires one export per key. Use separate CLI comparisons for CSV,
+typed output and throughput from the capture file.
+
 ## Aggregating resident packets
 
 To isolate grouping and reduction, preload and decode a synthetic input once.

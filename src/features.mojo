@@ -216,10 +216,16 @@ struct Detailed(Metrics):
 
     def close_bulk(mut self):
         if self.bulk_count >= 4:
-            ref d = self.dirs[self.bulk_dir]
-            d.packets.add(Float64(self.bulk_count))
-            d.size.add(Float64(self.bulk_bytes))
-            d.duration.add(Float64(self.bulk_end - self.bulk_start) / 1000)
+            # Keep each side at a constant offset. Dynamic indexing of the
+            # large accumulator increased generated kernel size.
+            comptime for side in range(2):
+                if self.bulk_dir == side:
+                    ref d = self.dirs[side]
+                    d.packets.add(Float64(self.bulk_count))
+                    d.size.add(Float64(self.bulk_bytes))
+                    d.duration.add(
+                        Float64(self.bulk_end - self.bulk_start) / 1000
+                    )
         self.bulk_count = 0
 
     def close_active(mut self):
@@ -260,6 +266,8 @@ struct Detailed(Metrics):
             Float64(p.window),
         )
         self.all.add(p.ts, values)
-        self.dirs[direction].update(p, values)
+        comptime for side in range(2):
+            if direction == side:
+                self.dirs[side].update(p, values)
         self.flags |= p.flags
         self.icmp.add(p)
