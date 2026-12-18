@@ -131,6 +131,12 @@ use the target's warp width. Host formatting overlaps return transfers.
 
 The resident planner sizes its packet store, hash arrays, scan events, TCP
 history and output waves from free device memory and compiled type sizes.
+It budgets the old and new stores together only while growing. A single
+resident pass can address up to 2³⁰ records, keeping the one-based hash
+slots and their sentinels distinct in a 32-bit index. With `--stats`,
+`resident_budget` shows the initial byte and record limits. The
+`resident_records` line reports the actual count, allocated packet bytes,
+remaining free memory and number of passes before reduction.
 Use `--gpu-memory-mib N` to lower the resident flow budget. This excludes
 device context, driver caches and I/O buffers. `--gpu-partitions N` sets a
 minimum of 1 to 128 passes, in powers of two. Passes reuse one packet store.
@@ -148,8 +154,7 @@ Explicit I/O choices always keep the selected transport.
 `--window-mib N` controls the staged window size, default 8 MiB.
 Large positioned reads use up to `--threads` workers, including the
 fallback when the kernel denies io_uring. Use one worker for serial reads
-on a shared filesystem. Explicit
-`mmap`, `pread`, `uring` and `direct` modes are available. Direct mode
+on a shared filesystem. Explicit `mmap`, `pread`, `uring` and `direct` modes are available. Direct mode
 requests Linux `O_DIRECT` and requires filesystem support. The discrete
 path stages through registered host pages where available and transfers
 once per raw window. It does not perform storage-to-VRAM peer DMA.

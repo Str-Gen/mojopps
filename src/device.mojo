@@ -88,6 +88,15 @@ def _slots(n: Int, partitions: Int) -> Int:
     return Int(next_power_of_two(UInt32(ceildiv(n, partitions) * 2)))
 
 
+def per_record[M: Metrics]() -> Int:
+    """Grouping indices, spill mask and worst-case interval history."""
+    return (
+        4 * size_of[UInt32]()
+        + size_of[UInt8]()
+        + (size_of[Interval]() if M == Detailed else 0)
+    )
+
+
 def workspace[
     M: Metrics
 ](
@@ -98,9 +107,9 @@ def workspace[
     comptime row = size_of[Result[M]]()
     # Four record-index arrays and one routing mask. Reserve for a skewed
     # distribution in which every record needs interval scratch in one pass.
-    var fixed = n * (4 * size_of[UInt32]() + size_of[UInt8]())
+    var fixed = n * per_record[M]()
     fixed += scans * size_of[Tick]()
-    fixed += (n if M == Detailed else 1) * size_of[Interval]()
+    fixed += 0 if M == Detailed else size_of[Interval]()
     var required = 0 if discard else min(2 * MAX_RUN, 2 * n)
     var parts = minimum
     while parts <= 128:

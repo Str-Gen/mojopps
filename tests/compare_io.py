@@ -157,12 +157,12 @@ def budgets(exe, folder):
     fixture.write_bytes(HEADER + b"".join(records) * 2048 + records[0])
     cmd = [exe, "--stats", "-f", "basic", "--io", "pread", "--window-mib", "1"]
     expected = run([*cmd, "--backend", "cpu", fixture])
-    for mib, parts in [(1, 0), (32, 4), (64, 2), (128, 1)]:
+    for mib, parts in [(1, 0), (15, 8), (32, 4), (64, 2), (128, 1)]:
         actual = run([*cmd, "--backend", "gpu", "--gpu-memory-mib", str(mib), fixture])
         assert f"gpu_partitions {parts} " in actual.stderr, actual.stderr
         assert f"gpu_packets {131073 if parts else 0} " in actual.stderr, actual.stderr
         compare(expected.stdout, actual.stdout, mib)
-    print("4 GPU workspace comparisons passed")
+    print("5 GPU workspace comparisons passed")
 
 
 def sparse(exe, folder):

@@ -16,7 +16,7 @@ from features import Detailed
 from unsw import Unsw
 from export import Projection
 from table import Table
-from device import aggregate, workspace
+from device import aggregate, per_record, workspace
 from framing import try_window
 
 comptime HELP = """mojopps [options] [pcap] FILE...
@@ -240,7 +240,21 @@ def resident[
     # even the old and new packet buffers together must fit in the budget.
     comptime stride = size_of[Packet]()
     var budget = min(opt.budget, Int(free) * 7 // 8)
-    var limit = min(1 << 28, min(file.size // 16 + 1, budget // (2 * stride)))
+    # Slots use one-based UInt32 IDs. At a load factor of 1/2 even
+    # the largest single partition must round to at most 2**31 slots.
+    var limit = min(
+        1 << 30, min(file.size // 16 + 1, budget // (stride + per_record[M]()))
+    )
+    if opt.stats:
+        print(
+            "resident_budget",
+            budget,
+            "limit",
+            limit,
+            "stride",
+            stride,
+            file=stderr,
+        )
     if limit < 1:
         return False
     var packed = gpu.ctx.enqueue_create_buffer[DType.uint8](stride)
@@ -295,8 +309,13 @@ def resident[
                     if needed >= 65536 or reader.pos >= 8 << 20:
                         return False
                     estimate = min(estimate, 65536)
+                # Resize only if both allocations fit. A good first estimate
+                # no longer reserves a duplicate of the whole capture.
+                var room = min(limit, (budget - len(packed)) // stride)
+                if room < needed:
+                    return False
                 var capacity = min(
-                    limit,
+                    room,
                     max(
                         needed,
                         max(
@@ -354,6 +373,18 @@ def resident[
             budget,
             opt.projection.discard,
         )
+        if opt.stats:
+            print(
+                "resident_records",
+                report.records,
+                "bytes",
+                len(packed),
+                "remaining",
+                remaining,
+                "partitions",
+                report.partitions,
+                file=stderr,
+            )
         if not report.partitions:
             return False
         report.decoded, report.rows, report.reduced = aggregate[M](
