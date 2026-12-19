@@ -98,7 +98,7 @@ def parse_stats(stderr):
         "staged_exchange_bytes", "stream_files", "stream_tiles",
         "stream_staging_bytes", "stream_staging_slots",
         "stream_peak_keys", "stream_promoted", "stream_host_runs", "stream_repairs", "discarded_records",
-        "stream_ordered_runs", "stream_split_runs", "stream_overlaps",
+        "stream_ordered_runs", "stream_split_runs", "stream_partial_runs", "stream_overlaps",
     ):
         if key in row:
             row[key] = int(row[key])
@@ -163,10 +163,13 @@ def check_stream(row, args):
     runs = row.get("stream_host_runs", 0)
     # Older binaries omit both per-path counts. A partial set or fewer
     # packets than nonempty GPU runs cannot describe a committed table.
-    if "stream_ordered_runs" in row or "stream_split_runs" in row:
+    if any(k in row for k in ("stream_ordered_runs", "stream_split_runs", "stream_partial_runs")):
         ordered = row.get("stream_ordered_runs", -1)
         split = row.get("stream_split_runs", -1)
-        if min(ordered, split) < 0 or not 0 < ordered + split <= gpu:
+        # A partial run has at least one packet in each pass. It counts
+        # once as an ordered run. Older reports omit this subset.
+        partial = row.get("stream_partial_runs", 0)
+        if split < 0 or not 0 <= partial <= ordered or not 0 < ordered + split <= gpu - partial:
             raise RuntimeError(f"Invalid GPU run counts: {row}")
     overlaps = row.get("stream_overlaps", 0)
     serial = (args.gpus != 1 or getattr(args, "profile", False)

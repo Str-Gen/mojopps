@@ -662,6 +662,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             report.stream_ordered_runs,
             "stream_split_runs",
             report.stream_split_runs,
+            "stream_partial_runs",
+            report.stream_partial_runs,
             "stream_overlaps",
             report.stream_overlaps,
             "stream_repairs",

@@ -146,7 +146,8 @@ while the batch and partition counts report maxima.
 | `gpu_compacted` | Input records split into two stable owner sequences |
 | `peer_bytes`, `staged_exchange_bytes` | Logical payload by inter-device transport |
 | `stream_staging_bytes`, `stream_staging_slots` | Maximum retained host payload and slot count per active direction for a tiled link. Bytes include both directions. Peer transfers use zero. |
-| `stream_split_runs`, `stream_ordered_runs` | Nonempty GPU key ranges processed by separate direction passes or by the full ordered update. A key contributes once for each tile where it runs on the device. |
+| `stream_split_runs`, `stream_ordered_runs` | GPU key ranges completed by the direction passes, or requiring an ordered update for at least one packet. Each range counts once per tile. |
+| `stream_partial_runs` | Subset of ordered ranges with a nonempty prefix processed by the direction passes. |
 | `stream_overlaps` | Number of tiles reduced alongside the following read on a separate stream. Only completed files count. |
 | `exchange_s`, `group_s`, `publish_s` | Wall time in exchange, grouping through count retrieval, and reduction through publication |
 | `gpu_partitions` | Disjoint key passes over the device packet buffer, zero with the CPU flow table |
@@ -306,13 +307,13 @@ there is spare memory, the reader gathers up to 1 MiB of timestamps at
 a time. It checks every candidate group in input order. See the
 [clock measurements](bench/results/ownership.md#recovering-the-second-readers-clock).
 
-For detailed features, the GPU checks whether a session can continue
-through its whole range. It includes the last scan even if a skipped
-packet triggered that scan. When the check succeeds, one lane updates
-the session, interval histories and combined statistics in capture order.
-Two other lanes then update the direction-specific statistics, each in
-the same order. A possible close, timeout or early export keeps the
-entire update in a single lane. See [the tiled results](bench/results/continuation.md).
+For detailed features one lane updates the shared session, TCP histories
+and combined statistics in capture order. It records a direction bit for
+each packet it accepts. Two other lanes then update their own directions
+in the same order. A possible close or timeout sends the remaining
+packets to a single lane, starting with the uncertain packet. The check
+includes the final scan even if a skipped record triggered it. Early
+export keeps the entire run ordered. See [the tiled results](bench/results/continuation.md#interrupting-a-direction-pass).
 
 When a key has over 4,096 packets in a tile, its owner lends just that
 run and its saved TCP state to the CPU. The CPU preserves capture order

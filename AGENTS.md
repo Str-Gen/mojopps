@@ -107,9 +107,11 @@ the checked-out dependencies match the pinned commits.
   detailed statistics or session boundaries. Keep `_copy_core` and
   `side_runs` in sync with `Detailed.add[False]`, `Cursor.track` and
   `Direction.update`. Only the core pass touches interval histories and
-  cross-direction bulks on the split path. A rejected range goes to
-  the ordered pass before either direction is updated. Check the last
-  scan even when the last packet of a key predates that scan.
+  cross-direction bulks on the split path. Reuse spill tags only after
+  `resume` has consumed them. An ordered suffix begins at the first
+  uncertain packet. Its cursor must include the last accepted ordinal
+  and both direction histories. Check the last scan even when the last
+  packet of a key predates that scan.
 
 - Use `python tests/compare_tiled.py --require-overlap --require-split`
   on one GPU with two available streams. A pending tile still owns its

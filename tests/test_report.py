@@ -71,7 +71,11 @@ class Accounting(unittest.TestCase):
                    reducer="gpu", stream_ordered_runs=3, stream_split_runs=700,
                    stream_overlaps=5)
         check_stream(row, plan)
+        check_stream(dict(row, stream_partial_runs=0), plan)
+        check_stream(dict(row, stream_partial_runs=3, stream_split_runs=697), plan)
         for override in (dict(stream_ordered_runs=-1), dict(stream_split_runs=701),
+                         dict(stream_partial_runs=-1), dict(stream_partial_runs=1),
+                         dict(stream_partial_runs=4, stream_split_runs=690),
                          dict(stream_split_runs=0, stream_ordered_runs=0),
                          dict(stream_overlaps=-1), dict(stream_overlaps=6)):
             with self.assertRaises(RuntimeError):

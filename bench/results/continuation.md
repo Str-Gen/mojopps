@@ -56,6 +56,9 @@ rows.
 
 ## Updating directions independently
 
+This section covers the original whole-range decision at `80f147b`.
+[Interrupted runs](#interrupting-a-direction-pass) now take a different path.
+
 In a 100M-record resident transaction, 50.12 of 65.43 ms went into a
 single ordered update per key. A key with 100 packets forced one lane to
 hold both direction histories as well as the shared session. A first pass
@@ -178,3 +181,80 @@ result. Each block used 128 threads. The H200 limit was 64 warps per SM.
 Splitting reduced local storage while the core still reached the same
 register limit. These attributes describe compiled kernels. Only a
 separate utilization measurement can establish how busy the device was.
+
+## Interrupting a direction pass
+
+A single late reset used to send every packet in the group through
+the ordered update. Now the shared pass stops **before** the first
+uncertain packet. A previously observed FIN, a new FIN or RST, or a
+timestamp at or past the current deadline can cause that stop. The
+final scan time bounds earlier scans, including those from discarded
+packets. Early exports still select the ordered algorithm up front.
+
+The first pass saves the state index, fresh-session and suffix flags,
+accepted count and last original ordinal. An invalid claim publishes
+a sentinel. The direction pass skips invalid or empty prefixes. Each
+lane consumes one bit per accepted record in capture order. After the
+two lanes finish, the ordered pass resumes at the first unconsumed
+record with the updated histories. This works even for a new key in
+the current tile. No packet updates an accumulator twice.
+
+The two mapping words per group fit the space released by the grouping
+key and rank arrays. Each group writes direction bits at the start of
+its own range in the former spill mask. The host has finished with the
+mask before either consumer can reuse it. This avoids a separate
+per-packet allocation. The fixed control array grows by one UInt32.
+When the key budget cannot fit the index and flags, the ordered path
+still works. In the byte-mask prototype the core used 255 registers
+and 232 local bytes per thread, and the direction kernel used 153
+registers and zero local bytes.
+
+### Resident control
+
+These H200 measurements use the same captures as the preceding resident
+test. Each cell gives milliseconds, median ± sample SD of eleven trials
+after a warmup. The packet data are already decoded. The timer includes
+grouping, ordering, continuation, closing and count collection, with
+stage fences. It excludes table initialization and publication.
+All five builds separately matched the full 100M CPU CSV digest and
+all 12 smaller input digests.
+
+| Direction storage | 10M in one tile | 100M in one tile | 100M in four tiles |
+|---|---:|---:|---:|
+| Whole range or ordered | 3.863 ± 0.008 | 42.230 ± 0.413 | 52.009 ± 0.061 |
+| Two index lists | 3.187 ± 0.015 | 35.562 ± 0.047 | 44.792 ± 0.047 |
+| Bytes in the spill mask | 3.156 ± 0.013 | 35.312 ± 0.350 | 44.238 ± 0.201 |
+| Separate words | 3.135 ± 0.011 | 35.220 ± 0.300 | 44.178 ± 0.088 |
+| Inline or separate words | 3.129 ± 0.010 | 35.146 ± 0.041 | 43.905 ± 0.371 |
+
+The implementation uses the byte mask. A separate word array had
+little advantage on the dense case. The experiment packed the count
+in the high half of a word. The current source stores just the count.
+These figures belong to the tested prototypes. The combined CLI still
+needs a fresh H200 run.
+
+With 2,097,152 records interleaved over 32,768 keys, the last packet
+of each selected key carried a reset. Selection used the key modulo
+100 below the listed percentage. Times use the same protocol in µs.
+
+| Selection | Interrupted ranges | Whole range | Byte mask |
+|---|---:|---:|---:|
+| 0% | 0 | 1,396.2 ± 45.2 | 1,204.5 ± 35.0 |
+| 1% | 328 | 1,803.2 ± 56.4 | 1,198.0 ± 31.6 |
+| 25% | 8,200 | 2,102.6 ± 34.8 | 1,247.9 ± 34.5 |
+| 100% | 32,768 | 1,930.1 ± 32.5 | 1,482.5 ± 44.5 |
+
+A separate singleton case got slightly slower, from 13,856.0 ± 17.7
+to 13,920.3 ± 23.4 µs. No threshold based only on key count was added.
+
+For the dense control, build [persistent.mojo](../persistent.mojo) as in
+[the grouping probe](grouping.md#reproduction), then pass the 100M
+mixed header file followed by `100000000 1000000 25000000 32 11 wire`.
+Use `100000000` as the tile size for one tile. For a functional check,
+`python tests/compare_tiled.py --require-split --require-overlap`
+exercises interruptions at every offset in a short run, the regular
+run limit, backwards timestamps and clean projections. The tiled
+Parquet suite checks the same scan fixture across all six GPU schemas.
+`stream_partial_runs` counts ordered ranges that also consumed a
+prefix. Adding it to the two disjoint range counts would double-count
+those keys.

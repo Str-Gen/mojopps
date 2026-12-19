@@ -11,6 +11,61 @@ from compare_io import collisions, ipv4_hash, ng
 from compare_multi import counters, split_input
 
 
+def interrupted(kind):
+    """Stop the independent prefix at every offset of a 64-packet run."""
+    data = bytearray(HEADER)
+    for tile in range(6):
+        epoch = 1_700_000_000_000_000 + tile * 1_300_000
+        for i in range(8192):
+            visit, key = divmod(i, 128)
+            at = (key + 19 * tile) % 64
+            reverse = (key + visit + tile) % 2 if key % 3 else bool(visit % 9)
+            ts = epoch + i * 11
+            flags = 18 if visit == 0 and key % 4 else 16
+            if kind == "close":
+                if visit == at and (key < 64 or tile in (2, 4)):
+                    flags = 4 if key % 2 == 0 else 17
+                if visit == at + 1 and key < 64 and key % 2 == 0:
+                    flags = 18
+            elif kind == "scan":
+                if visit == at:
+                    ts += 5_000_000 + key % 3 - 1
+                elif visit == at + 1 and key % 7 == 0:
+                    ts -= 30_000_000
+                if i in (0, 3131, 8191) and tile in (1, 3):
+                    data.extend(record(epoch + 16_000_000, bytes(112)))
+                    continue
+            else:
+                if visit == at:
+                    ts -= 25_000_000
+                if visit + 1 == at and not key % 5:
+                    flags = 4
+            seq = (0xFFFFFF00 + (tile * 13 + visit) * 19) % 2**32
+            if key % 7 == 0:
+                seq = (seq - 19 * (visit % 4)) % 2**32
+            same = key == 127
+            packet = bytearray(frame(
+                56789 if same else 21000 + key, reverse, flags, seq, (seq + 19) % 2**32,
+                b"abc" if visit % 4 else b"", ipv6=key % 5 == 1, window=0 if visit % 11 == 0 else 37,
+            ))
+            if same:
+                packet[30:34] = packet[26:30]
+            data.extend(record(ts, packet.ljust(112, b"\0")))
+    return data
+
+
+def prefix_limits():
+    """Exercise all 4,096 regular positions with full, empty and partial directions."""
+    data = bytearray(HEADER)
+    for key, stop in enumerate((4096, 4095, 0, 1, 17, 33, 4096, 4095)):
+        for i in range(4096):
+            reverse = key % 2 if key < 4 else i % 2
+            seq = (0xFFFFFFF0 + i) % 2**32
+            p = frame(41000 + key, reverse, 4 if i == stop else 16, seq, 1, b"x")
+            data.extend(record(1_700_000_000_000_000 + 4096 * key + i, p.ljust(112, b"\0")))
+    return data
+
+
 def history(keys=3):
     """Wrap, promote both directions, overflow the 1024-range cap and revisit."""
     headers = [frame(k, proto=17) for k in range(500, 787)]
@@ -243,9 +298,11 @@ def verify(args, folder):
                 assert slots == retained == 0, stats
             split = int(stats["stream_split_runs"])
             ordered = int(stats["stream_ordered_runs"])
-            assert 0 < split + ordered <= int(stats["gpu_packets"]), stats
+            partial = int(stats["stream_partial_runs"])
+            assert 0 <= partial <= ordered, stats
+            assert 0 < split + ordered <= int(stats["gpu_packets"]) - partial, stats
             if "--early-export" in flags:
-                assert not split, stats
+                assert not split and not partial, stats
             overlaps = int(stats["stream_overlaps"])
             assert 0 <= overlaps < int(stats["stream_tiles"]), stats
             workers = int(command[command.index("--threads") + 1])
@@ -269,6 +326,24 @@ def verify(args, folder):
         stats = prove(absent(seed), ("absent", seed), ["-f", "rustiflow", *clocks], rust=True)
         if args.gpus == 2:
             assert min(int(stats[k]) for k in ("gpu0_packets", "gpu1_packets")) == 3, stats
+    for mode in ("close", "scan", "regress"):
+        flags = ["-f", "rustiflow", "--active-timeout", "18", "--idle-timeout", "4",
+                 "--expiration-check-interval", "5" if mode == "scan" else "60"]
+        stats = prove(interrupted(mode), ("interrupted", mode), flags, keys=32768,
+                      rust=True, extra=["--io", "pread"])
+        if args.require_split:
+            assert int(stats["stream_partial_runs"]) > 0, stats
+    for schema in ("cic", "nfstream"):
+        # Clean projections may produce multiple rows with the same exact
+        # fields. Compare these as multisets with the usual FP tolerances.
+        flags = ["-f", schema, "--active-timeout", "18", "--idle-timeout", "4",
+                 "--expiration-check-interval", "5", "--drop-contaminant-features"]
+        prove(interrupted("scan"), ("clean", schema), flags, keys=32768,
+              rust=True, extra=["--io", "pread"])
+    stats = prove(prefix_limits(), "prefix lengths", ["-f", "rustiflow"],
+                  rust=True, extra=["--io", "pread"])
+    if args.require_split:
+        assert int(stats["stream_partial_runs"]) > 0, stats
     runs = directions()
     for schema in ("rustiflow", "cic"):
         prove(runs, ("directions", schema), ["-f", schema, *deadlines], rust=True)

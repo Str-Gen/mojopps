@@ -53,7 +53,7 @@ def rates(samples, plan, size, traffic):
     )
     for key in ("device_init_s", "decode_s", "exchange_s", "group_s", "publish_s",
                 "stream_tiles", "stream_peak_keys", "peer_bytes", "staged_exchange_bytes",
-                "stream_split_runs", "stream_ordered_runs", "stream_overlaps",
+                "stream_split_runs", "stream_ordered_runs", "stream_partial_runs", "stream_overlaps",
                 "stream_staging_bytes", "stream_staging_slots",
                 "gpu0_packets", "gpu1_packets", "gpu0_decoded", "gpu1_decoded"):
         if all(key in r for r in samples):

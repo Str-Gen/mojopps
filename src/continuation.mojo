@@ -1,6 +1,7 @@
 """Resume a bidirectional reducer across independently grouped input tiles."""
 
 from std.atomic import Atomic
+from std.bit import count_trailing_zeros
 from std.sys import size_of
 from std.sys.info import align_of
 from max.gpu import global_idx, thread_idx, WARP_SIZE
@@ -9,9 +10,9 @@ from group import Bytes, MutableBytes, Input, Output
 from capture import Tick
 from session import Flow, Metrics, Policy, Session
 from features import Detailed, Direction, measurements
-from packet import Packet
+from packet import Packet, FIN, RST
 from history import Interval, MAX_INTERVALS
-from reduce import Cursor, Result, save, RunBounds
+from reduce import Cursor, Result, save
 
 # Tenants keep a compact history until either direction needs more room.
 # The large arena holds the same 1024 intervals per direction as History.
@@ -21,7 +22,8 @@ comptime KEYS = 0
 comptime ERROR = 1
 comptime LARGE = 2
 comptime REJECTED = 3
-comptime WORDS = 4
+comptime PARTIAL = 4
+comptime WORDS = 5
 # Keep sixteen final results in flight per warp on 32- and 64-lane targets.
 comptime CLOSE_LANES = max(1, WARP_SIZE // 16)
 
@@ -75,47 +77,20 @@ def _lookup(
     return -1
 
 
-@inline(.always)
-def _can_stream(
-    session: Session,
-    data: Bytes,
-    ids: Input,
-    length: Int,
-    scans: Bytes,
-    scan_count: UInt32,
-    policy: Policy,
-) -> Bool:
-    # The last scan also bounds every skipped-record event in this tile.
-    # A conservative refusal leaves the cursor for the ordered pass.
-    var bounds = RunBounds(session)
-    var packets = data.unsafe_bitcast[Packet]()
-    for j in range(length):
-        bounds.include(packets.unsafe_offset(Int(ids.unsafe_offset(j)[]))[])
-    if scan_count:
-        bounds.latest = max(
-            bounds.latest,
-            scans.unsafe_bitcast[Tick]()
-            .unsafe_offset(Int(scan_count) - 1)[]
-            .ts,
-        )
-    return bounds.uninterrupted(session, policy)
-
-
-# Only split when the key capacity fits in the low 29 bits. One word
-# per regular run connects the launches. A SERIAL run needs a complete
-# cursor update. UInt32.max rejects both consumers after a failed claim.
-# For the others, preserve the first SYN+ACK and reset stale directions
-# when the table entry is new or its previous session was closed.
+# Each regular group has two mapping words. The first holds the state
+# index and flags. FRESH discards stale per-direction fields. SERIAL
+# schedules ordered processing for a suffix, possibly the whole run.
+# The second word counts packets accepted before that suffix.
+# An invalid claim publishes only the all-ones sentinel.
 comptime SERIAL = UInt32(1 << 31)
-comptime RESPONSE = UInt32(1 << 30)
-comptime FRESH = UInt32(1 << 29)
+comptime FRESH = UInt32(1 << 30)
 
 
 def side_runs(
     data: Bytes,
     order: Input,
     groups: Input,
-    counts: Input,
+    tags: Bytes,
     starts: Input,
     mapping: Input,
     states: MutableBytes,
@@ -128,27 +103,35 @@ def side_runs(
     var side = Int(i >= Int(n))
     i -= side * Int(n)
     var word = mapping.unsafe_offset(i)[]
-    if word & SERIAL:
+    if word == UInt32.max:
+        return
+    var length = Int(mapping.unsafe_offset(Int(n) + i)[])
+    if not length:
         return
     var index = word & (FRESH - 1)
     var slot = Int(groups.unsafe_offset(i)[])
-    var ids = order.unsafe_offset(Int(starts.unsafe_offset(slot)[]))
+    var start = Int(starts.unsafe_offset(slot)[])
+    var ids = order.unsafe_offset(start)
     var packets = data.unsafe_bitcast[Packet]()
     var saved = states.unsafe_bitcast[Saved[Detailed]]().unsafe_offset(
         Int(index)
     )
-    # SAFETY: the core launch has published the session. One lane
-    # updates each disjoint direction. Neither lane writes the session.
-    ref session = saved[].cursor.flow.session
+    # SAFETY: the core launch has published this prefix. One lane
+    # updates each direction. The ordered launch follows on this stream.
     var dst = saved[].cursor.flow.metrics.dirs.unsafe_ptr().unsafe_offset(side)
     var local = Direction() if word & FRESH else dst[].copy()
-    for j in range(Int(counts.unsafe_offset(slot)[])):
-        var p = packets.unsafe_offset(Int(ids.unsafe_offset(j)[]))[]
-        var d = Int(
-            (j == 0 and (word & RESPONSE) != 0) or not session.key.forward(p)
-        )
-        if d == side:
+    # Each group uses its own segment of the former spill mask. Mask
+    # the final partial byte after complementing the direction bits.
+    for j in range(0, length, 8):
+        var bits = UInt32(tags.unsafe_offset(start + j // 8)[])
+        if not side:
+            bits = ~bits
+        bits &= UInt32.max >> UInt32(32 - min(8, length - j))
+        while bits:
+            var at = j + Int(count_trailing_zeros(bits))
+            var p = packets.unsafe_offset(Int(ids.unsafe_offset(at)[]))[]
             local.update(p, measurements(p))
+            bits &= bits - 1
     # The core pass has already written retransmissions and completed
     # bulks on both sides. A freshly opened direction still needs to
     # preserve those values. Copy only fields owned by update().
@@ -216,6 +199,7 @@ def continue_runs[
     results: MutableBytes,
     rows: Output,
     mapping: Output,
+    routed: MutableBytes,
     split: UInt32,
     n: UInt32,
     scan_count: UInt32,
@@ -232,20 +216,24 @@ def continue_runs[
     var i = global_idx.x
     if i >= Int(n):
         return
+    var begin = 0
+    var word = UInt32(0)
     if M == Detailed and not fast and split:
-        # Only the ordered pass may update a run with a possible
-        # session boundary. Never touch a failed reservation.
-        var word = mapping.unsafe_offset(i)[]
+        # Only ordered suffixes reach this launch. Never touch a failed
+        # reservation or visit an already-consumed packet twice.
+        word = mapping.unsafe_offset(i)[]
         if word == UInt32.max or not (word & SERIAL):
             return
+        begin = Int(mapping.unsafe_offset(Int(n) + i)[])
     # SAFETY: Runs provides group segments and original packet indices.
     var slot = Int(groups.unsafe_offset(i)[])
-    var ids = order.unsafe_offset(Int(starts.unsafe_offset(slot)[]))
+    var start = Int(starts.unsafe_offset(slot)[])
+    var ids = order.unsafe_offset(start)
     var packets = data.unsafe_bitcast[Packet]()
     var first = packets.unsafe_offset(Int(ids[]))[]
     var index: Int
     if M == Detailed and not fast and split:
-        index = Int(mapping.unsafe_offset(i)[] & (FRESH - 1))
+        index = Int(word & (FRESH - 1))
     else:
         index = _lookup(first, slots, keys, control, known, limit, mask)
         if index < 0:
@@ -259,6 +247,11 @@ def continue_runs[
     # SAFETY: the unique group for this key owns its state and history.
     var saved = states.unsafe_bitcast[Saved[M]]().unsafe_offset(index)
     var current = Saved[M](Cursor[M](first, policy), -1)
+    var bits = UInt32(0)
+    var clock = Int64(-1)
+    var prior_fin = False
+    var length = Int(counts.unsafe_offset(slot)[])
+    var accepted = length
     comptime if fast and M == Detailed:
         var fresh = index >= Int(known)
         if not fresh:
@@ -271,29 +264,21 @@ def continue_runs[
             else:
                 fresh = True
         ref session = current.cursor.flow.session
-        if not _can_stream(
-            session,
-            data,
-            ids,
-            Int(counts.unsafe_offset(slot)[]),
-            scans,
-            scan_count,
-            policy,
-        ):
-            mapping.unsafe_offset(i)[] = UInt32(index) | SERIAL
-            _ = Atomic[UInt32].fetch_add[ordering=.relaxed](
-                control.unsafe_offset(REJECTED), 1
+        # The last clock event conservatively covers all skipped records.
+        # Move to the ordinary pass at the first uncertain boundary.
+        if scan_count:
+            clock = (
+                scans.unsafe_bitcast[Tick]()
+                .unsafe_offset(Int(scan_count) - 1)[]
+                .ts
             )
-            return
-        # A first SYN+ACK can reverse even identical endpoints. Preserve
-        # that exception before session.observe() clears the flag.
-        mapping.unsafe_offset(i)[] = (
-            UInt32(index)
-            | (FRESH if fresh else 0)
-            | (RESPONSE if session.initial_response else 0)
+        prior_fin = (
+            session.peers[0].fin_end >= 0 or session.peers[1].fin_end >= 0
         )
+        word = UInt32(index) | (FRESH if fresh else 0)
     else:
-        if index < Int(known):
+        # The prefix may have initialized a key newer than known.
+        if begin or index < Int(known):
             current = saved[].copy()
     var intervals = scratch.unsafe_bitcast[Interval]()
     var extent = 2 * SHORT
@@ -305,9 +290,31 @@ def continue_runs[
             intervals = intervals.unsafe_offset(
                 2 * SHORT * Int(limit) + extent * current.page
             )
-    for j in range(Int(counts.unsafe_offset(slot)[])):
+    for j in range(begin, length):
         var idx = Int(ids.unsafe_offset(j)[])
         var p = packets.unsafe_offset(idx)[]
+        comptime if fast and M == Detailed:
+            if (
+                prior_fin
+                or p.flags & (FIN | RST)
+                or max(p.ts, clock)
+                >= current.cursor.flow.session.deadline(policy)
+            ):
+                # Stop before touching p, its interval and its clocks.
+                # Preserve the ordinal of the last accepted record.
+                word |= SERIAL
+                _ = Atomic[UInt32].fetch_add[ordering=.relaxed](
+                    control.unsafe_offset(REJECTED), 1
+                )
+                if not j:
+                    mapping.unsafe_offset(i)[] = word
+                    mapping.unsafe_offset(Int(n) + i)[] = 0
+                    return
+                _ = Atomic[UInt32].fetch_add[ordering=.relaxed](
+                    control.unsafe_offset(PARTIAL), 1
+                )
+                accepted = j
+                break
         comptime if M == Detailed:
             # One observation adds at most one interval. Promote *before*
             # a side could reach the other side's storage.
@@ -343,6 +350,10 @@ def continue_runs[
                 extent = 2 * LONG
         comptime if fast and M == Detailed:
             var d = current.cursor.flow.session.direction(p)
+            bits |= UInt32(d) << UInt32(j % 8)
+            if j % 8 == 7:
+                routed.unsafe_offset(start + j // 8)[] = UInt8(bits)
+                bits = 0
             current.cursor.track(p, d, intervals, extent)
             ref metrics = rebind[Detailed](current.cursor.flow.metrics)
             metrics.add[False](p, d, current.cursor.flow.session.last)
@@ -362,9 +373,12 @@ def continue_runs[
             )
     comptime if fast and M == Detailed:
         current.cursor.opened = True
-        current.cursor.previous = Int(
-            ids.unsafe_offset(Int(counts.unsafe_offset(slot)[]) - 1)[]
-        )
+        current.cursor.previous = Int(ids.unsafe_offset(accepted - 1)[])
+        if accepted % 8:
+            var j = accepted - 1
+            routed.unsafe_offset(start + j // 8)[] = UInt8(bits)
+        mapping.unsafe_offset(i)[] = word
+        mapping.unsafe_offset(Int(n) + i)[] = UInt32(accepted)
     if not scan_count:
         current.cursor.previous = -1
     # Saved holds only plain numeric state, never pointers into this tile.

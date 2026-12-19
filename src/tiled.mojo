@@ -491,6 +491,7 @@ def tiled_capture[
     report.stream_peak_keys = left.known
     report.stream_promoted = left.promoted
     report.stream_split_runs = left.separated
+    report.stream_partial_runs = left.partial
     report.stream_ordered_runs = left.grouped - left.separated
     var publishing = perf_counter()
     left.publish(ctx0, opt, output, report.device.stages)
@@ -500,6 +501,7 @@ def tiled_capture[
         report.stream_peak_keys = max(left.known, second.known)
         report.stream_promoted += second.promoted
         report.stream_split_runs += second.separated
+        report.stream_partial_runs += second.partial
         report.stream_ordered_runs += second.grouped - second.separated
         second.publish(
             gpu.partner.value().ctx, opt, output, report.device.stages

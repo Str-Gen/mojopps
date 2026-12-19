@@ -10,6 +10,7 @@ from capture import Tick
 from continuation import (
     Saved,
     FRESH,
+    PARTIAL,
     REJECTED,
     side_runs,
     continue_runs,
@@ -95,6 +96,7 @@ struct Ledger[M: Metrics](Movable):
     var candidates: Int
     var grouped: Int
     var separated: Int
+    var partial: Int
     var emitted: Int
 
     def __init__(out self, ctx: DeviceContext[], shape: Layout[Self.M]) raises:
@@ -104,6 +106,7 @@ struct Ledger[M: Metrics](Movable):
         self.candidates = 0
         self.grouped = 0
         self.separated = 0
+        self.partial = 0
         self.emitted = 0
         self.slots = ctx.enqueue_create_buffer[.uint32](shape.slots)
         self.keys = ctx.enqueue_create_buffer[.uint8](
@@ -158,21 +161,26 @@ struct Ledger[M: Metrics](Movable):
         self.candidates = 0
         self.grouped += runs.distinct
         if runs.distinct:
-            # Runs released two n-word key and rank arrays after
-            # grouping. The mapping fits in one of their budgets.
+            # Grouping released two n-word arrays, enough for two
+            # mapping words per regular run. resume has consumed every
+            # spill tag. Reuse its n bytes for directions, one bit per
+            # packet within each disjoint range of runs.order.
+            var routed = runs.spill.copy()
             var mapping = runs.totals.copy()
             var split = False
             comptime if Self.M == Detailed:
                 split = (
                     not is_defined["MOJOPPS_ORDERED_RUNS"]()
-                    and self.shape.keys <= Int(FRESH)
+                    and self.shape.keys < Int(FRESH)
                     and not policy.early
                 )
                 if split:
-                    mapping = ctx.enqueue_create_buffer[.uint32](runs.distinct)
+                    mapping = ctx.enqueue_create_buffer[.uint32](
+                        2 * runs.distinct
+                    )
                     self.candidates = runs.distinct
                     self.control.create_sub_buffer[.uint32](
-                        REJECTED, 1
+                        REJECTED, 2
                     ).enqueue_fill(0)
             comptime for turn in range(2 if Self.M == Detailed else 1):
                 comptime fast = Self.M == Detailed and turn == 0
@@ -193,6 +201,7 @@ struct Ledger[M: Metrics](Movable):
                         self.results,
                         self.rows,
                         mapping,
+                        routed,
                         UInt32(split),
                         UInt32(runs.distinct),
                         UInt32(count),
@@ -215,7 +224,7 @@ struct Ledger[M: Metrics](Movable):
                             data.packets,
                             runs.order,
                             runs.groups,
-                            runs.counts,
+                            routed,
                             runs.starts,
                             mapping,
                             self.states,
@@ -273,8 +282,12 @@ struct Ledger[M: Metrics](Movable):
         if self.candidates:
             # collect() waits for all passes. Only this tile's eligible
             # launches reset the counter, so ignore it on all other tiles.
-            if Int(info[REJECTED]) > self.candidates:
+            if (
+                info[PARTIAL] > info[REJECTED]
+                or Int(info[REJECTED]) > self.candidates
+            ):
                 raise Error("Invalid fallback run count")
+            self.partial += Int(info[PARTIAL])
             self.separated += self.candidates - Int(info[REJECTED])
             self.candidates = 0
         self.known = Int(info[KEYS])

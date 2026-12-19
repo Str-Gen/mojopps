@@ -136,16 +136,18 @@ def check(args, folder):
     if args.tiled:
         from compare_multi import counters, split_input
         from compare_long import variable_runs
-        from compare_tiled import directions
+        from compare_tiled import directions, interrupted
 
         clocks = [
             "--expiration-check-interval", "5", "--active-timeout", "18",
             "--idle-timeout", "4", "--output", "parquet",
         ]
         for label, generator in (
-            ("tiled", split_input), ("long", variable_runs), ("directions", directions)
+            ("tiled", split_input), ("long", variable_runs), ("directions", directions),
+            ("interrupted", lambda: interrupted("scan")),
         ):
-            opts = clocks if label == "directions" else [*clocks, "--early-export", "3"]
+            opts = [*clocks, "--early-export", "3"] if label in ("long", "tiled") else clocks
+            keys = 32768 if label == "interrupted" else 16384
             fixture.write_bytes(generator())
             for schema in SCHEMAS[:-1]:
                 for clean in (False, True):
@@ -154,7 +156,7 @@ def check(args, folder):
                         flags.append("--drop-contaminant-features")
                     run([args.rust, "--threads", "1", *flags, "--export-path", ref, "pcap", fixture])
                     result = run([
-                        *program(args, "gpu", schema), "--gpu-stream-keys", "16384", "--stats",
+                        *program(args, "gpu", schema), "--gpu-stream-keys", str(keys), "--stats",
                         "--gpu-tile-mib", "1", "--window-mib", "1", "--threads", "4",
                         *flags, "--export-path", actual, fixture,
                     ])
