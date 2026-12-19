@@ -2,9 +2,9 @@
 
 from std.bit import count_trailing_zeros
 from std.math import ceildiv
-from std.sys import size_of
+from std.sys import size_of, is_defined
 from max.gpu import WARP_SIZE, global_idx, thread_idx, block_idx
-from max.gpu.primitives import block
+from max.gpu.primitives import block, warp
 from max.gpu.host import DeviceContext, DeviceBuffer
 from flywheel import FileWindows, HostWindow
 from profile import Stages
@@ -19,37 +19,81 @@ comptime STEP = 32 * SLOTS
 comptime THREADS = 2 * SLOTS
 # A validated 64 MiB window plus lookahead leaves its top bit unused.
 comptime CHECK_CLOCK = UInt32(1 << 31)
+comptime _COOPERATIVE = (WARP_SIZE == 32 or WARP_SIZE == 64) and not is_defined[
+    "MOJOPPS_SCALAR_RESTARTS"
+]()
 
 
 @inline(.always)
-def seek(data: Bytes, var pos: Int, stop: Int, size: Int) -> Int:
-    """Filter eight byte-aligned candidates at a time, in order."""
+def _probe(data: Bytes, begin: Int, first: Int, stop: Int, size: Int) -> Int:
+    """Check up to eight consecutive starts within this interval."""
     comptime assert MAX_SNAP < (1 << 24)
+    if begin + 23 > size:
+        for i in range(max(first, begin), min(stop, begin + 8)):
+            if plausible(data, i, size):
+                return i
+        return stop
+    # SAFETY: begin can be as low as -7. The caller aligns the address of
+    # byte 7, and both words (bytes 7 through 22) are inside this allocation.
+    var p = data.unsafe_offset(begin + 7).unsafe_bitcast[UInt64]()
+    var a = p.unsafe_load[alignment=8]()
+    var b = p.unsafe_offset(1).unsafe_load[alignment=8]()
+    if not (a | b):
+        # Every candidate would have a zero captured length.
+        return stop
+    # Little-endian usec, captured and original lengths need zero high
+    # bytes at offsets 7, 11 and 15. Borrow can flag a neighbor. Verify
+    # all hits in order, discarding bytes outside this segment.
     comptime ones = UInt64(0x0101010101010101)
     comptime high = UInt64(0x8080808080808080)
-    while pos + 8 <= stop and pos + 23 <= size:
-        # Little-endian usec, captured and wire lengths each need a
-        # zero high byte. Offsets 7, 11 and 15 for all eight lanes fit
-        # in two unaligned loads, ending at pos + 22 inclusive.
-        var a = word[.uint64](data, pos + 7, False)
-        var b = word[.uint64](data, pos + 15, False)
-        var caps = (a >> 32) | (b << 32)
-        var bits = a | caps | b
-        # The subtraction marks every zero byte. A borrow can also flag
-        # a nonzero neighbor, so verify all hits with the scalar predicate.
-        var live = (bits - ones) & ~bits & high
-        # An all-zero region has no positive captured length.
-        if not (a | b):
-            live = 0
-        while live:
-            var guess = pos + Int(count_trailing_zeros(live)) // 8
-            if plausible(data, guess, size):
-                return guess
-            live &= live - 1
-        pos += 8
-    while pos < stop and not plausible(data, pos, size):
-        pos += 1
-    return pos
+    var bits = a | b | (a >> 32) | (b << 32)
+    var live = (bits - ones) & ~bits & high
+    while live:
+        var guess = begin + Int(count_trailing_zeros(live)) // 8
+        if first <= guess < stop and plausible(data, guess, size):
+            return guess
+        live &= live - 1
+    return stop
+
+
+@inline(.always)
+def seek[
+    cooperative: Bool = False
+](data: Bytes, first: Int, stop: Int, size: Int) -> Int:
+    """Return the first plausible restart or stop in lane order."""
+    # Align the address of the first high byte. The first possible
+    # position may be negative, but the load always starts at or after
+    # first. _probe discards any hits before first or at or after stop.
+    var pos = first - (((Int(data) & 7) + first + 7) & 7)
+    comptime lanes = WARP_SIZE if cooperative else 1
+    while pos < stop:
+        var begin = pos
+        comptime if cooperative:
+            begin += (thread_idx.x % WARP_SIZE) * 8
+        var candidate = stop
+        if begin < stop:
+            candidate = _probe(data, begin, first, stop, size)
+        comptime if cooperative:
+            # Even idle lanes join the vote and any broadcast. The
+            # lowest set bit selects the first hit in address order.
+            comptime mask = DType.uint64 if WARP_SIZE > 32 else DType.uint32
+            var live = warp.vote[mask](candidate < stop)
+            if live:
+                return Int(
+                    warp.shuffle_idx(
+                        UInt32(candidate), UInt32(count_trailing_zeros(live))
+                    )
+                )
+        else:
+            if candidate < stop:
+                return candidate
+        pos += 8 * lanes
+    return stop
+
+
+@inline(.always)
+def _search_width[repair: Bool]() -> Int:
+    return WARP_SIZE if _COOPERATIVE and not repair else 1
 
 
 def inspect_segments[
@@ -65,7 +109,8 @@ def inspect_segments[
     segments: UInt32,
     next_scan: Int64,
 ):
-    var i = global_idx.x
+    comptime lanes = _search_width[repair]()
+    var i = global_idx.x // lanes
     if i >= Int(segments):
         return
     # Distribute the remainder across segments. Giving it all to the
@@ -73,7 +118,7 @@ def inspect_segments[
     # even with ordinary minimum-sized UDP records.
     var pos = i * Int(width) + min(i, Int(longer))
     var stop = pos + Int(width) + Int(i < Int(longer))
-    # SAFETY: every segment owns four metadata words and a column of
+    # SAFETY: one thread per segment writes four metadata words and a column of
     # offsets. During repair the guesses come from a separate, immutable
     # allocation. No lane reads another lane's writes in this kernel.
     var dst = meta.unsafe_offset(i * 4)
@@ -92,7 +137,12 @@ def inspect_segments[
         pos = expected
     else:
         if i:
-            pos = seek(data, pos, stop, Int(size))
+            pos = seek[lanes > 1](data, pos, stop, Int(size))
+        # The whole warp must finish searching before any lane exits.
+        # Only the leader follows this candidate's chain. This applies
+        # to segment zero as well, even though its start is known.
+        if thread_idx.x % lanes:
+            return
     # A failed scan invalidates this candidate. Only a full exact chain
     # from offset zero can pass join_segments, even after repair.
     dst.unsafe_store[width=4](SIMD[DType.uint32, 4](0))
@@ -305,7 +355,9 @@ def try_window(
                 UInt32(span % segments),
                 UInt32(segments),
                 threshold,
-                grid_dim=blocks,
+                grid_dim=ceildiv(
+                    segments * _search_width[Bool(retry)](), THREADS
+                ),
                 block_dim=THREADS,
             )
         ctx.enqueue_function[join_segments](

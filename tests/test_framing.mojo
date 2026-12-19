@@ -5,9 +5,15 @@ from std.sys import size_of
 from std.math import ceildiv
 from capture import plausible, MAX_SNAP
 from group import Bytes, Output
-from max.gpu import global_idx
+from max.gpu import global_idx, thread_idx, WARP_SIZE
 from max.gpu.host import DeviceContext
-from framing import seek, THREADS, SLOTS, rank_blocks, decode_segments
+from framing import (
+    seek,
+    THREADS,
+    SLOTS,
+    rank_blocks,
+    decode_segments,
+)
 from packet import Packet
 
 
@@ -28,6 +34,84 @@ def _search(data: Bytes, hits: Output, count: UInt32):
         hits.unsafe_offset(i)[] = UInt32(
             seek(data.unsafe_offset(region * BYTES), first, stop, size)
         )
+
+
+def _cooperative(data: Bytes, hits: Output, groups: UInt32):
+    var i = global_idx.x // WARP_SIZE
+    if i < Int(groups):
+        var region = i % 16
+        var window = i // 16 % 5
+        var start = (i // 80) % 17
+        var length = Int(6144) - region % 8 - ((i // 80 // 17) % 65)
+        var stop = min(length, start + [1, 127, 263, 2051, 5889][window])
+        var found = seek[True](
+            data.unsafe_offset(region * 6144 + region % 8), start, stop, length
+        )
+        if thread_idx.x % WARP_SIZE == 0:
+            hits.unsafe_offset(i)[] = UInt32(found)
+
+
+def check_group(ctx: DeviceContext[]) raises:
+    comptime span = 6144
+    comptime groups = 16 * 5 * 17 * 65
+    var source = ctx.enqueue_create_host_buffer[.uint8](16 * span)
+    var hits = ctx.enqueue_create_host_buffer[.uint32](groups)
+    var data = ctx.enqueue_create_buffer[.uint8](16 * span)
+    var found = ctx.enqueue_create_buffer[.uint32](groups)
+    var bits: UInt32 = 30891
+    for i in range(len(source)):
+        bits = bits * 1664525 + 1013904223
+        source[i] = UInt8(
+            0 if i < span else 165 if i < 2 * span else bits >> 24
+        )
+    # Cover ties and late hits in separate rounds rather than overlapping
+    # the headers. Every possible candidate is checked independently below.
+    for i in range(2, 16):
+        var p = source.unsafe_ptr().unsafe_offset(i * span)
+        var x = [
+            15,
+            16,
+            19,
+            21,
+            30,
+            127,
+            128,
+            255,
+            262,
+            1028,
+            2048,
+            4095,
+            5120,
+            5844,
+        ][i - 2]
+        for j in range(4):
+            var words = SIMD[DType.uint32, 4](33, 999999, 48, 412)
+            p.unsafe_offset(x + 64 * j).unsafe_bitcast[UInt32]().unsafe_store[
+                width=4, alignment=1
+            ](words)
+    try:
+        ctx.enqueue_copy(data, source)
+        ctx.enqueue_function[_cooperative](
+            data,
+            found,
+            UInt32(groups),
+            grid_dim=ceildiv(groups * WARP_SIZE, THREADS),
+            block_dim=THREADS,
+        )
+        ctx.enqueue_copy(hits, found)
+    finally:
+        ctx.synchronize()
+    for i in range(groups):
+        var region = i % 16
+        var window = i // 16 % 5
+        var start = (i // 80) % 17
+        var length = span - region % 8 - ((i // 80 // 17) % 65)
+        var stop = min(length, start + [1, 127, 263, 2051, 5889][window])
+        var p = source.unsafe_ptr().unsafe_offset(region * span + region % 8)
+        while start < stop and not plausible(p, start, length):
+            start += 1
+        assert_equal(hits[i], UInt32(start))
+    print(groups, "cooperative searches passed")
 
 
 def check_search(ctx: DeviceContext[]) raises:
@@ -155,6 +239,7 @@ def check(
 def main() raises:
     var ctx = DeviceContext()
     check_search(ctx)
+    check_group(ctx)
     for n in [1, THREADS - 1, THREADS, THREADS + 1, THREADS * 2 + 5]:
         check(ctx, n, 0, 0, False)
         check(ctx, n, n - 1, 1, False)

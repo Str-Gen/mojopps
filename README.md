@@ -168,7 +168,9 @@ The CPU grows batches when the active flow table grows. `--batch N` fixes
 the record limit and disables this adaptation.
 
 **GPU.** Dense little-endian microsecond pcap windows can be indexed on the
-accelerator. A second kernel can repair an isolated bad guess by restarting
+accelerator. A [warp searches each segment](bench/results/restarts.md#combining-search-and-inspection)
+for the earliest plausible header. Its leader follows the record lengths.
+A second kernel can repair an isolated bad guess by restarting
 at the preceding segment's end. It reads the original guesses from a separate
 buffer, so corrections never propagate unchecked. Every segment must join
 its predecessor exactly. Workgroups validate links and compute local ranks.

@@ -10,7 +10,7 @@ little help when most of the window was spent copying data.
 The fast path needs classic little-endian pcap with microsecond timestamps.
 For each candidate the subsecond field is below one million and
 `0 < captured <= original <= MAX_SNAP` is necessary for a speculative
-restart. Each of the three high bytes must therefore be zero. Two unaligned
+restart. Each of the three high bytes must therefore be zero. Two
 64-bit loads cover those bytes for eight consecutive candidate positions.
 Testing for zero bytes in their bitwise union skips most payload positions.
 A borrow may yield extra candidates. The original two-header check tests
@@ -71,6 +71,98 @@ window. It regressed zero padding to 598 µs from 565. A second version
 checked for all-zero padding and reached 152 µs on random content and
 207 on zeros. Its header result was 122 µs. Reducing the number of
 offset slots to one warp caused refusals on full-frame windows.
+
+## Searching for restarts with a warp
+
+On full frames, a lane could spend hundreds of iterations looking for
+the next record. At a 24 MiB window and 2,048 bytes per segment, even
+a full window launches only 12,288 search threads in the single-lane
+implementation. We tested one warp per segment on an H200. Each lane
+checks a short interval. Every lane votes, even if its interval is
+empty. A broadcast from the first successful lane recovers the first
+plausible start. In this first experiment a separate launch walked the records as before.
+The guesses occupy the first word of each unused repair entry. The
+stream orders all reads of these words before the repair pass.
+
+The table reports median ± sample SD in microseconds per cached
+window. We used the [same probe](#isolating-the-work) with
+`build/index "$p" 24 48 9 4`. One process per build and input ran in
+shuffled order. It warmed up once per window and measured nine blocks
+of 48 passes, taking the mean across four consecutive windows in each
+block. The header and 96-byte captures had 100M packets and 1M keys.
+The three full captures had 10M packets and 100,000 keys with the
+same underlying packet lengths. All five used sampled directions,
+interleaved keys and seed 42. The first window held 366,621 records
+for headers, 235,582 at 96 bytes and 29,468 on full frames.
+
+| Search per segment | Headers | Snap 96 | Full, fill | Full, random | Full, zeros |
+|---|---:|---:|---:|---:|---:|
+| One lane | 106.77 ± 0.19 | 91.67 ± 0.17 | 182.90 ± 0.19 | 182.19 ± 0.27 | 201.75 ± 1.98 |
+| One lane, 8 decode lanes | 112.10 ± 0.18 | 93.45 ± 0.21 | 177.82 ± 0.18 | 177.78 ± 0.27 | 195.43 ± 2.07 |
+| Warp, 8 positions per lane | 105.46 ± 0.17 | 84.88 ± 0.16 | 62.53 ± 0.14 | 60.79 ± 0.21 | 61.05 ± 0.23 |
+| Warp, 16 positions per lane | 113.00 ± 0.18 | 93.46 ± 0.18 | 62.22 ± 0.50 | 62.14 ± 0.39 | 65.19 ± 0.39 |
+| Warp, 64 positions per lane | 195.44 ± 3.96 | 185.39 ± 0.17 | 158.91 ± 0.25 | 158.43 ± 0.17 | 166.82 ± 0.23 |
+| Warp, 8 positions, aligned | 102.59 ± 0.13 | 83.41 ± 0.21 | 54.64 ± 0.23 | 55.47 ± 0.41 | 58.53 ± 0.41 |
+| Aligned, 8 decode lanes | 106.69 ± 0.25 | 85.73 ± 0.17 | 54.55 ± 0.18 | 52.44 ± 0.20 | 52.74 ± 0.22 |
+| Aligned, 4 KiB segment | 127.97 ± 3.93 | 99.67 ± 0.27 | 47.90 ± 0.45 | 47.25 ± 0.66 | 50.56 ± 0.31 |
+| One lane, 8 KiB segment | refused | refused | 110.12 ± 0.18 | 111.38 ± 0.10 | 128.25 ± 0.19 |
+| Warp, 16 positions, 8 KiB segment | refused | refused | 48.99 ± 0.18 | 48.40 ± 0.17 | 51.63 ± 0.23 |
+
+The aligned version rounds down the address of the first high byte,
+so its two 64-bit loads can start before the first high byte by at
+most seven bytes. The eight possible starts can therefore include
+positions before the segment. We discard them and check the remaining
+candidates in increasing order. The first load is always inside the
+capture. A short tail goes through the scalar predicate.
+
+Six of 75 configurations declined the first window. Both dense inputs
+exceeded the 64-record limit for 8 and 16 KiB single-lane segments and
+for the 8 KiB cooperative variant. Those trials have no timing. The
+4 KiB aligned variant won on full frames but slowed the header input.
+The 2 KiB aligned search with the original decode width improved all
+five medians. These timings omit the read and bulk transfer. They do
+not imply a threefold gain for the command.
+
+### Combining search and inspection
+
+A second sweep used the same five inputs and the same timing and
+verification procedure. All 40 combinations passed. The scalar
+control still used the original unaligned high-byte loads. The
+first warp implementation from the table above used a separate
+search launch. The other versions share one aligned eight-position
+probe for full and short intervals and use 2 KiB segments.
+
+| Schedule | Headers | Snap 96 | Full, fill | Full, random | Full, zeros |
+|---|---:|---:|---:|---:|---:|
+| One lane, original | 106.26 ± 4.07 | 91.88 ± 0.24 | 182.78 ± 2.11 | 182.61 ± 2.00 | 200.40 ± 1.90 |
+| First aligned warp | 103.57 ± 3.49 | 83.44 ± 0.17 | 55.74 ± 0.55 | 54.42 ± 0.15 | 59.36 ± 0.48 |
+| One lane, aligned | 104.74 ± 3.96 | 91.49 ± 0.08 | 101.13 ± 0.13 | 100.83 ± 0.31 | 118.10 ± 0.16 |
+| Combined, 64 decode lanes | 102.99 ± 0.21 | 81.58 ± 0.15 | 51.33 ± 0.20 | 51.11 ± 0.18 | 50.76 ± 0.21 |
+| Separate, 16 decode lanes | 103.35 ± 3.87 | 85.96 ± 0.16 | 51.96 ± 0.24 | 51.93 ± 0.20 | 52.56 ± 0.19 |
+| Separate, 8 decode lanes | 105.57 ± 3.64 | 85.39 ± 0.13 | 50.15 ± 0.51 | 49.96 ± 0.43 | 52.11 ± 0.14 |
+| Combined, 8 decode lanes | 108.10 ± 3.86 | 83.77 ± 0.17 | 43.68 ± 0.18 | 42.84 ± 0.24 | 45.11 ± 0.24 |
+| Separate, 64 decode lanes | 102.84 ± 3.90 | 83.99 ± 0.21 | 52.53 ± 0.23 | 52.58 ± 0.24 | 53.04 ± 0.24 |
+
+The combined schedule launches one warp per segment on devices with
+32- or 64-lane warps. After all lanes agree on the earliest candidate,
+only the leader walks the chain. For the first segment it starts at
+zero. Only the leader writes guesses and offsets. The second kernel
+still assigns one thread per segment for isolated repairs. It reads
+the original guesses from a separate buffer.
+
+Keeping two warps of decode lanes per segment gave a good result across
+record densities. Using eight lanes won on full frames and slowed the
+header case. The combined schedule avoids a launch and scratch exchange.
+Compile with `-D MOJOPPS_SCALAR_RESTARTS` to keep the aligned checks
+but search with one lane.
+
+`pixi run --locked test-framing` compares 131,072 single-lane and
+88,400 cooperative searches with the scalar predicate. The latter vary
+the base address, offset, tail length, stop point and placement of
+plausible headers. The task also checks ranks and rejection, including
+complete windows with forged headers near a block boundary. A bad
+chain or insufficient output capacity must leave the destination
+untouched, even when reusing the same scratch after a success.
 
 ## Transfer alternatives
 

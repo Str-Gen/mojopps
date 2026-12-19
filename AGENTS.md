@@ -58,6 +58,9 @@ the checked-out dependencies match the pinned commits.
 - Run `pixi run --locked test-framing` after changes to segment inspection
   or rank calculation. Its chain test covers adjacent false starts across
   a block boundary, a short destination and reuse after refusal.
+  The warp must agree on the first plausible header before its leader
+  walks the chain. Check the same windows with
+  `-D MOJOPPS_SCALAR_RESTARTS` for the one-lane search.
   Every lane participates in block scans. Reject
   the whole segment chain before any packet write on a bad link or
   insufficient room. The host may read ranks or reuse the scratch only
