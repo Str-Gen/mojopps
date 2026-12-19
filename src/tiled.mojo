@@ -1,6 +1,7 @@
 """Bounded streaming with persistent, capture-wide GPU ownership."""
 
 from std.sys import size_of, stderr
+from schedule import try_pair
 from std.time import perf_counter
 from backend import GPU
 from capture import MAX_SNAP, Tick
@@ -101,12 +102,32 @@ def _pair[
     var data0 = RecordSet(split.first.copy(), n0, Span(split.first_ticks))
     var data1 = RecordSet(split.second.copy(), n1, Span(split.second_ticks))
     var spilling = stats.now()
-    if a.spilled and not resume(ctx, left, a, data0, opt.policy, opt.workers):
-        return _reject(opt, report, "spill", a.spilled)
-    if b.spilled and not resume(
-        other, right, b, data1, opt.policy, opt.workers
-    ):
-        return _reject(opt, report, "spill", b.spilled)
+    if a.spilled and b.spilled:
+        # Distinct owners have private streams, ledgers and tag ranges.
+        # Both subtrees join before the common end-of-tile clock sweep.
+        # --threads reserves at least one worker per requested GPU.
+        debug_assert(opt.workers >= 2)
+        var first = Pointer(to=left)
+        var second = Pointer(to=right)
+        var policy = opt.policy
+        var workers = opt.workers
+
+        def lend(i: Int) raises {imm} -> Bool:
+            if i:
+                return resume(other, second[], b, data1, policy, workers // 2)
+            return resume(ctx, first[], a, data0, policy, (workers + 1) // 2)
+
+        if not try_pair(lend):
+            return _reject(opt, report, "spill", a.spilled + b.spilled)
+    else:
+        if a.spilled and not resume(
+            ctx, left, a, data0, opt.policy, opt.workers
+        ):
+            return _reject(opt, report, "spill", a.spilled)
+        if b.spilled and not resume(
+            other, right, b, data1, opt.policy, opt.workers
+        ):
+            return _reject(opt, report, "spill", b.spilled)
     if a.spilled or b.spilled:
         _ = stats.lap["spill"](spilling)
     left.advance(ctx, a, data0, last, final, opt.policy, stats)

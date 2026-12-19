@@ -67,6 +67,11 @@ description = "Check GPU handoff for oversized per-key runs, including tag exhau
 cmd = "python tests/compare_long.py --limits"
 depends-on = ["build", "reference"]
 
+[tasks.test-handoff]
+description = "Check bounded gathers, stable key tags and paired worker failures"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_handoff.mojo"
+depends-on = ["deps"]
+
 [tasks.test-history]
 description = "Compare rotating TCP history with the ordered host list"
 cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I packages/flywheel/src tests/test_history.mojo"
@@ -89,7 +94,7 @@ depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", 
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
-depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-long"]
+depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-handoff", "test-long"]
 
 [dependencies]
 max = ">=26.8.0,<26.9"

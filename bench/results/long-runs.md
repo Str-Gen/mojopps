@@ -24,7 +24,10 @@ carrying half the traffic, the CPU alone still won.
 * The host reads a mask of one byte per record for an affected owner.
   It stages up to 65,536 selected packets. A single oversized key uses
   2,048 temporary result rows at most. With several keys the upper bound
-  is 16,384 rows. The existing per-key TCP history contract still applies.
+  is twice the smaller of the gather size and the per-owner key limit.
+  At 1,728 bytes per detailed row this reserves at most 216 MiB per
+  affected owner. Only occupied slots need initialization. The existing
+  per-key TCP history contract still applies.
   There is no cross-capture state. Count-only exports use a host-sized
   total across tiles.
 
@@ -119,9 +122,9 @@ do useful work. `bench/run.py --require-gpu` always rejects host aggregation.
 ## Scheduling independent keys
 
 The original handoff updated one cursor at a time in capture order across
-all keys. Only packets with the same tag require that order. The revised
-handoff counts the tags in each batch of up to 8,192 gathered packets,
-computes prefix ends, and fills a 16-bit index array backwards. Each worker
+all keys. Only packets with the same tag require that order. The first parallel
+handoff counted the tags in each batch of up to 8,192 gathered packets,
+computed prefix ends and filled a 16-bit index array backwards. Each worker
 claims a whole range of indices for a single verified key. The cursor and
 its two sets of intervals belong exclusively to that worker until the join.
 Rows claim separate slots with the existing atomic counter. Every packet
@@ -241,3 +244,45 @@ build/mojopps --backend gpu --io pread --window-mib 4 --threads 64 \
   --length-source wire -f rustiflow --output csv --header --stats \
   --export-path /dev/null "$work/gaps.pcap"
 ```
+
+## Gathering a full batch on each owner
+
+On the [two H200s](../machine.md), a batch of 8,192 records led to
+frequent worker joins. The new handoff gathers up to 65,536 positions in
+one pass. Little-endian hosts use SIMD to validate the mask, then extract
+the selected positions from low bit to high. Partial vectors and the
+last few available positions use the scalar walk. A 16-bit index still
+covers every position. With multiple tags the workers now consume the
+whole gather together. One tag keeps the smaller result reserve.
+
+When both owners have work they split the host thread budget. Both finish
+before the first error is propagated, the transaction retries, or either
+device resumes its ordinary groups. The common path with no spill launches
+no host worker. Run `pixi run --locked test-handoff` to check malformed
+masks, the 65,536-position boundary, stable ranges and paired failures.
+
+The control was `454ddaa`. The prototype used full gathers and concurrent
+owners with the original TCP interval storage. These are **mixed CPU/GPU**
+runs, with 64 host threads, 16 MiB positioned reads, 512 MiB tiles,
+100,000 keys per owner and a 120,000 MiB device budget. Other settings
+match the recipe above. For two devices add `--gpus 2 --gpu-exchange peer`.
+Every CSV matched the sorted CPU digest. Times are fresh-process median
+seconds ± sample SD across seven rotated trials after warmup.
+
+| Capture | H200s | Host packets | Control s | Full gather s | Control → full gather Mpps | CPU cores | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 100M tail | 1 | 12,500,000 | 2.3051 ± .1530 | 2.0273 ± .1009 | 43.38 → 49.33 | 5.05 → 6.03 | 326 → 305 |
+| 100M tail | 2 | 12,500,000 | 2.6981 ± .0794 | 1.8319 ± .0604 | 37.06 → 54.59 | 3.95 → 4.71 | 413 → 460 |
+| 40M elephant-2 | 1 | 20,000,000 | 2.6201 ± .1250 | 2.2072 ± .0350 | 15.27 → 18.12 | 2.42 → 2.49 | 332 → 308 |
+| 40M elephant-8 | 1 | 20,000,000 | 2.5521 ± .1448 | 2.1661 ± .0992 | 15.67 → 18.47 | 4.23 → 3.73 | 333 → 310 |
+| 40M elephant-8 | 2 | 20,000,000 | 3.1500 ± .0694 | 2.1282 ± .0551 | 12.70 → 18.79 | 2.90 → 3.14 | 416 → 468 |
+| 40M elephant-100 | 1 | 19,629,679 | 2.2174 ± .0993 | 1.7357 ± .0456 | 18.04 → 23.05 | 4.85 → 6.65 | 328 → 305 |
+| 40M elephant-100 | 2 | 20,000,000 | 2.7421 ± .1746 | 1.6072 ± .0297 | 14.59 → 24.89 | 3.85 → 4.93 | 410 → 466 |
+
+For the 40M cases generate 40,000,000 records and 100,000 keys with
+the named family. Every second packet cycles through the specified
+number of hot keys. A short last tile kept some of those packets on
+the device with one owner. Host counts match within each comparison.
+For 100M tail on two devices, grouping fell from 1.117 to 0.365 s.
+The higher peak memory reflects overlapping host work. Neither speedup
+requires a change in packet order within any flow.

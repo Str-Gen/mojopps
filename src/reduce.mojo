@@ -2,7 +2,8 @@
 
 from max.gpu import global_idx
 from std.atomic import Atomic
-from std.sys import size_of
+from std.sys import size_of, is_gpu
+from std.memory import unsafe_memset
 from group import Bytes, MutableBytes, Input, Output
 from capture import Tick
 from session import Metrics, Flow, Policy, Session, SHUTDOWN, OPEN
@@ -30,6 +31,10 @@ def save[
     # SAFETY: each output slot is initialized once. If a batch fills
     # the arena the host retries without publishing a partial result.
     if i < capacity:
+        # Clear padding on the host only for slots actually transferred.
+        comptime if not is_gpu():
+            comptime stride = size_of[Result[M]]()
+            unsafe_memset(results.unsafe_offset(Int(i) * stride), 0, stride)
         results.unsafe_bitcast[Result[M]]().unsafe_offset(Int(i)).unsafe_write(
             Result[M](flow.copy(), Int64(cause))
         )

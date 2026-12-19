@@ -1,8 +1,10 @@
 """Resume very long runs on the host without abandoning ordinary GPU keys."""
 
 from std.math import ceildiv
-from std.sys import size_of
-from std.memory import unsafe_memset
+from std.sys import size_of, simd_width_of
+from std.bit import count_trailing_zeros
+from std.sys.info import Endian
+from std.memory import pack_bits
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
 from continuation import Saved, _lookup, SHORT, LONG, LARGE
@@ -108,6 +110,54 @@ def _sync_states[
             ctx.synchronize()
 
 
+def _select_tags(
+    mask: ImmSpan[UInt8, _],
+    count: Int,
+    var pos: Int,
+    width: Int,
+    mut selected: List[UInt32],
+    tags: MutSpan[UInt8, _],
+) -> Int:
+    """Gather the next ordered run of indices. Return -1 on an invalid tag."""
+    debug_assert(0 < count <= MAX_LONG and 0 <= pos <= len(mask))
+    debug_assert(width > 0 and (count == 1 or len(tags) >= width))
+    selected.clear()
+    # pack_bits maps the first lane to the low bit on little-endian hosts.
+    # Limit the mask to one unsigned integer. Each vector must fit both
+    # the remaining input and the available slots even if every tag matches.
+    comptime if Endian.native() == .little:
+        comptime lanes = min(64, max(8, simd_width_of[DType.uint8]()))
+        # SAFETY: unaligned loads stay within this validated mask.
+        while pos + lanes <= len(mask) and len(selected) + lanes <= width:
+            var chunk = (
+                mask.unsafe_ptr()
+                .unsafe_offset(pos)
+                .unsafe_load[width=lanes, alignment=1]()
+            )
+            if pack_bits(chunk.eq(1) | chunk.gt(UInt8(count + LONG_TAG - 1))):
+                return -1
+            var picks = pack_bits(chunk.ge(LONG_TAG))
+            while picks:
+                var index = pos + Int(count_trailing_zeros(picks))
+                if count > 1:
+                    tags[len(selected)] = mask[index] - LONG_TAG
+                selected.append(UInt32(index))
+                picks &= picks - 1
+            pos += lanes
+    while pos < len(mask) and len(selected) < width:
+        if mask[pos] == 1:
+            return -1
+        if mask[pos] >= LONG_TAG:
+            var tag = mask[pos] - LONG_TAG
+            if Int(tag) >= count:
+                return -1
+            if count > 1:
+                tags[len(selected)] = tag
+            selected.append(UInt32(pos))
+        pos += 1
+    return pos
+
+
 def _group_by_tag(
     tags: ImmSpan[UInt8, _],
     starts: MutSpan[Int, _],
@@ -201,32 +251,24 @@ def resume[
     var packets = List[Packet](unsafe_uninit_length=width)
     var tags = List[UInt8](unsafe_uninit_length=width if count > 1 else 0)
     comptime GRAIN = 1024
-    # Amortize the join across up to eight workers. A single elephant
-    # needs neither sorting nor a second worker.
-    var batch = min(width, GRAIN if count == 1 else 8 * GRAIN)
+    # A single cursor needs no sorting. For independent keys, amortize
+    # the worker join over the full gather. The last index fits UInt16.
+    var batch = min(width, GRAIN) if count == 1 else width
     var starts = List[Int](unsafe_uninit_length=count + 1)
     var order = List[UInt16](unsafe_uninit_length=batch)
     # One step can close a session and save its replacement.
     var capacity = min(ledger.shape.rows, 2 * batch)
+    # Only initialized slots enter the DMA below. save() also clears
+    # their padding so an empty result need not touch the entire reserve.
     var rows = List[Result[M]](unsafe_uninit_length=max(1, capacity))
     var result = rows.unsafe_ptr().unsafe_bitcast[UInt8]()
     comptime row = size_of[Result[M]]()
-    unsafe_memset(result, 0, len(rows) * row)
     var pos = 0
     var emitted = ledger.emitted
     while pos < data.count:
-        selected.clear()
-        while pos < data.count and len(selected) < width:
-            if mask[pos] == 1:
-                return False
-            if mask[pos] >= LONG_TAG:
-                var tag = mask[pos] - LONG_TAG
-                if Int(tag) >= count:
-                    return False
-                if count > 1:
-                    tags[len(selected)] = tag
-                selected.append(UInt32(pos))
-            pos += 1
+        pos = _select_tags(Span(mask), count, pos, width, selected, Span(tags))
+        if pos < 0:
+            return False
         var n = len(selected)
         if not n:
             break

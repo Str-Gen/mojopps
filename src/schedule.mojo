@@ -25,3 +25,25 @@ def distribute[F: def(Int) -> None](work: F, count: Int, workers: Int):
             task = Int(Atomic[Int64].fetch_add[ordering=.relaxed](ptr, 1))
 
     parallelize(run, workers, workers)
+
+
+def try_pair[F: def(Int) raises -> Bool](work: F) raises -> Bool:
+    """Finish both independent tasks before propagating errors or refusals."""
+    var accepted = Array[Bool, 2](fill=False)
+    var failures: Array[Optional[Error], 2] = [None, None]
+    var done = accepted.unsafe_ptr()
+    var errors = failures.unsafe_ptr()
+
+    def run(i: Int) {imm}:
+        # SAFETY: each task writes only its own slot. Both arrays and
+        # all borrowed captures remain live until the synchronous join.
+        try:
+            done.unsafe_offset(i)[] = work(i)
+        except err:
+            errors.unsafe_offset(i)[] = err^
+
+    parallelize(run, 2, 2)
+    for i in range(2):
+        if failures[i]:
+            raise failures[i].take()
+    return accepted[0] and accepted[1]
