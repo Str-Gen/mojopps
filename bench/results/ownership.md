@@ -128,3 +128,74 @@ routing, the corresponding split builds with the original routing took
 2.5652 ± .1504, 2.3227 ± .0804 and 2.2597 ± .1876 s respectively.
 Reducing the cost of routing in isolation did not guarantee a wall-time
 gain. The last two designs also require retaining more packet storage.
+
+## Repeating the six controls with the combined prototype
+
+The [four-billion-packet experiment](expedition.md) changed the flow
+layout, CSV writer and routing. We repeated the six comparisons above
+using that prototype, with the same worker counts, flags, warmup and
+rotation. Only the worker entry point changed to select the ordinal and
+record both native timestamps. Its executable SHA-256 was
+`ddb987bceaaeadb7fc0c1e7e112e09f776c82d447dd9b3f1ba7891f6cf9cfb0d`.
+The worker on either ordinal and the routed build matched the CPU
+digest of each file. Every packet was decoded and reduced on a GPU.
+The span of two separate processes includes any gap between their
+native start times. Times are median ± sample SD across seven trials.
+
+| Records per file | Case | Files | Wall s | Span s | Wall Mpps | Span Mpps |
+|---|---|---:|---:|---:|---:|---:|
+| 100M | One independent worker | 1 | 1.4355 ± 0.1132 | 0.5808 ± 0.0505 | 69.66 | 172.17 |
+| 100M | Two independent workers | 2 | 1.8486 ± 0.1517 | 0.7239 ± 0.0540 | 108.19 | 276.28 |
+| 100M | One GPU | 1 | 1.4468 ± 0.1396 | 0.5061 ± 0.0516 | 69.12 | 197.59 |
+| 100M | Two owners | 1 | 1.7277 ± 0.0795 | 0.5347 ± 0.0311 | 57.88 | 187.01 |
+| 100M | One GPU sequentially | 2 | 1.7384 ± 0.1569 | 0.9037 ± 0.0363 | 115.05 | 221.31 |
+| 100M | Two owners sequentially | 2 | 1.9586 ± 0.1380 | 0.8844 ± 0.0596 | 102.11 | 226.13 |
+| 4,294,967,313 | One independent worker | 1 | 10.8233 ± 0.1418 | 9.9365 ± 0.0986 | 396.83 | 432.24 |
+| 4,294,967,313 | Two independent workers | 2 | 12.5336 ± 0.3860 | 11.2750 ± 0.2842 | 685.35 | 761.86 |
+| 4,294,967,313 | One GPU | 1 | 10.7714 ± 0.2167 | 9.8314 ± 0.0785 | 398.74 | 436.86 |
+| 4,294,967,313 | Two owners | 1 | 7.4466 ± 0.3474 | 6.0265 ± 0.3568 | 576.77 | 712.68 |
+| 4,294,967,313 | One GPU sequentially | 2 | 20.1368 ± 0.1018 | 19.2862 ± 0.1151 | 426.58 | 445.39 |
+| 4,294,967,313 | Two owners sequentially | 2 | 13.2697 ± 0.3113 | 11.9391 ± 0.2893 | 647.33 | 719.48 |
+
+The two independent workers' processing intervals overlapped by
+0.69 s at 100M and 10.50 s on the large file, at the median.
+Keep the input count fixed when comparing alternatives for a job.
+The weak scaling row instead holds work per device fixed.
+
+| Work held fixed | 100M wall | 100M span | Large wall | Large span |
+|---|---:|---:|---:|---:|
+| One file per GPU, weak scaling | 77.65% | 80.23% | 86.35% | 88.13% |
+| One shared file | 41.87% | 47.32% | 72.32% | 81.57% |
+| Two files, sequential to independent | 47.02% | 62.42% | 80.33% | 85.53% |
+| Two files, sequential to two routed runs | 44.38% | 51.09% | 75.87% | 80.77% |
+
+For two independent large captures, the two processes finished in
+12.53 s. Processing them sequentially through two owners took 13.27 s.
+For two 100M captures, reusing one GPU and one context gave the lowest
+median wall time at 1.74 s, even though the independent processes had
+the highest rate within the native span. The smaller time differences
+are comparable with the variation between fresh processes.
+
+### Overlapping reduction on both owners
+
+One further experiment kept both readers and set aside eight of the 64
+host workers to reduce the previous tile. Each reader then had 28
+workers. Two extra device streams let the previous reduction run
+during the next read and route. The control used 32 workers per reader
+and completed each reduction before the next tile. Both used the same
+12 tiles and peer policy, with one large input per fresh CLI process.
+The output check and telemetry run each recorded 11 requests to
+overlap adjacent tiles. They establish the schedule. They do not measure
+how long both devices executed simultaneously.
+
+| Plan | Wall s | Pipeline s | Wall Mpps | Read and decode s | Exchange s | Group s |
+|---|---:|---:|---:|---:|---:|---:|
+| Control | 7.3260 ± 0.2041 | 6.1252 ± 0.1965 | 586.27 | 4.1402 ± 0.1969 | 0.4313 ± 0.0286 | 0.9262 ± 0.0015 |
+| Overlap | 8.2276 ± 0.1708 | 6.8232 ± 0.2135 | 522.02 | 5.3186 ± 0.2319 | 0.6546 ± 0.0605 | 0.9270 ± 0.0002 |
+
+Each case passed the same sorted CSV digest and sent 137,438,727,744
+useful bytes. Link counters reported 137,529,007,104 bytes sent in the
+control and 137,529,006,080 with overlap. Stage timers can overlap.
+The extra concurrency came with a longer read and exchange. These
+measurements cannot isolate contention from the change in worker
+allocation. We retained sequential tile reduction on the pair.
