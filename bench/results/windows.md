@@ -209,3 +209,43 @@ It also moved boundary discovery, page access and packing into the
 host path. The median peak RSS of the one-card full-frame process
 rose from 331 to 8,420 MiB, including resident mapped pages. At this
 size there was no end-to-end win. The tiled CLI keeps positioned reads.
+
+## Short duplex transfers
+
+The [Flywheel probe](../../packages/flywheel/README.md#short-transfers)
+checked 1,890 blocks from six implementations, 15 payload sizes and
+three directions. Every block checked destination values. All 12
+counter pairs collected at 1.5 and 2 MiB recorded zero additional
+NVLink data. The adaptive count keeps the 2 MiB threshold and the
+same maximum slot size as the original three-slot implementation.
+
+The micromojo probe rotated peer and staged transport on the same pair
+with seven measured blocks. These are staged medians ± sample SD in
+microseconds per operation. The gradient row exchanges one FP32 array
+of 524,288 elements per replica. The graph rows include both replicas
+and an optimizer step. Peer operation bypasses the staging schedule.
+
+| Work | Six-chunk target | Adaptive | Four through 4 MiB |
+|---|---:|---:|---:|
+| 2 MiB gradient | 131.9 ± 0.4 | 110.1 ± 0.2 | 111.3 ± 0.2 |
+| Graph 1024 × 512 | 262.0 ± 1.2 | 243.2 ± 0.9 | 242.3 ± 0.9 |
+| Graph 1024 × 640 | 303.1 ± 0.9 | 298.9 ± 0.8 | 298.0 ± 0.7 |
+| Eager 130 × 513 | 280.2 ± 2.2 | 256.4 ± 2.0 | 258.6 ± 2.1 |
+| Graph 2048 × 1024 | 680.4 ± 0.6 | 679.2 ± 0.4 | 681.6 ± 0.7 |
+
+All six peer and staged attempts at 129 × 513 rejected an odd batch
+before timing. The 130-row run above is a separate equal-shard control.
+The largest reported numerical difference on the successful runs was
+1.55 × 10⁻⁶ after rounding up.
+
+For packet processing, three otherwise identical experimental builds
+ran full RustiFlow CSV to the null device on two GPUs with 64 workers,
+60,000 keys per owner and positioned reads. Each sorted digest matched
+the corresponding reference and all six staged checks showed three
+slots and stationary link counters. Seven shuffled fresh processes per
+case followed a warmup. With five copies of the ten-million-record
+header file, 6 MiB tiles and 2 MiB windows, the six-chunk and adaptive
+builds took 2.0856 ± 0.0740 and 2.0817 ± 0.1246 s. With three copies of
+the full random-body file, 72 MiB tiles and 24 MiB windows, the times
+were 2.2569 ± 0.0513 and 2.2144 ± 0.1164 s. Neither difference resolves
+a packet speedup. Short gradient exchanges motivated the change.
