@@ -272,3 +272,42 @@ is an upper bound on the opportunity to hide transfers behind independent
 work. A dependent hop took 13.10 µs with a fence and 21.43 µs with a
 queued wait for one word, or 29.37 and 35.05 µs for 1,048,579 words.
 The best choice depends on when the consumer needs the data.
+
+## Routing predecoded packets
+
+[The ownership study](results/ownership.md#two-input-ranges-in-one-file)
+isolates the handoff between two readers and two persistent flow owners.
+Use two GPUs, a [synthetic Ethernet capture](traffic.md) large enough for
+two 24 MiB windows and enough memory for an immutable device copy of each
+range as well as the writable packet stores.
+
+```sh
+pixi run --locked test-routing
+pixi run --locked mojo build -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
+    -I packages/flywheel/src bench/routing.mojo -o build/routing
+build/traffic build/backbone.bin 10000000 100000 -1 interleaved sampled 42 32 >build/ten.pcap
+build/routing build/ten.pcap 10000000 peer 13 10
+build/routing build/ten.pcap 10000000 staged 9 100
+```
+
+Arguments give the capture, exact record count, transfer policy, measured
+rounds and interval between expiration checks in **microseconds**. Use
+an input with both owners and nonzero traffic across the device boundary.
+The probe accepts up to 2²⁸ records, rejects host decoding and requires
+the selected exchange method. Trial zero warms each measurement. Exclude
+that trial and the two `verified` lines when summarizing elapsed times.
+
+Before timing, the probe replays the original decoded bytes into the two
+packet stores and waits for both copies. Timing ends when both routing
+streams have completed. `clock_s` and `route_s` are subintervals of
+`seconds`. The latter subinterval includes rank calculation, projection,
+packing and the completed exchange. `bytes` is the total useful packet
+payload sent across the boundary. `footprint` describes the largest retained
+packet allocation on an owner. Additional transient allocations, input
+windows and persistent tables have separate lifetimes.
+
+The first and last routings undergo independent, untimed host replay.
+It checks both positions of every scan, the order and all 64 bytes of
+each packet, each owner count and exchanged byte totals. A one-device
+unit test flips each byte in turn and checks offset, length and stream
+rejection. Use the full CLI to measure a complete capture.
