@@ -55,10 +55,11 @@ def _check(buf: DeviceBuffer[DType.uint32], seed: UInt32) raises:
 
 def main() raises:
     var args = argv()
-    if not 4 <= len(args) <= 6:
+    if not 4 <= len(args) <= 7:
         raise Error(
             "usage: duplex peer|staged|ordered|put|link-peer|link-staged"
-            " word_count copies [stage_mib [second_device]]"
+            "|link-serial|link-overlap"
+            " word_count copies [stage_mib [second_device [trials]]]"
         )
     var method = args[1]
     var n = Int(args[2])
@@ -66,12 +67,17 @@ def main() raises:
     if not (0 < n <= 1 << 29 and 0 < copies <= 100000):
         raise Error("invalid transfer dimensions")
     var staged = method == "staged"
-    var bounded = method == "link-staged"
+    var serial = method == "link-serial"
+    var required = method == "link-overlap"
+    var bounded = method == "link-staged" or serial or required
     var linked = bounded or method == "link-peer"
     if not bounded and len(args) > 4:
-        raise Error("Only link-staged accepts staging and device overrides")
+        raise Error("Only staged DeviceLink modes accept optional arguments")
     var window = Int(args[4]) if len(args) >= 5 else 16
-    var ordinal = Int(args[5]) if len(args) == 6 else 1
+    var ordinal = Int(args[5]) if len(args) >= 6 else 1
+    var trials = Int(args[6]) if len(args) >= 7 else 5
+    if not 0 <= trials <= 10000:
+        raise Error("Invalid trial count")
     if not (1 <= window <= 4096 and ordinal >= 0):
         raise Error("Invalid staging window or second GPU")
     if (
@@ -91,6 +97,7 @@ def main() raises:
             b,
             method="staged" if bounded else "peer",
             window_bytes=window << 20,
+            overlap=not serial,
         )
     elif not staged:
         if not (
@@ -114,7 +121,7 @@ def main() raises:
     for direction in range(1, 4):
         var forward = direction & 1 != 0
         var backward = direction & 2 != 0
-        for trial in range(6):
+        for trial in range(trials + 1):
             u.enqueue_fill(0)
             v.enqueue_fill(0)
             a.synchronize()
@@ -186,6 +193,9 @@ def main() raises:
         var expected = 2 * min(n * 4, window << 20) if bounded else 0
         if link.value().staged_bytes() != expected:
             raise Error("Unexpected pinned memory use")
+        var slots = link.value().staging_slots()
+        if (required and slots <= 1) or (serial and slots != 1):
+            raise Error("Requested staging strategy did not run")
     # Keep sources and staging allocations alive through both queues' fences.
     _ = x^
     _ = y^

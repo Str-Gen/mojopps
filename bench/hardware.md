@@ -58,6 +58,8 @@ build/duplex staged 33554432 24
 build/duplex peer 1 1
 build/duplex link-peer 33554432 24
 build/duplex link-staged 33554432 24 16
+build/duplex link-serial 33554432 12 16 1 7
+build/duplex link-overlap 33554432 12 16 1 7
 # One GPU, two distinct contexts, 1 MiB per direction and a short tail
 build/duplex link-staged 1048579 5 1 0
 ```
@@ -69,9 +71,13 @@ single-word case includes host submission and both stream fences.
 
 The `link-peer` and `link-staged` modes time Flywheel's synchronous
 `DeviceLink` API, including buffer validation and completion on each call.
-The two optional arguments for `link-staged` are the pinned window in MiB
-per direction and second GPU ordinal. The benchmark checks the retained
-staging capacity. Using ordinal 0 on both sides tests correctness on one GPU.
+The optional arguments for the staged link are the pinned window in MiB
+per direction, second GPU ordinal and timed trials after one warmup
+(defaults 16, 1, 5). `link-serial` disables the additional upload streams.
+`link-overlap` requires multiple staging slots and fails if the request
+is too small or allocation falls back. `link-staged` accepts either strategy.
+The benchmark checks the retained staging capacity. Use ordinal 0 and zero
+timed trials for a single-GPU correctness check.
 
 The peer test requires bidirectional capability. Both source streams
 are drained before the first copy. The ordered test uses MAX's implicit
