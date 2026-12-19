@@ -74,7 +74,10 @@ the checked-out dependencies match the pinned commits.
 - Run `python tests/compare_tiled.py` and add `--gpus 2 --gpu-exchange peer`
   or `--gpus 2 --gpu-exchange staged` on a pair. Add `--tiled` to
   `tests/compare_parquet.py` for the six GPU schemas. In `tiled.mojo`,
-  keep the global scan threshold across tiles. Only a final file boundary
+  keep one exclusive link per capture. Drain it before resizing staging
+  or returning from an exchange. Add `--require-staging-overlap` to the
+  two-device staged test to require multiple slots on the large fixture.
+  Keep the global scan threshold across tiles. Only a final file boundary
   can force shutdown. Every `Cursor` in `continuation.mojo` owns its state
   and intervals across tile launches. Probe immutable old representatives
   only. Each new representative is unique within a grouped tile. Include

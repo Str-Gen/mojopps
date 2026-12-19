@@ -110,8 +110,15 @@ def parallel_capture[
     var remote = prepare(partner.ctx, b.packets, b.records, b.ticks, space1)
     if not local or not remote:
         return False
+    var link = partner.channel()
     var routed = distribute(
-        gpu.ctx, partner, a.packets, b.packets, local.take(), remote.take()
+        gpu.ctx,
+        partner,
+        link,
+        a.packets,
+        b.packets,
+        local.take(),
+        remote.take(),
     )
     if not routed:
         return False
@@ -638,6 +645,10 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             report.stream_tiles,
             "stream_peak_keys",
             report.stream_peak_keys,
+            "stream_staging_bytes",
+            report.stream_staging_bytes,
+            "stream_staging_slots",
+            report.stream_staging_slots,
             "stream_promoted",
             report.stream_promoted,
             "stream_host_runs",

@@ -96,6 +96,7 @@ def parse_stats(stderr):
         "gpu1_packets", "gpu_compacted", "range1_records", "gpu0_decoded",
         "gpu1_decoded", "split_records", "host_packets", "peer_bytes",
         "staged_exchange_bytes", "stream_files", "stream_tiles",
+        "stream_staging_bytes", "stream_staging_slots",
         "stream_peak_keys", "stream_promoted", "stream_host_runs", "stream_repairs", "discarded_records",
     ):
         if key in row:
@@ -148,6 +149,16 @@ def check_stream(row, args):
     """Require a committed table. Only an explicit sweep can allow tagged host runs."""
     gpu = row["gpu_packets"]
     host = row["host_packets"]
+    if "stream_staging_bytes" in row or "stream_staging_slots" in row:
+        retained = row.get("stream_staging_bytes", -1)
+        slots = row.get("stream_staging_slots", -1)
+        staged = row.get("staged_exchange_bytes", -1)
+        if not (
+            (retained == slots == staged == 0)
+            or (args.gpus == 2 and 0 < retained <= min(staged, 32 << 20)
+                and slots in (1, 3) and row.get("peer_bytes") == 0)
+        ):
+            raise RuntimeError(f"Inconsistent tiled staging counters: {row}")
     runs = row.get("stream_host_runs", 0)
     mixed = (getattr(args, "allow_spill", False) and not getattr(args, "require_gpu", False)
              and row["reducer"] == "mixed" and 0 < runs <= host // 4097)

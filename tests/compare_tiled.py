@@ -189,10 +189,17 @@ def verify(args, folder):
             assert stats["stream_files"] == "1" and int(stats["stream_tiles"]) >= 2, result.stderr
             assert stats["packets"] == stats["gpu_packets"] and int(stats["packets"]) > 0, stats
             assert stats["host_packets"] == stats["host_decoded"] == "0", stats
+            staged = int(stats["staged_exchange_bytes"])
+            retained = int(stats["stream_staging_bytes"])
+            slots = int(stats["stream_staging_slots"])
+            if staged:
+                assert 0 < retained <= min(32 << 20, staged) and slots in (1, 3), stats
+            else:
+                assert slots == retained == 0, stats
             if args.gpus == 2:
                 for k in ("gpu0_packets", "gpu1_packets", "gpu0_decoded", "gpu1_decoded"):
                     assert int(stats[k]) > 0, stats
-                peer, staged = int(stats["peer_bytes"]), int(stats["staged_exchange_bytes"])
+                peer = int(stats["peer_bytes"])
                 assert (peer > 0) != (staged > 0), stats
                 if args.gpu_exchange != "auto":
                     assert (peer > 0) == (args.gpu_exchange == "peer"), stats
@@ -257,6 +264,17 @@ def verify(args, folder):
         assert "stream_rejected" in got.stderr, got.stderr
         successes += 1
     if args.gpus == 2:
+        # Two large exchanges reuse the registered windows. The final
+        # much smaller exchange must leave the peak capacity intact.
+        block = b"".join(record(i, frame(3000 + i, proto=17).ljust(112, b"\0"))
+                         for i in range(1024))
+        large = prove(HEADER + block * 416, "retained staged exchange", ["-f", "basic"],
+                      rust=True, extra=["--gpu-tile-mib", "12", "--io", "pread"])
+        assert int(large["stream_tiles"]) == 3, large
+        if int(large["staged_exchange_bytes"]):
+            assert 4 << 20 < int(large["stream_staging_bytes"]) < 9 << 20, large
+            if args.require_staging_overlap:
+                assert int(large["stream_staging_slots"]) > 1, large
         fake = samples.copy()
         mark = 5 << 20
         fake[mark:mark + 24] = record(73, bytes(8))
@@ -276,5 +294,10 @@ if __name__ == "__main__":
     cli.add_argument("--rust", type=Path, default=REFERENCE / "target/release/rustiflow")
     cli.add_argument("--gpu-exchange", choices=["auto", "staged", "peer"], default="auto")
     cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
+    cli.add_argument("--require-staging-overlap", action="store_true",
+                     help="Require a multi-slot staged link on the large fixture")
+    args = cli.parse_args()
+    if args.require_staging_overlap and (args.gpus != 2 or args.gpu_exchange != "staged"):
+        cli.error("--require-staging-overlap needs --gpus 2 --gpu-exchange staged")
     with tempfile.TemporaryDirectory() as tmp:
-        verify(cli.parse_args(), Path(tmp))
+        verify(args, Path(tmp))

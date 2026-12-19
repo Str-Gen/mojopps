@@ -305,6 +305,8 @@ struct Report:
     var stream_files: Int
     var stream_tiles: Int
     var stream_peak_keys: Int
+    var stream_staging_bytes: Int
+    var stream_staging_slots: Int
     var stream_promoted: Int
     var stream_host_runs: Int
     var stream_repairs: Int
@@ -332,6 +334,8 @@ struct Report:
         self.stream_files = 0
         self.stream_tiles = 0
         self.stream_peak_keys = 0
+        self.stream_staging_bytes = 0
+        self.stream_staging_slots = 0
         self.stream_promoted = 0
         self.stream_host_runs = 0
         self.stream_repairs = 0
@@ -371,6 +375,12 @@ struct Report:
         self.stream_tiles += other.stream_tiles
         self.stream_peak_keys = max(
             self.stream_peak_keys, other.stream_peak_keys
+        )
+        self.stream_staging_bytes = max(
+            self.stream_staging_bytes, other.stream_staging_bytes
+        )
+        self.stream_staging_slots = max(
+            self.stream_staging_slots, other.stream_staging_slots
         )
         self.stream_promoted += other.stream_promoted
         self.stream_host_runs += other.stream_host_runs

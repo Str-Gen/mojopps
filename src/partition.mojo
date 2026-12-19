@@ -6,7 +6,7 @@ from max.gpu import WARP_SIZE, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.primitives import block, warp
 from capture import Tick
-from exchange import Buffer, Partner, exchange
+from exchange import Buffer, Link, Partner, exchange
 from group import Bytes, MutableBytes, Input, Output
 from packet import Packet
 
@@ -331,6 +331,7 @@ struct Stores(Movable):
 def _reuse(
     ctx: DeviceContext[],
     partner: Partner,
+    mut link: Link,
     packets0: Buffer,
     packets1: Buffer,
     a: Routes,
@@ -398,7 +399,6 @@ def _reuse(
                     ),
                     right.create_sub_buffer[.uint8](0, length),
                 )
-    var link = partner.channel()
     exchange(
         link,
         first,
@@ -418,6 +418,7 @@ def _reuse(
 def _separate(
     ctx: DeviceContext[],
     partner: Partner,
+    mut link: Link,
     packets0: Buffer,
     packets1: Buffer,
     a: Routes,
@@ -438,7 +439,6 @@ def _separate(
     var tmp1 = partner.ctx.enqueue_create_buffer[.uint8](
         min(tile * _STRIPE, b.size) * _RECORD
     )
-    var link = partner.channel()
     for begin in range(0, max(len(a.stripes), len(b.stripes)), tile):
         var offset0 = 0
         var offset1 = 0
@@ -492,6 +492,7 @@ struct Split(Movable):
 def distribute(
     ctx: DeviceContext[],
     partner: Partner,
+    mut link: Link,
     packets0: Buffer,
     packets1: Buffer,
     var a: Routes,
@@ -511,9 +512,9 @@ def distribute(
     # supplies clock events and can close that owner's earlier flows.
     var stores: Optional[Stores] = None
     if n0 and n1:
-        stores = _reuse(ctx, partner, packets0, packets1, a, b)
+        stores = _reuse(ctx, partner, link, packets0, packets1, a, b)
     if not stores:
-        stores = _separate(ctx, partner, packets0, packets1, a, b)
+        stores = _separate(ctx, partner, link, packets0, packets1, a, b)
     if not stores:
         return None
     var result = stores.take()

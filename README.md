@@ -139,6 +139,7 @@ while the batch and partition counts report maxima.
 | `gpu0_packets`, `gpu1_packets`, `host_packets` | Packets reduced by each device and the host |
 | `gpu_compacted` | Input records split into two stable owner sequences |
 | `peer_bytes`, `staged_exchange_bytes` | Logical payload by inter-device transport |
+| `stream_staging_bytes`, `stream_staging_slots` | Maximum retained host payload and slot count per active direction for a tiled link. Bytes include both directions. Peer transfers use zero. |
 | `exchange_s`, `group_s`, `publish_s` | Wall time in exchange, grouping through count retrieval, and reduction through publication |
 | `gpu_partitions` | Disjoint key passes over the device packet buffer, zero with the CPU flow table |
 | `lanes`, `workers`, `max_batch` | Compiled UInt32 SIMD width, host worker count and largest actual batch |

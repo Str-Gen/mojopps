@@ -42,6 +42,28 @@ class Accounting(unittest.TestCase):
         check_stream(dict(row, gpu_packets=5097, host_packets=0, stream_host_runs=0,
                           reducer="gpu"), plan)
 
+    def test_retained_staging(self):
+        args = Namespace(gpus=2, gpu_exchange="staged", gpu_stream_keys=200)
+        row = dict(files=2, stream_files=2, stream_tiles=8, stream_peak_keys=100,
+                   records=2_000_000, packets=2_000_000, gpu_packets=2_000_000,
+                   gpu0_packets=1_000_000, gpu1_packets=1_000_000,
+                   split_records=2_000_000, gpu0_decoded=1_000_000, gpu1_decoded=1_000_000,
+                   host_packets=0, host_decoded=0, reducer="gpu", peer_bytes=0,
+                   staged_exchange_bytes=64 << 20, stream_staging_bytes=32 << 20,
+                   stream_staging_slots=3)
+        check_stream(row, args)
+        check_stream(dict(row, stream_staging_slots=1), args)
+        for override in (dict(stream_staging_bytes=0), dict(stream_staging_bytes=33 << 20),
+                         dict(stream_staging_slots=0), dict(stream_staging_slots=2),
+                         dict(peer_bytes=2), dict(staged_exchange_bytes=8 << 20)):
+            with self.assertRaises(RuntimeError):
+                check_stream(dict(row, **override), args)
+        del row["stream_staging_bytes"]
+        with self.assertRaises(RuntimeError):
+            check_stream(row, args)
+        del row["stream_staging_slots"]
+        check_stream(row, args)  # Older CLI version.
+
     def test_denominators(self):
         row = summarize(self.header, self.rows, self.counts, "one")["two"]
         self.assertEqual(row["efficiency"], 1)

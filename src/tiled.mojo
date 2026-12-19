@@ -13,6 +13,7 @@ from long_runs import resume
 from options import Options, Report
 from packet import Packet
 from parquet import Output
+from exchange import Link
 from partition import Split, prepare, distribute
 from session import Metrics
 
@@ -35,6 +36,7 @@ def _reject(
 
 def _route(
     gpu: GPU,
+    mut link: Link,
     mut a: Fragment,
     mut b: Fragment,
     budget: Int,
@@ -56,6 +58,7 @@ def _route(
     var routed = distribute(
         gpu.ctx,
         partner,
+        link,
         a.packets,
         b.packets,
         local.take(),
@@ -239,7 +242,11 @@ def tiled_capture[
     var left = Ledger[M](gpu.ctx, shape)
     var right: Optional[Ledger[M]] = None
     var other: Optional[FileWindows] = None
+    # Each exchange drains the link. Retain the staging allocation
+    # and its events across tiles of this capture only.
+    var link: Optional[Link] = None
     if gpu.partner:
+        link = gpu.partner.value().channel()
         ref ctx = gpu.partner.value().ctx
         other = FileWindows(
             path,
@@ -289,7 +296,9 @@ def tiled_capture[
             report.account(b)
             report.read_time = 0
             report.decode_time = previous + elapsed
-            var split = _route(gpu, a, b, available, opt.scan, report)
+            var split = _route(
+                gpu, link.value(), a, b, available, opt.scan, report
+            )
             if not split:
                 return _reject(opt, report, "routing")
             pos = b.end
@@ -326,6 +335,10 @@ def tiled_capture[
                 return False
             cache0 = a^.recycle(plan)
         report.stream_tiles += 1
+    if link:
+        report.stream_staging_bytes = link.value().staged_bytes()
+        report.stream_staging_slots = link.value().staging_slots()
+    _ = link^
     if not report.stream_tiles:
         return _reject(opt, report, "empty")
     # From here onward a failure is an output error. Never retry a file

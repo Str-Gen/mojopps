@@ -115,3 +115,59 @@ full-frame times were 1.8637 ± 0.0287 and 1.9809 ± 0.0361 s. The guided
 pair took 1.8089 ± 0.0907 s on full frames. Its smaller win in pipeline
 rate was within the observed variation. Neither the checksum test nor
 these short fresh processes establish a sustained storage rate.
+
+## Keeping a link through the last tile
+
+Each completed exchange drains every stream that can still touch its
+buffers. Keeping one [DeviceLink](../../packages/flywheel/README.md)
+per file therefore allows the same registered addresses to serve the
+next tile. The two directions can grow independently up to 16 MiB each.
+A larger allocation replaces the old one only after completion. The
+link is released on rejection or before publishing any rows.
+
+The following experiment separated reuse from overlapping device copies.
+The serial control used Flywheel at `d2b2a29`. The three-slot prototype
+overlapped uploads and downloads within the same pin budget. Both ran
+the same development reducer with separate direction passes and a
+two-lane final copy. This isolates transport changes from later edits
+to the reducer. For each tile size the same 100M-header file above ran
+three times in each fresh process. Times are seconds, median ± sample
+SD for seven rotated trials after warmup. Exchange includes routing,
+compaction and the transfer. It is part of process time.
+
+| Tile per reader | Link lifetime | Slots | Exchange s | Process s |
+|---|---|---:|---:|---:|
+| 96 MiB | Tile | 1 | 1.4244 ± 0.0696 | 4.1693 ± 0.1294 |
+| 96 MiB | Tile | 3 | 1.3436 ± 0.0455 | 4.0756 ± 0.1664 |
+| 96 MiB | File | 1 | 0.2483 ± 0.0053 | 3.0780 ± 0.0599 |
+| 96 MiB | File | 3 | 0.1695 ± 0.0030 | 2.9988 ± 0.0990 |
+| 96 MiB | Peer | 0 | 0.0430 ± 0.0021 | 2.8802 ± 0.0378 |
+| 3072 MiB | Tile | 1 | 0.3144 ± 0.0071 | 2.6347 ± 0.1359 |
+| 3072 MiB | Tile | 3 | 0.2284 ± 0.0144 | 2.5839 ± 0.0811 |
+| 3072 MiB | File | 1 | 0.2556 ± 0.0117 | 2.6108 ± 0.0726 |
+| 3072 MiB | File | 3 | 0.1884 ± 0.0155 | 2.4680 ± 0.0566 |
+| 3072 MiB | Peer | 0 | 0.0437 ± 0.0142 | 2.3969 ± 0.0655 |
+
+Reuse saved the most on small tiles. They required 34 exchanges per file,
+compared with two for the large tiles. The owner counts were 50,048,800
+and 49,951,200 with no host spill. A separate single-file run for each
+cell produced the same sorted full CSV digest
+`b277e13785d1375dd93b9a859e0a250434042db4a196f4befcfccbb62d841b48`.
+Read-only NVLink counters recorded 3.20004 and 3.20000 GB sent on the
+two peer checks. All eight staged checks recorded zero additional bytes.
+Each file-scoped three-slot link retained 32 MiB at the end of the run.
+
+To repeat the staging measurement on a pair, use 96 and 3072 for the
+tile and also run with peer exchange. Report the two time columns
+separately. Check `stream_staging_bytes` and `stream_staging_slots`
+alongside the logical transport byte counts. These peaks are taken
+across files. They exclude input windows and driver overhead.
+
+```sh
+f=build/headers.pcap
+build/mojopps --backend gpu --threads 64 --io pread --window-mib 24 \
+  --gpu-memory-mib 120000 --gpu-stream-keys 600000 --gpu-tile-mib 96 \
+  --gpus 2 --gpu-exchange staged -f rustiflow --output csv --header \
+  --stats --length-source wire --export-path /dev/null pcap "$f" "$f" "$f"
+python tests/compare_tiled.py --gpus 2 --gpu-exchange staged --require-staging-overlap
+```
