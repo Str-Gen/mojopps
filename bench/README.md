@@ -29,7 +29,9 @@ The `stages` object records wall seconds, including submission and fences.
 `copy_meta`, `verify` and `decode` cover speculative windows. The checked
 reader uses `host_index` and `stage`, including packet-store growth.
 `reserve` includes zeroing the grouping arrays. The grouping and ordering
-kernels have separate timers. `reduce` includes the row counter readback.
+kernels have separate timers. For tiled reductions `ordered` and `close_runs`
+are parts of `reduce`. The latter times the sweep over installed keys.
+Other backends can also include the row counter readback in `reduce`.
 `format` measures row projection. `write` includes the writer's work on
 full row groups and `close` includes the last flush. `spill` includes
 all host recovery. Unused stages report zero.
@@ -238,6 +240,8 @@ the CPU. It measures a resident window. Use the CLI for input bandwidth.
 [Exact ranks and capture order](results/grouping.md) measures slot lookup,
 rank reservation, scatter and bounded repair on the same inputs.
 Run `pixi run --locked test-group` for both ranking paths.
+[Finishing a tile](results/continuation.md) describes the shutdown copy.
+Use `pixi run --locked test-close` for output capacity and clock checks.
 
 [Constant direction offsets](results/directions.md) compares a predecoded
 transaction with full CLI timings. The diagnostic `persistent.mojo`

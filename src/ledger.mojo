@@ -2,7 +2,7 @@
 
 from std.bit import next_power_of_two
 from std.math import ceildiv
-from std.sys import size_of
+from std.sys import is_defined, size_of
 from std.traits import is_trivially_deinitable, is_trivially_copyable
 from max.gpu.host import DeviceContext, DeviceBuffer
 from backend import Staging
@@ -11,6 +11,7 @@ from continuation import (
     Saved,
     continue_runs,
     close_tile,
+    CLOSE_LANES,
     SHORT,
     LONG,
     WORDS,
@@ -173,28 +174,41 @@ struct Ledger[M: Metrics](Movable):
                 grid_dim=ceildiv(runs.distinct, BLOCK),
                 block_dim=BLOCK,
             )
+            _ = stages.wait["ordered"](ctx, start)
         # Newly bound long runs are absent from runs.distinct, but still
         # own rows. Include them even on the first and only tile.
         var upper = min(
             self.known + runs.distinct + runs.long_keys, self.shape.keys
         )
         if upper and (count or final):
-            ctx.enqueue_function[close_tile[Self.M, stride]](
-                self.states,
-                self.control,
-                scans,
-                self.results,
-                self.rows,
-                UInt32(self.shape.rows),
-                UInt32(count),
-                last,
-                UInt32(final),
-                policy.active,
-                policy.idle,
-                policy.early,
-                grid_dim=ceildiv(upper, BLOCK),
-                block_dim=BLOCK,
-            )
+            var stamp = stages.now()
+            # Most non-final sweeps close very few sessions. Reserve
+            # cooperative copies for large, dense results at shutdown.
+            comptime wide = Self.M == Detailed and CLOSE_LANES > 1 and not is_defined[
+                "MOJOPPS_SCALAR_CLOSE"
+            ]()
+            var share = wide and final and self.shape.rows != 0
+            comptime for turn in range(2 if wide else 1):
+                comptime lanes = CLOSE_LANES if turn else 1
+                comptime assert BLOCK % lanes == 0
+                if share == Bool(turn):
+                    ctx.enqueue_function[close_tile[Self.M, stride, lanes]](
+                        self.states,
+                        self.control,
+                        scans,
+                        self.results,
+                        self.rows,
+                        UInt32(self.shape.rows),
+                        UInt32(count),
+                        last,
+                        UInt32(final),
+                        policy.active,
+                        policy.idle,
+                        policy.early,
+                        grid_dim=ceildiv(upper, BLOCK // lanes),
+                        block_dim=BLOCK,
+                    )
+            _ = stages.wait["close_runs"](ctx, stamp)
         _ = stages.wait["reduce"](ctx, start)
 
     def collect(mut self, ctx: DeviceContext[]) raises -> Int:

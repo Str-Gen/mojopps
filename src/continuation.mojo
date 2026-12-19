@@ -2,14 +2,16 @@
 
 from std.atomic import Atomic
 from std.sys import size_of
-from max.gpu import global_idx
+from std.sys.info import align_of
+from max.gpu import global_idx, thread_idx, WARP_SIZE
+from max.gpu.primitives import warp
 from group import Bytes, MutableBytes, Input, Output
 from capture import Tick
-from session import Metrics, Policy
+from session import Flow, Metrics, Policy
 from features import Detailed
 from packet import Packet
 from history import Interval, MAX_INTERVALS
-from reduce import Cursor
+from reduce import Cursor, Result, save
 
 # Tenants keep a compact history until either direction needs more room.
 # The large arena holds the same 1024 intervals per direction as History.
@@ -19,6 +21,8 @@ comptime KEYS = 0
 comptime ERROR = 1
 comptime LARGE = 2
 comptime WORDS = 3
+# Keep sixteen final results in flight per warp on 32- and 64-lane targets.
+comptime CLOSE_LANES = max(1, WARP_SIZE // 16)
 
 
 @fieldwise_init
@@ -177,7 +181,7 @@ def continue_runs[
 
 
 def close_tile[
-    M: Metrics, stride: Int
+    M: Metrics, stride: Int, lanes: Int = 1
 ](
     states: MutableBytes,
     control: Input,
@@ -193,21 +197,57 @@ def close_tile[
     early: Int64,
 ):
     comptime assert size_of[Saved[M]]() == stride
-    var i = global_idx.x
-    # A rejected tile can have uninitialized states. Do not visit any.
-    if control.unsafe_offset(ERROR)[] or i >= Int(control[]):
-        return
-    # SAFETY: every state below control[KEYS] was initialized by
-    # continue_runs or the oversized-key binder before this launch.
-    # This sweep also visits keys that were absent from the entire tile.
-    ref saved = states.unsafe_bitcast[Saved[M]]().unsafe_offset(i)[]
-    saved.cursor.finish(
-        Policy(active, idle, early),
-        scans.unsafe_bitcast[Tick](),
-        Int(scan_count),
-        last,
-        final != 0,
-        results,
-        rows,
-        capacity,
-    )
+    comptime assert WARP_SIZE % lanes == 0
+    # Visit every installed key, including those absent from this tile
+    # and the oversized keys bound separately. A failed reservation can
+    # leave uninitialized states. Do not visit any on rejection.
+    var i = global_idx.x // lanes
+    var lane = thread_idx.x % lanes
+    var row = UInt32.max
+    if lane == 0 and not control.unsafe_offset(ERROR)[] and i < Int(control[]):
+        ref state = states.unsafe_bitcast[Saved[M]]().unsafe_offset(i)[]
+        var cause = state.cursor.finish_cause(
+            Policy(active, idle, early),
+            scans.unsafe_bitcast[Tick](),
+            Int(scan_count),
+            last,
+            final != 0,
+        )
+        if cause:
+            comptime if lanes == 1:
+                save(state.cursor.flow, cause, results, rows, capacity)
+            else:
+                row = Atomic[UInt32].fetch_add[ordering=.relaxed](rows, 1)
+                if row < capacity:
+                    results.unsafe_bitcast[Result[M]]().unsafe_offset(
+                        Int(row)
+                    )[].cause = Int64(cause)
+    comptime if lanes > 1:
+        # Even lanes beyond the last state take part in the shuffle.
+        row = warp.shuffle_idx(row, UInt32((thread_idx.x % WARP_SIZE) - lane))
+        if row >= capacity:
+            return
+        # SAFETY: Layout requires plain numeric copies. The table is zeroed
+        # before its first use, including Flow's internal padding. The leader
+        # alone writes the cause. Each lane copies disjoint words of Flow.
+        var src = Pointer(
+            to=states.unsafe_bitcast[Saved[M]]().unsafe_offset(i)[].cursor.flow
+        ).unsafe_bitcast[UInt8]()
+        var dst = Pointer(
+            to=results.unsafe_bitcast[Result[M]]()
+            .unsafe_offset(Int(row))[]
+            .flow
+        ).unsafe_bitcast[UInt8]()
+        comptime chunk = min(16, align_of[Flow[M]]())
+        comptime n = size_of[Flow[M]]()
+        comptime assert n % chunk == 0
+        comptime for turn in range((n + lanes * chunk - 1) // (lanes * chunk)):
+            var at = (turn * lanes + lane) * chunk
+            if at < n:
+                dst.unsafe_offset(at).unsafe_store[
+                    width=chunk, alignment=chunk
+                ](
+                    src.unsafe_offset(at).unsafe_load[
+                        width=chunk, alignment=chunk
+                    ]()
+                )

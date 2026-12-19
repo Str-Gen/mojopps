@@ -185,6 +185,33 @@ struct Cursor[M: Metrics](Copyable):
             save(self.flow, OPEN, results, rows, capacity)
 
     @inline(.always)
+    def finish_cause(
+        mut self,
+        policy: Policy,
+        ticks: ImmPointer[Tick, _],
+        n: Int,
+        last: Int64,
+        final: Bool,
+    ) -> Int:
+        """Consume the remaining scans and return the reason for one export.
+
+        Leave the numeric flow intact for the caller to publish. The next
+        update of a closed cursor initializes a new session.
+        """
+        var after = self.previous
+        self.previous = -1
+        if self.opened:
+            var cause = scan_between(
+                self.flow.session, policy, ticks, n, after, Int.max
+            )
+            if final and not cause:
+                cause = self.flow.session.expired(last, policy)
+            if cause or final:
+                self.opened = False
+                return cause if cause else SHUTDOWN
+        return OPEN
+
+    @inline(.always)
     def finish(
         mut self,
         policy: Policy,
@@ -196,22 +223,9 @@ struct Cursor[M: Metrics](Copyable):
         rows: Output,
         capacity: UInt32,
     ):
-        if self.opened:
-            var cause = scan_between(
-                self.flow.session, policy, ticks, n, self.previous, Int.max
-            )
-            if final and not cause:
-                cause = self.flow.session.expired(last, policy)
-            if cause or final:
-                save(
-                    self.flow,
-                    cause if cause else SHUTDOWN,
-                    results,
-                    rows,
-                    capacity,
-                )
-                self.opened = False
-        self.previous = -1
+        var cause = self.finish_cause(policy, ticks, n, last, final)
+        if cause:
+            save(self.flow, cause, results, rows, capacity)
 
 
 def reduce_flows[

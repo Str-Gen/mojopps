@@ -85,7 +85,10 @@ the checked-out dependencies match the pinned commits.
   identify one verified key in this tile. Reuse only the unused tails
   of groups and order, align gather destinations for Packet, and return
   host state before the tile sweep. Include newly bound long keys in
-  the final close grid even for a single tile. Changes to `--stats`
+  the final close grid even for a single tile. Run `pixi run --locked test-close`
+  for both final copy paths. Only a leader can close the cursor or claim
+  a row. All lanes must reach the shuffle, including rejected keys and
+  the partial final group. Changes to `--stats`
   must keep benchmark gates strict for untagged fallback.
 
 ## Quick checks
