@@ -2,6 +2,8 @@
 
 from packet import Packet, FIN, SYN
 
+comptime MAX_INTERVALS = 1 << 10
+
 
 @fieldwise_init
 struct Interval(TrivialRegisterPassable):
@@ -75,32 +77,43 @@ struct History(Copyable, Ranges):
         for _ in range(i, stop):
             _ = self.ranges.pop(i)
         self.ranges.insert(i, x)
-        if len(self.ranges) > 1024:
+        if len(self.ranges) > MAX_INTERVALS:
             _ = self.ranges.pop(0)
 
 
 @fieldwise_init
 struct Scratch(Copyable, Ranges):
     # SAFETY: both directions share one interval per packet. They grow from
-    # opposite ends. Every observation adds at most one interval in total.
+    # opposite ends. A rotated direction has already occupied all its slots.
+    # Only observations on that side can increase its physical extent.
     var ptr: MutPointer[Interval, MutUntrackedOrigin]
     var step: Int
     var n: Int
+    var head: Int
 
     def count(self) -> Int:
         return self.n
 
+    @inline(.always)
+    def _offset(self, i: Int) -> Int:
+        return ((self.head + i) & (MAX_INTERVALS - 1)) * self.step
+
     def at(self, i: Int) -> Interval:
-        return self.ptr.unsafe_offset(i * self.step)[]
+        return self.ptr.unsafe_offset(self._offset(i))[]
 
     def set(mut self, i: Int, x: Interval):
-        self.ptr.unsafe_offset(i * self.step)[] = x
+        self.ptr.unsafe_offset(self._offset(i))[] = x
 
     def replace(mut self, i: Int, stop: Int, x: Interval):
         var pos = i
         if stop == i:
-            if self.n == 1024:
+            if self.n == MAX_INTERVALS:
                 if not i:
+                    return
+                if i == self.n:
+                    # Append and drop the oldest interval in one store.
+                    self.set(0, x)
+                    self.head = (self.head + 1) & (MAX_INTERVALS - 1)
                     return
                 for j in range(1, i):
                     self.set(j - 1, self.at(j))

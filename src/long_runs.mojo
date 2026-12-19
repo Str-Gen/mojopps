@@ -87,7 +87,7 @@ def _sync_states[
                     start = 2 * SHORT * ledger.shape.keys + 2 * LONG * page
                     extent = 2 * LONG
                 for d in range(2):
-                    var n = Int(states[j].cursor.sizes[d])
+                    var n = states[j].cursor.history_extent(d)
                     if not n:
                         continue
                     var local = 2 * LONG * j + d * (2 * LONG - n)
@@ -315,7 +315,10 @@ def resume[
         comptime if M == Detailed:
             if (
                 state.page < 0
-                and max(Int(state.cursor.sizes[0]), Int(state.cursor.sizes[1]))
+                and max(
+                    state.cursor.history_extent(0),
+                    state.cursor.history_extent(1),
+                )
                 > SHORT
             ):
                 if promoted == ledger.shape.pages:

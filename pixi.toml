@@ -67,6 +67,10 @@ description = "Check GPU handoff for oversized per-key runs, including tag exhau
 cmd = "python tests/compare_long.py --limits"
 depends-on = ["build", "reference"]
 
+[tasks.test-history]
+description = "Compare rotating TCP history with the ordered host list"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I packages/flywheel/src tests/test_history.mojo"
+
 [tasks.test-framing]
 cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_framing.mojo"
 
@@ -81,7 +85,7 @@ cmd = "python -m unittest discover -s tests -p test_report.py"
 
 [tasks.check]
 description = "Run all CPU checks"
-depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", "test-decimal"]
+depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", "test-decimal", "test-history"]
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"

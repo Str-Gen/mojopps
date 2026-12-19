@@ -183,3 +183,61 @@ for family in tail elephant; do
         --jsonl "$work/$family.jsonl"
 done
 ```
+
+## Saturated TCP histories
+
+A forward gap can append a new interval when a direction already has
+1,024 separate ranges. Shifting 1,023 intervals for each such append
+made one busy key hold up its whole warp. The bounded reducer now
+overwrites the oldest slot and advances the logical start. Earlier
+inserts, duplicates, partial overlaps and merges keep their sorted
+semantics. The host list remains an independent storage implementation.
+
+A rotated direction has filled its complete allocation at least once.
+A merge can leave a short logical list split across the physical ends.
+The host handoff therefore reserves a large page and copies the full
+direction whenever the head is nonzero. A new session resets both heads.
+For the ordinary resident reducer each direction needs at most one new
+physical slot per observation on that side. The two sides can still grow
+from opposite ends of one slice with a slot per packet.
+
+On [cluster 201](../machine.md) the stress case used six million TCP
+records, 50,000 keys and 100 hot keys sharing half the packets. Each
+direction of a hot key eventually had more than 1,024 gaps. All 100
+histories were promoted. The table compares two experimental builds
+with identical host scheduling, differing only in physical interval
+storage. The control shifted the oldest interval out. Each row uses
+seven rotated trials after warmup. Group and wall times are medians
+± sample SD. The group timer covers the whole tile update, including
+any tagged host work. Pipeline rates exclude process and device startup.
+
+| Tile per reader | H200s | Host packets | Group ms, shift → rotate | Wall s, shift → rotate | Pipeline Mpps |
+|---|---:|---:|---:|---:|---:|
+| 16 MiB | 1 | 0 | 450.9 ± 11.4 → 285.6 ± 1.5 | 1.646 ± .105 → 1.491 ± .043 | 9.33 → 12.19 |
+| 16 MiB | 2 | 0 | 416.2 ± 10.8 → 290.3 ± 4.4 | 1.688 ± .055 → 1.575 ± .133 | 10.01 → 12.88 |
+| 128 MiB | 1 | 3,000,000 | 87.9 ± 3.6 → 87.6 ± 3.3 | 1.115 ± .075 → 1.245 ± .115 | 29.53 → 29.14 |
+| 128 MiB | 2 | 3,000,000 | 55.0 ± 1.1 → 52.7 ± 2.0 | 1.279 ± .073 → 1.257 ± .024 | 39.34 → 39.07 |
+
+At 128 MiB each hot run crosses the 4,096-packet limit. Host scheduling
+then matters much more than interval rotation. For comparison, the
+earlier `454ddaa` host path spent 216.9 ± 19.1 ms and 228.2 ± 23.7 ms
+on grouping at that tile size. On a separate 100M interleaved header
+control with one million keys, [the resident probe](directions.md)
+took 84.87 ± .10 ms before the experiments and 84.98 ± .12 ms with
+rotating storage using a single 100M tile. Both used 11 measured trials.
+
+Use `pixi run --locked test-history` to compare each logical interval and
+the two guard slots after every edit in both directions. The full command
+below expects the [traffic model](../traffic.md) and an empty tmpfs path.
+For the pair add `--gpus 2 --gpu-exchange peer`. Repeat at 128 MiB to
+exercise the mixed path. Omit the export path and pipe to
+`LC_ALL=C sort | sha256sum` for the CPU and GPU content check. Both tile
+sizes gave `ab46e0b06678f8afa466f98630b475a9d02205cee20d89a5d1d60fa7d2108155`.
+
+```sh
+build/traffic build/backbone.bin 6000000 50000 -1 history-100 sampled 42 32 >"$work/gaps.pcap"
+build/mojopps --backend gpu --io pread --window-mib 4 --threads 64 \
+  --gpu-stream-keys 50000 --gpu-tile-mib 16 --gpu-memory-mib 120000 \
+  --length-source wire -f rustiflow --output csv --header --stats \
+  --export-path /dev/null "$work/gaps.pcap"
+```

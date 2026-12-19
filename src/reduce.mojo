@@ -6,7 +6,7 @@ from std.sys import size_of
 from group import Bytes, MutableBytes, Input, Output
 from capture import Tick
 from session import Metrics, Flow, Policy, Session, SHUTDOWN, OPEN
-from history import Interval, Scratch
+from history import Interval, Scratch, MAX_INTERVALS
 from features import Detailed
 from packet import Packet
 
@@ -70,13 +70,20 @@ struct Cursor[M: Metrics](Copyable):
     var sizes: SIMD[DType.int32, 2]
     var previous: Int
     var opened: Bool
+    var heads: SIMD[DType.uint16, 2]
 
     @inline(.always)
     def __init__(out self, first: Packet, policy: Policy):
         self.flow = Flow[Self.M](first, policy)
         self.sizes = 0
+        self.heads = 0
         self.previous = -1
         self.opened = False
+
+    def history_extent(self, side: Int) -> Int:
+        # A merge may shrink a rotated history without restoring a contiguous
+        # prefix. All physical slots were initialized before the first turn.
+        return MAX_INTERVALS if self.heads[side] else Int(self.sizes[side])
 
     @inline(.always)
     def step(
@@ -106,6 +113,7 @@ struct Cursor[M: Metrics](Copyable):
         if not self.opened:
             self.flow = Flow[Self.M](p, policy)
             self.sizes = 0
+            self.heads = 0
             self.opened = True
         comptime if Self.M == Detailed:
             if p.proto() == 6:
@@ -114,6 +122,7 @@ struct Cursor[M: Metrics](Copyable):
                     intervals.unsafe_offset(d * (extent - 1)),
                     1 - 2 * d,
                     Int(self.sizes[d]),
+                    Int(self.heads[d]),
                 )
                 ref m = rebind[Detailed](self.flow.metrics)
                 var added = tmp.observe(p)
@@ -121,6 +130,7 @@ struct Cursor[M: Metrics](Copyable):
                     if d == side:
                         m.dirs[side].retrans += added
                 self.sizes[d] = Int32(tmp.n)
+                self.heads[d] = UInt16(tmp.head)
         cause = self.flow.update(p)
         if cause:
             save(self.flow, cause, results, rows, capacity)

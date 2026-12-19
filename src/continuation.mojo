@@ -8,13 +8,13 @@ from capture import Tick
 from session import Metrics, Policy
 from features import Detailed
 from packet import Packet
-from history import Interval
+from history import Interval, MAX_INTERVALS
 from reduce import Cursor
 
 # Tenants keep a compact history until either direction needs more room.
 # The large arena holds the same 1024 intervals per direction as History.
 comptime SHORT = 8
-comptime LONG = 1024
+comptime LONG = MAX_INTERVALS
 comptime KEYS = 0
 comptime ERROR = 1
 comptime LARGE = 2
