@@ -271,3 +271,29 @@ buffers, empty ranges and parallel batches over four groups. A malformed
 final buffer after a full group's worth of valid rows must leave the
 sink at its initial magic bytes. The differential tests separately check
 all projections against RustiFlow and three readers.
+
+### Check a large typed export by column
+
+For a synthetic full RustiFlow workload with exactly one output per key,
+compare CPU and device exports in a separate run. This example expects
+the mixed 100M-header fixture with a million keys. Use the same length
+source on every run. Put the files on private scratch with adequate space.
+
+```sh
+uv run --script bench/column_digest.py build/cpu.parquet \
+    --rows 1000000 --packets 100000000 --json build/reference.json
+uv run --script bench/column_digest.py --expect build/reference.json \
+    build/one.parquet build/peer.parquet build/staged.parquet
+```
+
+The check sorts unique flow IDs once per file. It reads a column at a
+time and hashes physical and logical type descriptions, field order and
+the values in the common ID order. It retains all timestamp and floating
+point bits, including signed zeros and NaN payloads. The manifest includes
+the total of the positive packet counts. File compression, worker output
+order and row group sizes may differ. The digest includes machine byte
+order. It rejects empty files, nulls and repeated IDs. Use the
+ordinary three-reader test for projections without IDs, early exports,
+reopened flows, order-sensitive workloads and approximate comparisons.
+`pixi run --locked test-pages` exercises both byte-exact publication and
+the independent column check.

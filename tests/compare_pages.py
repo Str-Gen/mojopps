@@ -6,11 +6,49 @@
 
 import argparse
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.column_digest import summarize
+
+
+def manifests(folder):
+    """Row order and compression may vary. Every field and bit must match."""
+    file = folder / "manifest.parquet"
+    bits = np.array([0, 1 << 63, 0x7FF8000000000142], dtype="uint64")
+    utc = pa.timestamp("us", tz="UTC")
+    data = dict(flow_id=["b", "c", "a"], packet_count=[1, 2, 1 << 32],
+                time=pa.array([-1, 0, 123], type=utc), measure=bits.view("float64"),
+                text=["", "λ", "Ω"])
+    table = pa.table(data)
+    pq.write_table(table, file, row_group_size=1, compression="NONE")
+    expected = summarize(file, packets=(1 << 32) + 3, rows=3)
+    pq.write_table(table.take([2, 0, 1]), file, compression="snappy")
+    assert expected == summarize(file)
+    for changed in (
+        dict(time=pa.array([-1, 0, 123], type=pa.timestamp("us"))),
+        dict(measure=(bits ^ np.array([1 << 63, 0, 0], dtype="uint64")).view("float64")),
+        dict(measure=(bits ^ np.array([0, 0, 1], dtype="uint64")).view("float64")),
+        dict(text=["", "λ", "Ψ"]),
+    ):
+        pq.write_table(pa.table(data | changed), file)
+        assert expected != summarize(file)
+    for changed in (dict(flow_id=["c", "c", "a"]), dict(text=["", "λ", None]),
+                    dict(packet_count=[1, 0, 2]), dict(packet_count=[1, 2, 9])):
+        pq.write_table(pa.table(data | changed), file)
+        try:
+            summarize(file, packets=(1 << 32) + 3)
+        except ValueError:
+            continue
+        raise AssertionError(f"Bad projection accepted {changed}")
+    pq.write_table(pa.table(data | dict(packet_count=[1, 2, (1 << 63) - 1])), file)
+    assert summarize(file)["packets"] == (1 << 63) + 2
 
 
 def verify(folder, strings):
@@ -48,4 +86,5 @@ if __name__ == "__main__":
         subprocess.run([exe, folder / "rows"], check=True)
         for strings in (False, True):
             verify(folder, strings)
-    print("10 ordered Parquet files matched in bytes and values")
+        manifests(folder)
+    print("10 ordered Parquet files and sorted column digests passed")
