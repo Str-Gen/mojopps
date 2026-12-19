@@ -104,6 +104,56 @@ information. The large output digest also matched the CPU on the same
 header capture. A CPU match alone cannot prove equivalence to a
 hypothetical full capture.
 
+## Flushing the output file and directory
+
+One H200 was faster than two on this smaller input. The combined
+prototype above read 10M interleaved sampled headers with 8,192
+keys from tmpfs and exported one complete 203-field row per key.
+The input contained 527,568,360 captured bytes and 8,387,648,212
+original frame bytes. Its file size was 687,568,384 bytes.
+SHA-256 was
+`0aaa628acdf61c7d5cdd495f382b8fa7b84f6121bd3ba706ed2eeb50cb967990`.
+
+The [sink probe](../README.md#flushing-small-exports) rotated fresh
+processes across 12 cases. For files the timer includes the child,
+reopening and syncing the completed file and syncing its directory.
+Checks and removal ran outside the timer. Every saved CSV matched
+the sorted CPU bytes. Every saved Parquet file matched all sorted
+typed CPU values. The probe measured seven rounds after one warmup.
+The table reports median ± sample SD and derives rates from the
+median total. File sync excludes the directory, which added a median
+0.03–0.04 ms. A null device has no sync step.
+
+| Format | GPUs | Sink | Total s | File sync ms | Mpps | Cap Gbps | Wire Gbps | Rows/s | CPU % | Peak MiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CSV | 1 | Null | 0.8965 ± 0.0220 | — | 11.15 | 4.71 | 74.85 | 9,138 | 141.0 | 210.0 |
+| CSV | 1 | tmpfs | 1.0089 ± 0.0933 | 0.040 ± 0.010 | 9.91 | 4.18 | 66.51 | 8,120 | 133.3 | 210.0 |
+| CSV | 1 | Overlay | 1.1032 ± 0.0884 | 6.201 ± 0.256 | 9.06 | 3.83 | 60.83 | 7,426 | 128.2 | 211.8 |
+| CSV | 2 | Null | 1.4119 ± 0.0826 | — | 7.08 | 2.99 | 47.52 | 5,802 | 116.4 | 346.5 |
+| CSV | 2 | tmpfs | 1.1604 ± 0.1070 | 0.043 ± 0.003 | 8.62 | 3.64 | 57.83 | 7,060 | 129.2 | 346.5 |
+| CSV | 2 | Overlay | 1.2293 ± 0.0839 | 5.812 ± 0.582 | 8.13 | 3.43 | 54.58 | 6,664 | 125.3 | 346.5 |
+| Parquet | 1 | Null | 0.9340 ± 0.0323 | — | 10.71 | 4.52 | 71.84 | 8,771 | 141.6 | 213.5 |
+| Parquet | 1 | tmpfs | 1.0571 ± 0.0596 | 0.040 ± 0.015 | 9.46 | 3.99 | 63.48 | 7,749 | 135.4 | 213.5 |
+| Parquet | 1 | Overlay | 1.1074 ± 0.0345 | 2.609 ± 0.271 | 9.03 | 3.81 | 60.59 | 7,397 | 131.5 | 213.5 |
+| Parquet | 2 | Null | 1.3975 ± 0.0422 | — | 7.16 | 3.02 | 48.01 | 5,862 | 123.2 | 346.5 |
+| Parquet | 2 | tmpfs | 1.2387 ± 0.0301 | 0.040 ± 0.004 | 8.07 | 3.41 | 54.17 | 6,613 | 129.7 | 346.5 |
+| Parquet | 2 | Overlay | 1.2262 ± 0.0286 | 2.508 ± 0.352 | 8.16 | 3.44 | 54.72 | 6,681 | 130.0 | 346.5 |
+
+Each CSV had 9,842,820 bytes. Median Parquet sizes ranged from
+2.23 to 2.26 MB. No aggregation spilled. One GPU indexed 96.34% of
+records on device. Two indexed 92.68% and owned 5,004,887 and
+4,995,113 packets, with 320,016,000 peer bytes. CPU is the median
+child utilization relative to one logical CPU. Peak is the maximum
+child RSS. The trials had no concurrent device sampler.
+
+Device setup alone varied from 0.61 to 0.95 s across these medians.
+That variation exceeds the sync cost. In particular, the two-device
+null runs spent longer in setup than the runs writing files. Subtracting
+total times would give a misleading cost for storage. The container
+reported overlayfs. Successful sync requests to a reopened file and
+directory cannot establish its backing medium, recovery after power
+loss, or a sustained storage rate. A tmpfs file is volatile.
+
 ## Hardware evidence
 
 Separate observations on the earlier build used `bench/telemetry.py`

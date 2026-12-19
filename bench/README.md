@@ -308,6 +308,39 @@ exchange method. Record `stream_tiles`, `stream_peak_keys` and `stream_promoted`
 along with the configured key bound. The tile argument sets a target per
 reader. Compare against a stripe count that fits the same budget.
 
+### Flushing small exports
+
+Use a synthetic capture that exports one row per flow ID with every
+record decoded. Choose an existing scratch directory on each filesystem
+of interest. The [small-file comparison](results/network-scale.md#flushing-the-output-file-and-directory)
+used the following settings on Linux.
+
+```sh
+build/traffic build/backbone.bin 10000000 8192 -1 interleaved sampled 42 32 >build/sinks.pcap
+uv run --script bench/sinks.py build/sinks.pcap --packets 10000000 --rows 8192 \
+    --threads 64 --window-mib 24 --gpu-tile-mib 384 --devices 1 2 \
+    --length-source wire --gpu-memory-mib 120000 --scratch tmpfs /dev/shm \
+    --scratch local build --pause 0.4 --runs 7 --jsonl build/sinks.jsonl
+```
+
+The two-device path requires peer access. Each GPU process must commit
+a tiled table, decode all packets on device and aggregate without spill.
+Before timing, the script builds separate CPU references. It checks every
+saved file against the corresponding reference after the sync calls.
+CSV comparison assumes single-line rows. Parquet uses the ordered
+column digest. Every temporary file lives in a private directory and
+the default limit is 32 MiB per file. The script refuses to overwrite
+the JSONL log. A pause after each saved file lets unrelated background
+writeback progress outside the timer.
+
+Keep trial zero for diagnostics. Measure `total_s` from trial one on.
+`wall` covers the child process. The additional `file_s` and
+`directory_s` include reopening and closing those descriptors. The
+null device supplies a control with both fields zero. These timings
+include runtime startup and file publication. They measure sync requests
+to completed files on the selected filesystems. Storage durability
+depends on the underlying stack.
+
 ### Check and summarize results
 
 ```sh
