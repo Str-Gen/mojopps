@@ -130,11 +130,16 @@ def check(args, folder):
     if args.tiled:
         from compare_multi import counters, split_input
         from compare_long import variable_runs
-        opts = [
+        from compare_tiled import directions
+
+        clocks = [
             "--expiration-check-interval", "5", "--active-timeout", "18",
-            "--idle-timeout", "4", "--early-export", "3", "--output", "parquet",
+            "--idle-timeout", "4", "--output", "parquet",
         ]
-        for label, generator in (("tiled", split_input), ("long", variable_runs)):
+        for label, generator in (
+            ("tiled", split_input), ("long", variable_runs), ("directions", directions)
+        ):
+            opts = clocks if label == "directions" else [*clocks, "--early-export", "3"]
             fixture.write_bytes(generator())
             for schema in SCHEMAS[:-1]:
                 for clean in (False, True):

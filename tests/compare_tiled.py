@@ -30,6 +30,49 @@ def history(keys=3):
     return block
 
 
+def directions():
+    """Mix uninterrupted runs and ordinary expiration within the same tile."""
+    rng = random.Random(505)
+    data = bytearray(HEADER)
+    seq = [[0xFFFFFF00, 0xFFFFFF40] for _ in range(257)]
+    for i in range(65536):
+        visit, key = divmod(i, len(seq))
+        t = 1_700_000_000_000_000 + i * 41 + rng.randrange(89)
+        if i in (24576, 57343):
+            # One scan on a skipped packet, then a clock regression.
+            data.extend(record(t + i // 10000 * 9_000_000, bytes(112)))
+            continue
+        if key == 3 and visit >= 67:
+            t += 6_000_000
+        reverse = rng.randrange(2)
+        flags = 18 if visit % 64 == 0 else 16
+        if key % 13 == 2 and visit % 64 == 63:
+            flags = 4
+        if key % 19 == 11 and visit % 64 == 31:
+            flags = 17
+        size = rng.randrange(29)
+        pos = seq[key][reverse]
+        packet = bytearray(frame(
+            56789 if key == 2 else 7200 + max(key, 1), reverse, flags, pos,
+            seq[key][1 - reverse], bytes(size), proto=17 if key % 7 == 4 else 6,
+            ipv6=key != 2 and (key < 2 or key % 3 == 2),
+            window=0 if i % 23 == 0 else rng.randrange(65536),
+        ))
+        if key < 2:
+            # Permuting the IPv6 words preserves the entire fingerprint.
+            # Both directions must still match only their own full key.
+            start = 38 if reverse else 22
+            words = (2, 1, 3, 4) if key else (1, 2, 3, 4)
+            packet[start:start + 16] = struct.pack("!IIII", *words)
+        elif key == 2:
+            # Equal endpoints require special handling of a first SYN+ACK.
+            packet[26:34] = bytes([10, 0, 0, 1]) * 2
+        if visit % 11:
+            seq[key][reverse] = (pos + size) & 0xFFFFFFFF
+        data.extend(record(t, packet.ljust(112, b"\0")))
+    return data
+
+
 def changing_density():
     """Follow a sparse pair of ranges with much denser windows, then shrink."""
     data = bytearray(HEADER)
@@ -81,10 +124,11 @@ def verify(args, folder):
         "--threads", "4", "--window-mib", "1", "--gpu-tile-mib", "1",
         "--gpu-exchange", args.gpu_exchange,
     ]
-    clocks = [
+    deadlines = [
         "--expiration-check-interval", "5", "--active-timeout", "18",
-        "--idle-timeout", "4", "--early-export", "3",
+        "--idle-timeout", "4",
     ]
+    clocks = [*deadlines, "--early-export", "3"]
     successes = 0
 
     def prove(data, label, flags=(), keys=16384, *, fallback=None, rust=False, extra=()):
@@ -126,6 +170,9 @@ def verify(args, folder):
         stats = prove(absent(seed), ("absent", seed), ["-f", "rustiflow", *clocks], rust=True)
         if args.gpus == 2:
             assert min(int(stats[k]) for k in ("gpu0_packets", "gpu1_packets")) == 3, stats
+    runs = directions()
+    for schema in ("rustiflow", "cic"):
+        prove(runs, ("directions", schema), ["-f", schema, *deadlines], rust=True)
     density = changing_density()
     for label, budget in (("changing density", []), ("tight growth", ["--gpu-memory-mib", "104"])):
         prove(density, label, ["-f", "rustiflow", *clocks], rust=True,
