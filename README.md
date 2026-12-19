@@ -286,6 +286,7 @@ include changing record density, full frames and header-only captures.
 
 On one GPU with at least two workers, the next tile can be read and
 decoded while a second stream groups and reduces the previous tile.
+The caller queues grouping before starting the reader and reducer.
 The reader gets half the workers, rounded down. The rest can handle
 long runs on the host. A tight budget, an unavailable second stream or
 `--profile` keeps the stages serial. The reader can reuse its scratch

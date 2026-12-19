@@ -156,19 +156,12 @@ def _reduce_tile[
     mut report: Report,
     mut owner: Ledger[M],
     chunk: Fragment,
-    available: Int,
     final: Bool,
     workers: Int,
+    mut groups: Runs,
+    t: Float64,
 ) raises -> Bool:
-    var t = perf_counter()
-    if not owner.shape.fits(
-        len(chunk.packets), chunk.records, len(chunk.ticks), available
-    ):
-        return _reject(opt, report, "workspace")
     ref stats = report.device.stages
-    var groups = Runs(
-        ctx, chunk.packets, chunk.records, 0, 1, owner.shape.slots, stats
-    )
     groups.finish(ctx, stats)
     var data = RecordSet(chunk.packets.copy(), chunk.records, Span(chunk.ticks))
     var spilling = stats.now()
@@ -190,7 +183,7 @@ def _reduce_tile[
 
 
 def _single[
-    M: Metrics
+    M: Metrics, F: def() raises -> Bool, //, overlap: Bool
 ](
     ctx: DeviceContext[],
     opt: Options,
@@ -200,15 +193,49 @@ def _single[
     available: Int,
     final: Bool,
     workers: Int,
+    read_next: F,
 ) raises -> Bool:
     # A refusal or exception can leave work on a different stream
     # from the one that owns the input. Preserve the earliest error.
     var ok = False
     var failure: Optional[Error] = None
     try:
-        ok = _reduce_tile(
-            ctx, opt, report, owner, chunk, available, final, workers
+        var t = perf_counter()
+        if not owner.shape.fits(
+            len(chunk.packets), chunk.records, len(chunk.ticks), available
+        ):
+            return _reject(opt, report, "workspace")
+        ref stats = report.device.stages
+        var groups = Runs(
+            ctx, chunk.packets, chunk.records, 0, 1, owner.shape.slots, stats
         )
+        # Submit grouping on the calling thread before sharing work.
+        # The device can already assign and scatter while the reader
+        # starts. Only the reducer waits for per-group counts.
+        var counts = Pointer(to=groups)
+        var state = Pointer(to=owner)
+        var log = Pointer(to=report)
+
+        def advance(i: Int) raises {imm} -> Bool:
+            comptime if overlap:
+                if not i:
+                    return read_next()
+            return _reduce_tile(
+                ctx,
+                opt,
+                log[],
+                state[],
+                chunk,
+                final,
+                workers,
+                counts[],
+                t,
+            )
+
+        comptime if overlap:
+            ok = try_pair(advance)
+        else:
+            ok = advance(1)
     except e:
         failure = e^
     if not ok:
@@ -251,28 +278,25 @@ def _overlap[
 ) raises -> Bool:
     """Join both tasks while the two disjoint packet stores are still owned."""
     # SAFETY: the reader alone mutates the descriptor and current fragment.
-    # Only the reducer touches the ledger, previous packets and report. The
-    # read scratch has already moved out of previous into current.
+    # The read scratch has moved out of previous into current. The reducer
+    # owns the previous packets, ledger, groups and report until the join.
     var input = Pointer(to=file)
     var next = Pointer(to=current)
-    var stats = Pointer(to=report)
-    var state = Pointer(to=owner)
 
-    def advance(i: Int) raises {imm} -> Bool:
-        if not i:
-            return next[].read(gpu, input[], plan, pos, stop, threshold)
-        return _single(
-            ctx,
-            opt,
-            stats[],
-            state[],
-            previous,
-            available,
-            False,
-            opt.workers - plan.workers,
-        )
+    def read_next() raises {imm} -> Bool:
+        return next[].read(gpu, input[], plan, pos, stop, threshold)
 
-    return try_pair(advance)
+    return _single[True](
+        ctx,
+        opt,
+        report,
+        owner,
+        previous,
+        available,
+        False,
+        opt.workers - plan.workers,
+        read_next,
+    )
 
 
 def tiled_capture[
@@ -464,7 +488,11 @@ def tiled_capture[
                 cache0 = a.release_cache(plan)
                 pending = a^
             else:
-                if not _single(
+
+                def no_read() raises -> Bool:
+                    return True
+
+                if not _single[False](
                     ctx0,
                     opt,
                     report,
@@ -473,6 +501,7 @@ def tiled_capture[
                     available,
                     pos == file.size,
                     opt.workers,
+                    no_read,
                 ):
                     return False
                 cache0 = a^.recycle(plan)

@@ -412,14 +412,36 @@ def verify(args, folder):
     assert stats["files"] == "3" and stats["stream_files"] == "2", stats
     if args.require_overlap:
         assert int(stats["stream_overlaps"]) == 6, stats
-    lines = batch.stdout.splitlines(keepends=True)
-    start = 1
-    for i, source in enumerate(inputs):
-        expected = run([args.exe, "--backend", "cpu", *flags, source]).stdout
-        end = start + len(expected.splitlines()) - 1
-        compare(expected, lines[0] + "".join(lines[start:end]), ("retry", i))
-        start = end
-    assert start == len(lines)
+    def compare_files(result, paths, label):
+        lines = result.stdout.splitlines(keepends=True)
+        start = 1
+        for i, source in enumerate(paths):
+            expected = run([args.exe, "--backend", "cpu", *flags, source]).stdout
+            end = start + len(expected.splitlines()) - 1
+            compare(expected, lines[0] + "".join(lines[start:end]), (label, i))
+            start = end
+        assert start == len(lines)
+
+    compare_files(batch, inputs, "retry")
+    successes += 1
+    # Change run lengths and clock density on consecutive files. Contexts
+    # are reused, but the next reader and the grouping scratch are private
+    # to one file. Verify both boundaries even when the path repeats.
+    edge = folder / "limits.pcap"
+    edge.write_bytes(prefix_limits())
+    fixture.write_bytes(interrupted("scan"))
+    inputs = [edge, fixture, edge]
+    batch = run([*command, "--gpu-stream-keys", "32768", "--io", "pread",
+                 *flags, "pcap", *inputs])
+    compare_files(batch, inputs, "repeated")
+    stats = counters(batch)
+    assert stats["files"] == stats["stream_files"] == "3", stats
+    assert stats["host_packets"] == stats["host_decoded"] == "0", stats
+    assert stats["gpu_packets"] == stats["packets"], stats
+    if args.require_overlap:
+        assert int(stats["stream_overlaps"]) == int(stats["stream_tiles"]) - 3, stats
+    if args.require_split:
+        assert 0 < int(stats["stream_partial_runs"]) <= int(stats["stream_ordered_runs"]), stats
     successes += 1
     # Two hot ranges first lend a persistent cursor to the host. A later
     # burst of ordinary keys exhausts pages and must replay from byte zero.

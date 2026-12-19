@@ -368,3 +368,32 @@ overlap and can use all workers on one task. The read and grouping
 timers can overlap, so use the pipeline clock to compare throughput.
 The regression suite exercises one and two workers, a tight budget,
 repeated files and a failed middle file with a valid host replay.
+
+### Grouping before the reader join
+
+In the two-stream path the calling thread now checks workspace capacity,
+allocates grouping scratch and queues initialization, assignment and
+scatter before starting the two host tasks. The reducer waits for group
+counts and restores order. The reader can start while those kernels
+are running. Both tasks finish before either packet store is released,
+including when a speculative read fails. The non-overlapping path also
+uses this submission order.
+
+This change followed intermittent RTX 5090 initcheck warnings when the
+first fill on a worker initialized group slots. A separate two-context
+program without packet decoding reproduced the diagnostic on a fill,
+an explicit memset and a host copy. It wrote a distinct nonzero value,
+read every word atomically and checked each result on the host. A
+128-word test reported 128 uninitialized reads in concurrent mode
+despite all 1,024 returned words matching. Submitting a kernel on a
+different buffer first removed the diagnostic in that test. Setting
+the current context or synchronizing it first did not. The underlying
+cause remains unresolved. There is no tool detection or warning filter
+in the packet code.
+
+`python tests/compare_tiled.py --require-overlap --require-split`
+also alternates the maximum regular run and a clock-interrupted file.
+It compares each file's output region separately, including a repeated
+path. The revised schedule passed three repeated six-file initcheck
+runs, plus a two-file run under memcheck, initcheck, synccheck and
+racecheck. The earlier overlap throughput tables predate this change.
