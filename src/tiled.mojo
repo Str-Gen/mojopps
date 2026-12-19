@@ -7,7 +7,7 @@ from backend import GPU
 from capture import MAX_SNAP, Tick
 from device import RecordSet, Runs
 from flywheel import FileWindows
-from ingest import Fragment, ReadPlan, read_pair, resolve_clocks
+from ingest import ReadCache, Fragment, ReadPlan, read_pair, resolve_clocks
 from ledger import Layout, Ledger
 from long_runs import resume
 from options import Options, Report
@@ -250,12 +250,14 @@ def tiled_capture[
         )
         other.value().attach(ctx)
         right = Ledger[M](ctx, shape)
+    var cache0 = ReadCache()
+    var cache1 = ReadCache()
     var pos = 0
     var threshold = Int64.max
     while pos < file.size:
         var base = (pos // width) * width
         var stop = base + min(file.size - base, target * opt.gpus)
-        var a = Fragment(gpu.ctx, opt.profile)
+        var a = Fragment(gpu.ctx, opt.profile, cache0^)
         if gpu.partner:
             # Fold a short final range into this tile so both readers have
             # work, including when a record crosses a window boundary.
@@ -265,7 +267,7 @@ def tiled_capture[
                 mark = base + ((stop - base) // 2 // width) * width
             if mark <= pos:
                 return _reject(opt, report, "short")
-            var b = Fragment(gpu.partner.value().ctx, opt.profile)
+            var b = Fragment(gpu.partner.value().ctx, opt.profile, cache1^)
             var start = perf_counter()
             if not read_pair(
                 gpu,
@@ -293,8 +295,8 @@ def tiled_capture[
             pos = b.end
             threshold = b.next_scan
             var last = b.last
-            _ = a^
-            _ = b^
+            cache0 = a^.recycle(plan)
+            cache1 = b^.recycle(plan)
             if not _pair(
                 gpu,
                 opt,
@@ -322,6 +324,7 @@ def tiled_capture[
                 gpu, opt, report, left, a, available, pos == file.size
             ):
                 return False
+            cache0 = a^.recycle(plan)
         report.stream_tiles += 1
     if not report.stream_tiles:
         return _reject(opt, report, "empty")

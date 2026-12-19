@@ -245,3 +245,73 @@ revisions and machine description. For the earlier replay comparison build
 `--gpu-decode device --gpu-stripes 4 --gpu-memory-mib 120000` for one GPU
 or `--gpu-decode device --gpu-stripes 2 --gpu-memory-mib 120000` for two.
 Use 32 workers for both. Keep the peer exchange option on the pair.
+
+## Resuming a reader
+
+Small tiles exposed the cost of rebuilding the first window. With
+positioned reads a resumed reader now checks at most 28 header bytes
+without selecting the first window again. This preserves the range
+already selected for restart discovery. Each reader keeps its own
+registered frame list and index scratch until the end of the capture.
+Only the list allocation is reused. Each fill starts with an empty list.
+The devices and descriptors never exchange this scratch.
+
+A verified tile of N records gives the next tile a starting estimate of
+N + floor(N / 8). The estimate is capped by the per-reader limit and the
+space remaining if a second allocation grows to that limit. An allocation
+refusal retries at one record. Checked growth, the exact range boundary
+test, capacity checks and the valid-prefix replay path still apply. The
+first window can now try device indexing if the estimate provided room.
+Fallback allocates frame storage lazily.
+
+On cluster 201 two H200s read a 100M header capture at 96 MiB per reader.
+The control used `454ddaa`. One warmup preceded seven rotated trials.
+Each row adds the change in the first column to the preceding row.
+The last column is the share of records indexed on the devices.
+
+| Change | Wall s ± SD | Mpps | Input and decode ms | GPU index |
+|---|---:|---:|---:|---:|
+| Control | 2.0432 ± .0457 | 48.94 | 386 | 74.70% |
+| Short header | 2.0174 ± .0480 | 49.57 | 366 | 74.70% |
+| Size estimate | 1.9648 ± .0453 | 50.89 | 283 | 98.25% |
+| Lazy frame allocation | 1.8761 ± .0538 | 53.30 | 226 | 98.25% |
+| Reuse scratch | 1.8232 ± .0633 | 54.85 | 161 | 98.25% |
+
+A second seven-trial series compared the control with the movable
+scratch implementation, before adding the tighter bound and allocation
+retry. Fenced profiles were separate. For the 96 MiB header test the
+summed index setup time fell from 44 to 1.1 ms in those profiles.
+On the largest tiles little setup work remained to remove.
+
+| Input | Tile MiB | Control s ± SD | Scratch s ± SD | Wall Mpps | Input and decode ms | GPU index |
+|---|---:|---:|---:|---:|---:|---:|
+| Headers 100M | 96 | 2.0344 ± .0530 | 1.8015 ± .0381 | 49.15 → 55.51 | 387 → 164 | 74.70 → 98.25% |
+| Full random 10M | 96 | 1.7688 ± .0731 | 1.5282 ± .0580 | 5.65 → 6.54 | 443 → 205 | 74.76 → 99.41% |
+| Snap 96, 100M | 384 | 1.8654 ± .0547 | 1.7463 ± .0764 | 53.61 → 57.26 | 296 → 201 | 92.93 → 99.06% |
+| Headers 100M | 3,072 | 1.6996 ± .0999 | 1.7305 ± .0185 | 58.84 → 57.79 | 152 → 138 | 97.80 → 98.53% |
+
+Retaining the entire reader or recycling the device packet buffer
+gave 56.17 and 56.14 Mpps on the first input. We kept only the scratch
+and count estimate to avoid retaining old cursor state or an oversized
+packet allocation. The latter would also compete with the ownership
+exchange. Independent sorted CSV checks matched the CPU on all inputs.
+The device handled all packet decoding and aggregation.
+
+Use [interleaved traffic](../traffic.md) with one key per 100 records,
+sampled lengths, seed 42, 32 generator workers and snap -1, 0 or 96.
+For snap 0 add `random`. Use the flags below for 100M headers. Change
+the key limit to 100,000 for 10M full frames and use the tile sizes in
+the table. The timing sink is the null device. Omit the export path for
+the sorted content check.
+
+```sh
+build/mojopps --backend gpu --gpus 2 --gpu-exchange peer --threads 64 \
+  --io pread --window-mib 24 --gpu-tile-mib 96 --gpu-memory-mib 120000 \
+  --gpu-stream-keys 600000 --length-source wire -f rustiflow --output csv \
+  --header --stats --export-path /dev/null "$input"
+```
+
+`pixi run --locked test-planner` injects initial allocation and retry
+failures. `tests/compare_tiled.py` changes the average record size
+from 4,096 to 64 bytes and back to 2,048, including skipped frames and
+clock regressions. It also checks this input with a 104 MiB budget.

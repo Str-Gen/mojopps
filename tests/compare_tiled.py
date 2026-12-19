@@ -126,8 +126,10 @@ def verify(args, folder):
         stats = prove(absent(seed), ("absent", seed), ["-f", "rustiflow", *clocks], rust=True)
         if args.gpus == 2:
             assert min(int(stats[k]) for k in ("gpu0_packets", "gpu1_packets")) == 3, stats
-    prove(changing_density(), "changing density", ["-f", "rustiflow", *clocks],
-          rust=True, extra=["--io", "pread"])
+    density = changing_density()
+    for label, budget in (("changing density", []), ("tight growth", ["--gpu-memory-mib", "104"])):
+        prove(density, label, ["-f", "rustiflow", *clocks], rust=True,
+              extra=["--io", "pread", *budget])
     long_history = history()
     stats = prove(long_history, "wide history", ["-f", "rustiflow"], rust=True)
     assert int(stats["stream_promoted"]) == 3, stats

@@ -29,6 +29,40 @@ struct ReadPlan(TrivialRegisterPassable):
     var decoder: DecodePolicy
 
 
+def _hint(records: Int, limit: Int, budget: Int) -> Int:
+    """Allow a longer next tile while keeping both allocations in budget."""
+    var spare = budget // size_of[Packet]() - limit
+    return max(1, min(spare, min(limit, records + records // 8)))
+
+
+def _reserve[
+    T: Movable, F: def(Int) raises -> T
+](hint: Int, create: F) raises -> T:
+    """Retry a speculative allocation at the original one-record size."""
+    if hint > 1:
+        try:
+            return create(hint)
+        except err:
+            try:
+                return create(1)
+            except:
+                raise err^
+    return create(1)
+
+
+struct ReadCache(Movable):
+    """Reusable I/O scratch for one descriptor and one device stream."""
+
+    var hint: Int
+    var workspace: Optional[IndexScratch]
+    var storage: Optional[Staging[Frame]]
+
+    def __init__(out self):
+        self.hint = 1
+        self.workspace = None
+        self.storage = None
+
+
 struct Fragment(Movable):
     """Own the initialized packet prefix and all local capture events."""
 
@@ -47,9 +81,18 @@ struct Fragment(Movable):
     var read_time: Float64
     var decode_time: Float64
     var stages: Stages
+    var cache: ReadCache
 
-    def __init__(out self, ctx: DeviceContext[], profile: Bool) raises:
-        self.packets = ctx.enqueue_create_buffer[.uint8](size_of[Packet]())
+    def __init__(
+        out self,
+        ctx: DeviceContext[],
+        profile: Bool,
+        var cache: ReadCache = ReadCache(),
+    ) raises:
+        def create(n: Int) raises {imm} -> Buffer:
+            return ctx.enqueue_create_buffer[.uint8](n * size_of[Packet]())
+
+        self.packets = _reserve[Buffer](cache.hint, create)
         self.ticks = []
         self.end = 0
         self.last = 0
@@ -64,6 +107,14 @@ struct Fragment(Movable):
         self.read_time = 0
         self.decode_time = 0
         self.stages = Stages(profile)
+        self.cache = cache^
+
+    def recycle(deinit self, plan: ReadPlan) -> ReadCache:
+        """Keep scratch only after all window reads have joined."""
+        # The previous tile is a sizing hint, never a validity or length
+        # guarantee. Keep no packet buffer or state from the previous tile.
+        self.cache.hint = _hint(self.records, plan.limit, plan.budget)
+        return self.cache^
 
     def read(
         mut self,
@@ -76,7 +127,7 @@ struct Fragment(Movable):
     ) raises -> Bool:
         """Read complete records whose headers start before the aligned stop."""
         comptime stride = size_of[Packet]()
-        var reader = Reader(file, plan.use_wire)
+        var reader = Reader(file, plan.use_wire, resumed=first != 0)
         var limit = plan.limit
         var budget = plan.budget
         if first or stop < file.size:
@@ -87,11 +138,10 @@ struct Fragment(Movable):
             # A resumed prefix has an exact threshold. The speculative
             # second range suppresses scans until both reads have joined.
             reader.next_scan = next_scan
-        var storage = Staging[Frame](gpu.ctx, min(limit, plan.batch))
-        ref frames = storage.data
+        ref storage = self.cache.storage
         var staging = List[Packet]()
-        var workspace = Optional[IndexScratch]()
-        var dense = False
+        ref workspace = self.cache.workspace
+        var dense = len(self.packets) > stride
         while reader.pos < stop:
             var base = reader.pos
             var now = perf_counter()
@@ -122,6 +172,9 @@ struct Fragment(Movable):
                         self.decode_time += perf_counter() - now
                         continue
             var host_start = self.stages.now()
+            if not storage:
+                storage = Staging[Frame](gpu.ctx, min(limit, plan.batch))
+            ref frames = storage.value().data
             try:
                 reader.fill(
                     file,

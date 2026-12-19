@@ -266,6 +266,12 @@ and `tile_limit` bounds records per reader. Check that `stream_files`
 equals `files`. The counters include completed tiles, peak keys on one
 owner and promotions to full TCP history storage.
 
+Each reader can reuse its framing scratch between tiles of one capture.
+The previous valid record count guides the next allocation. It never
+determines a boundary or limits how many packets the reader accepts.
+[Small-tile measurements](bench/results/streaming.md#resuming-a-reader)
+include changing record density, full frames and header-only captures.
+
 For a two-device input the second range starts at a speculative record
 boundary. If the preceding reader disagrees, the new reader discards
 that range and rereads it from the exact position. Check `stream_repairs`

@@ -1,12 +1,46 @@
 """Check index limits without allocating GiB of packet storage."""
 
+from std.sys import size_of
+from ingest import _hint, _reserve
 from std.testing import assert_equal, assert_true
 from device import _slots, MAX_OWNER, MAX_TABLE_KEYS, workspace
 from features import Detailed
 from packet import Packet
 
 
+def check_start() raises:
+    comptime stride = size_of[Packet]()
+    assert_equal(_hint(0, 100, 300 * stride), 1)
+    assert_equal(_hint(80, 100, 300 * stride), 90)
+    assert_equal(_hint(100, 100, 300 * stride), 100)
+    assert_equal(_hint(100, 100, 100 * stride), 1)
+    assert_equal(_hint(80, 100, 105 * stride - 1), 4)
+    assert_equal(_hint(1 << 28, 1 << 28, 1 << 40), 1 << 28)
+    # Inject a refusal before a device allocation. A recovery gets the
+    # minimal buffer. A second failure must preserve the initial error.
+    for hint in [1, 200]:
+        for room in [0, 1, 200]:
+            var visits = 0
+            var count = Pointer(to=visits)
+
+            def create(n: Int) raises {imm} -> Int:
+                count[] += 1
+                if n > room:
+                    raise Error("first" if count[] == 1 else "retry")
+                return n
+
+            var actual = 0
+            try:
+                actual = _reserve[Int](hint, create)
+            except err:
+                assert_equal(String(err), "first")
+                assert_equal(room, 0)
+            assert_equal(actual, min(hint, room))
+            assert_equal(visits, 1 + Int(hint > 1 and hint > room))
+
+
 def main() raises:
+    check_start()
     # Routing selects high bits. A full endpoint check determines equality
     # and reversing a packet must always take exactly the same route.
     for start in [1024, 1300, 6400, 49152]:

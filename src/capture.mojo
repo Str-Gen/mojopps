@@ -187,13 +187,30 @@ struct Reader(Movable):
         )
 
     def __init__(
-        out self, mut file: FileWindows, use_wire: Bool = False
+        out self,
+        mut file: FileWindows,
+        use_wire: Bool = False,
+        *,
+        resumed: Bool = False,
     ) raises:
-        self.use_wire = use_wire
         if file.size < 12:
             raise Error("Incomplete capture header")
-        file.select(0, minimum=min(file.size, 28))
-        var p = file.view(0).unsafe_ptr()
+        var n = min(file.size, 28)
+        if resumed and file.method == "pread":
+            # Preserve the selected range and its read-ahead slot.
+            var header = Array[UInt8, 28](fill=0)
+            file.read_into(0, Span(header)[:n])
+            self = Self(Span(header)[:n], use_wire)
+        else:
+            file.select(0, minimum=n)
+            self = Self(file.view(0)[:n], use_wire)
+
+    def __init__(out self, header: ImmSpan[UInt8, _], use_wire: Bool) raises:
+        self.use_wire = use_wire
+        if len(header) < 12:
+            raise Error("Incomplete capture header")
+        # SAFETY: magic needs four bytes. Check the full header before snap length.
+        var p = header.unsafe_ptr()
         var magic = word(p, 0)
         self.ng = magic == SECTION
         self.nano = magic == 0xA1B23C4D or magic == 0x4D3CB2A1
@@ -209,7 +226,7 @@ struct Reader(Movable):
             or self.header == 24
         ):
             raise Error("Unknown capture magic")
-        if file.size < (28 if self.ng else 24):
+        if len(header) < (28 if self.ng else 24):
             raise Error("Short capture header")
         self.pos = 0 if self.ng else 24
         self.limit = 0 if self.ng else snap(word(p, 16, self.big))
