@@ -158,7 +158,7 @@ With the early policy the 100M single tile took 65.483 ± 0.061 ms before
 and 65.561 ± 0.057 ms after. For the default policy, 42.241 ms gives
 2,367 Mpps. A separate complete command read the 100M file three times
 per fresh process with a 768 MiB tile, 64 workers, 24 MiB read windows
-and full CSV to the null device. Seven shuffled repetitions after a
+and full CSV to the null device. Seven rotated repetitions after a
 warmup gave 2.2772 ± 0.1128 s forced ordered and 2.3146 ± 0.0827 s split.
 The respective pipeline medians were 1.4723 and 1.3927 s. On this input
 the faster kernel alone gave no clear process gain. Both builds

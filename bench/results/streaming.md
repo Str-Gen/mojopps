@@ -337,7 +337,7 @@ record count can guide allocation but cannot reduce this reservation.
 One H200 on the same host, Mojo 1.3.0 and MAX 26.8, 64 workers, positioned
 reads and a 120,000 MiB device budget. Timings include fresh process
 startup and full RustiFlow CSV with wire lengths and a null sink. Values
-are median ± sample SD in seconds over seven shuffled runs after warmup.
+are median ± sample SD in seconds over seven rotated runs after warmup.
 The comparison uses the [integrated split implementation](continuation.md#integrated-comparison).
 All eight independent sorted CSV checks matched the CPU.
 
