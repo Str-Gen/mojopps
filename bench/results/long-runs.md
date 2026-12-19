@@ -334,6 +334,70 @@ CPU-only was faster at 1.7781 ± .0063 s. This case used the same
 with a flow count of one. A strict device-only gate must reject this case.
 
 Run `pixi run --locked test-channels` to compare serial and parallel state,
-every TCP interval, typed values and CSV bytes on 60 batches. The test
-includes short tails, 65,536 positions, mixed protocols, sequence wrap,
+every TCP interval, typed values and CSV bytes on 70 batches. The test
+includes short tails, 65,536 and 262,144 positions, mixed protocols, sequence wrap,
 identical endpoints, reversed clocks and all the rejection conditions.
+
+## Gathering a dominant key
+
+For a single long key, ordered selection already produces the exact input
+sequence. That path never builds a 16-bit permutation. It can therefore
+gather a larger prefix without changing the order type used by other
+keys. We cap it at 16 MiB of packets (262,144 records on this build).
+Multiple long keys still stop at 65,536. Both limits shrink to fit the
+unused device scratch and actual spill. There is no new device allocation.
+
+The host attempts to register the packet list using the same `Staging`
+owner as the output path. Registration is optional. The list retains its
+allocation until the context drains and finishes unregistration. The
+`transfer` statistic describes the file window alone. It cannot certify
+an individual gather registration. The card still synchronizes after each
+gather. A session boundary or ambiguous clock still selects the original
+ordered steps in batches of at most 1,024 for a single key.
+
+The 100M `elephant` case above was repeated on the same H200 host after
+the [grouping change](grouping.md), with 100,000 keys, a 100,000-key
+budget per owner, 512 MiB tiles, 16 MiB windows, `pread`, 64 threads,
+120,000 MiB per device and peer exchange on the pair. Each process
+formatted full RustiFlow CSV with the header to the null device using
+wire lengths. Every sorted output gate yielded the same `65643c98…`
+digest. All timed trials reported **50M GPU and 50M host reductions**
+with device decoding throughout. Seven fresh measured processes per
+setting followed warmup, rotating the order. Times give median ± sample
+SD. CPU cores and peak process RSS are medians.
+
+| GPUs | Host destination and maximum records | Wall s | Wall Mpps | Pipeline Mpps | CPU cores | MiB |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | Ordinary list, 65,536 | 3.3559 ± .0896 | 29.80 | 43.71 | 3.18 | 312.5 |
+| 1 | Staging, 65,536 | 2.9356 ± .1455 | 34.06 | 52.12 | 3.50 | 310.3 |
+| 1 | Staging, 262,144 | 2.8099 ± .0772 | 35.59 | 57.11 | 3.38 | 321.8 |
+| 1 | Two slots, 131,072 each | 2.8729 ± .1443 | 34.81 | 55.39 | 3.43 | 320.8 |
+| 1 | Two slots, 262,144 each | 2.8268 ± .1106 | 35.38 | 55.39 | 3.38 | 341.1 |
+| 1 | Two slots and staged mask | 2.8471 ± .0411 | 35.12 | 55.60 | 3.41 | 342.6 |
+| 2 | Ordinary list, 65,536 | 3.3291 ± .1569 | 30.04 | 44.74 | 2.88 | 421.1 |
+| 2 | Staging, 262,144 | 2.7781 ± .0496 | 36.00 | 61.35 | 3.02 | 420.6 |
+| 2 | Two slots, 262,144 each | 2.8818 ± .0982 | 34.70 | 58.13 | 2.94 | 445.0 |
+
+A separate single-card profile put 1.969 s into handling spill in the
+control, 1.516 s with the smaller staging buffer and 1.401 s with the
+larger one. These individual fenced samples locate the work. They do
+not determine the speedup. With double buffering we could initiate the
+next indexed gather during the previous CPU reduction. There was no
+consistent wall advantage, and it required another pair of buffers and
+more complex cleanup.
+
+For the 12.5M-spill tail on two cards, the original list, the smaller
+staging buffer and two slots gave 1.8795 ± .0664, 1.8602 ± .0390 and
+1.8673 ± .0809 s. With 16M records, 100,000 keys and `history-1` (8M
+host packets), the list and the larger single buffer measured 1.5607 ±
+.0528 and 1.5155 ± .1117 s, respectively. Neither series establishes
+a substantial wall advantage. The gain is clearest on the dominant key.
+
+For the **entire file with one flow**, 30M packets, 64 threads, 16 MiB
+windows and 512 MiB tiles, the same rotation measured 2.4044 ± .1282 s
+for the original gather, 1.9357 ± .1225 s for the larger single buffer
+and 1.9085 ± .0705 s with two large buffers. The latter two used 216
+and 232 MiB peak host RSS. Each reported 30M host reductions and zero
+host decodes. CPU alone finished in 1.7785 ± .0119 s and used 1,983 MiB.
+The sorted full CSV matched in every case. The one-key input has no
+parallelism across flows and provides no evidence of device reduction.

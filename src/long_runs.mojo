@@ -8,6 +8,7 @@ from std.memory import pack_bits
 from max.algorithm import parallelize
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
+from backend import Staging
 from capture import Tick
 from continuation import Saved, _lookup, SHORT, LONG, LARGE
 from device import Runs, RecordSet, BLOCK
@@ -314,12 +315,21 @@ def resume[
     # Each gather destination must be Packet-aligned. A group offset
     # alone guarantees only UInt32 alignment.
     var base = ceildiv(runs.distinct, words) * words
-    var width = min(65536, (data.count - base) // words)
+    # A single key keeps capture order without a UInt16 permutation.
+    # Allow up to 16 MiB of packets there. Multiple keys need indices
+    # through the last element of the gather, so cap them at 65,536.
+    comptime positions = Int(UInt16.max) + 1
+    var ceiling = positions if count > 1 else (16 << 20) // record
+    var width = min(ceiling, (data.count - base) // words)
     if width <= 0:
         return False
     width = min(width, runs.spilled)
     var selected = List[UInt32](capacity=width)
-    var packets = List[Packet](unsafe_uninit_length=width)
+    # Reserve once. resize stays within that capacity and each copy
+    # completes before a host reader can access the new prefix.
+    var target = Staging[Packet](ctx, width)
+    ref packets = target.data
+    packets.resize(unsafe_uninit_length=width)
     var tags = List[UInt8](unsafe_uninit_length=width if count > 1 else 0)
     comptime GRAIN = 1024
     # A single cursor needs no sorting. For independent keys, amortize
