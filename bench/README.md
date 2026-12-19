@@ -224,6 +224,13 @@ correct result with one inactive device, even when all keys happen to
 belong to one owner. JSON samples include per-child user and system time,
 CPU utilization as a percentage of one logical CPU and peak RSS in bytes.
 
+## Finding record boundaries
+
+[Window measurements](results/restarts.md) compare classic pcap restart
+searches on headers, truncated records and several payload patterns.
+`bench/index.mojo` checks the decoded packets and scan positions against
+the CPU. It measures a resident window. Use the CLI for input bandwidth.
+
 ## Measuring tiled updates
 
 [Constant direction offsets](results/directions.md) compares a predecoded

@@ -2,9 +2,87 @@
 
 from std.testing import assert_equal
 from std.sys import size_of
+from std.math import ceildiv
+from capture import plausible, MAX_SNAP
+from group import Bytes, Output
+from max.gpu import global_idx
 from max.gpu.host import DeviceContext
-from framing import THREADS, SLOTS, rank_blocks, decode_segments
+from framing import seek, THREADS, SLOTS, rank_blocks, decode_segments
 from packet import Packet
+
+
+# Small fixed regions exercise every candidate alignment, clipped scan
+# interval and short header. CPU plausible() is the unfiltered reference.
+comptime BYTES = 128
+comptime REGIONS = 64
+comptime STARTS = 16
+
+
+def _search(data: Bytes, hits: Output, count: UInt32):
+    var i = global_idx.x
+    if i < Int(count):
+        var first = i % STARTS
+        var size = i // STARTS % BYTES
+        var region = i // (STARTS * BYTES)
+        var stop = max(first, size - (region % 19))
+        hits.unsafe_offset(i)[] = UInt32(
+            seek(data.unsafe_offset(region * BYTES), first, stop, size)
+        )
+
+
+def check_search(ctx: DeviceContext[]) raises:
+    comptime n = REGIONS * STARTS * BYTES
+    var raw = ctx.enqueue_create_host_buffer[.uint8](BYTES * REGIONS)
+    var results = ctx.enqueue_create_host_buffer[.uint32](n)
+    var input = ctx.enqueue_create_buffer[.uint8](len(raw))
+    var hits = ctx.enqueue_create_buffer[.uint32](n)
+    var bits: UInt32 = 1701
+    for i in range(len(raw)):
+        bits = bits * 1664525 + 1013904223
+        var fill = UInt8(bits >> 24)
+        if i // BYTES % 4 == 0:
+            fill = 0
+        elif i // BYTES % 4 == 1:
+            fill = 1
+        raw[i] = fill
+    for k in range(3, REGIONS):
+        # The real headers can be near plausible impostors, at an
+        # unaligned address or partly outside this query's view.
+        for j in range(2):
+            var start = k * BYTES + 16 + k % 16 + 23 * j
+            var values = SIMD[DType.uint32, 4](123, 999999, 7, MAX_SNAP)
+            if not j and k >= 32:
+                if k % 3 == 0:
+                    values[1] = 1000000
+                elif k % 3 == 1:
+                    values[2] = 0
+                else:
+                    values[3] = MAX_SNAP + 1
+            raw.unsafe_ptr().unsafe_offset(start).unsafe_bitcast[
+                UInt32
+            ]().unsafe_store[width=4, alignment=1](values)
+    try:
+        ctx.enqueue_copy(input, raw)
+        ctx.enqueue_function[_search](
+            input,
+            hits,
+            UInt32(n),
+            grid_dim=ceildiv(n, THREADS),
+            block_dim=THREADS,
+        )
+        ctx.enqueue_copy(results, hits)
+    finally:
+        ctx.synchronize()
+    for i in range(n):
+        var expected = i % STARTS
+        var size = i // STARTS % BYTES
+        var region = i // (STARTS * BYTES)
+        var stop = max(expected, size - (region % 19))
+        var bytes = raw.unsafe_ptr().unsafe_offset(region * BYTES)
+        while expected < stop and not plausible(bytes, expected, size):
+            expected += 1
+        assert_equal(results[i], UInt32(expected))
+    print(n, "GPU candidate searches matched scalar scanning")
 
 
 def check(
@@ -76,6 +154,7 @@ def check(
 
 def main() raises:
     var ctx = DeviceContext()
+    check_search(ctx)
     for n in [1, THREADS - 1, THREADS, THREADS + 1, THREADS * 2 + 5]:
         check(ctx, n, 0, 0, False)
         check(ctx, n, n - 1, 1, False)

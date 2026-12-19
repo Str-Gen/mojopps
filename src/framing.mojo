@@ -1,5 +1,6 @@
 """Index a dense classic-pcap window in parallel on the accelerator."""
 
+from std.bit import count_trailing_zeros
 from std.math import ceildiv
 from std.sys import size_of
 from max.gpu import WARP_SIZE, global_idx, thread_idx, block_idx
@@ -18,6 +19,37 @@ comptime STEP = 32 * SLOTS
 comptime THREADS = 2 * SLOTS
 # A validated 64 MiB window plus lookahead leaves its top bit unused.
 comptime CHECK_CLOCK = UInt32(1 << 31)
+
+
+@inline(.always)
+def seek(data: Bytes, var pos: Int, stop: Int, size: Int) -> Int:
+    """Filter eight byte-aligned candidates at a time, in order."""
+    comptime assert MAX_SNAP < (1 << 24)
+    comptime ones = UInt64(0x0101010101010101)
+    comptime high = UInt64(0x8080808080808080)
+    while pos + 8 <= stop and pos + 23 <= size:
+        # Little-endian usec, captured and wire lengths each need a
+        # zero high byte. Offsets 7, 11 and 15 for all eight lanes fit
+        # in two unaligned loads, ending at pos + 22 inclusive.
+        var a = word[.uint64](data, pos + 7, False)
+        var b = word[.uint64](data, pos + 15, False)
+        var caps = (a >> 32) | (b << 32)
+        var bits = a | caps | b
+        # The subtraction marks every zero byte. A borrow can also flag
+        # a nonzero neighbor, so verify all hits with the scalar predicate.
+        var live = (bits - ones) & ~bits & high
+        # An all-zero region has no positive captured length.
+        if not (a | b):
+            live = 0
+        while live:
+            var guess = pos + Int(count_trailing_zeros(live)) // 8
+            if plausible(data, guess, size):
+                return guess
+            live &= live - 1
+        pos += 8
+    while pos < stop and not plausible(data, pos, size):
+        pos += 1
+    return pos
 
 
 def inspect_segments[
@@ -60,8 +92,7 @@ def inspect_segments[
         pos = expected
     else:
         if i:
-            while pos < stop and not plausible(data, pos, Int(size)):
-                pos += 1
+            pos = seek(data, pos, stop, Int(size))
     # A failed scan invalidates this candidate. Only a full exact chain
     # from offset zero can pass join_segments, even after repair.
     dst.unsafe_store[width=4](SIMD[DType.uint32, 4](0))
@@ -247,6 +278,19 @@ def try_window(
     var roots = scratch.roots.create_sub_buffer[.uint32](0, words)
     var host = scratch.host.span()
     var dst = packed.create_sub_buffer[.uint8](used * stride, room * stride)
+    # If record zero advances the scan, flag only later deadlines.
+    # This avoids replaying every block in the first window on the CPU.
+    # Nothing is committed until the complete index is verified.
+    var first: Int64 = -1
+    var threshold = reader.next_scan
+    if interval > 0 and threshold != Int64.max:
+        var bytes = file.view(base).unsafe_ptr()
+        var ts = Int64(word(bytes, 0, False)) * 1_000_000 + Int64(
+            word(bytes, 4, False)
+        )
+        if ts >= threshold and ts <= Int64.max - interval:
+            first = ts
+            threshold = ts + interval
     var raw = file.enqueue(base, n)
     start = stages.wait["index_setup"](ctx, start)
     try:
@@ -260,7 +304,7 @@ def try_window(
                 UInt32(span // segments),
                 UInt32(span % segments),
                 UInt32(segments),
-                reader.next_scan,
+                threshold,
                 grid_dim=blocks,
                 block_dim=THREADS,
             )
@@ -309,6 +353,9 @@ def try_window(
     # Replay flagged stripes in capture order. Timestamps can go backwards
     # and failed packet decodes still participate in expiration.
     var p = file.view(base).unsafe_ptr()
+    if first >= 0:
+        ticks.append(Tick(used, first))
+        reader.next_scan = threshold
     if host[4 * blocks + 1]:
         var end = 0
         var prefix = 0
