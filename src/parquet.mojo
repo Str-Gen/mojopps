@@ -195,6 +195,7 @@ struct Output(Movable):
     var groups: Int
     var workers: Int
     var count: Int
+    var _failed: Bool
 
     def __init__(
         out self,
@@ -214,6 +215,7 @@ struct Output(Movable):
         self.groups = 0
         self.workers = workers
         self.count = 0
+        self._failed = False
         if len(layout):
             var fields = names.split(",")
             if len(fields) != len(layout):
@@ -314,6 +316,15 @@ struct Output(Movable):
         self.count = 0
 
     def write(mut self, buf: RowBuffer) raises:
+        # If a page write or layout check fails after a partial column,
+        # neither retry the group nor append a footer over incomplete data.
+        if self._failed:
+            raise Error("Output already failed")
+        self._failed = True
+        self._write(buf)
+        self._failed = False
+
+    def _write(mut self, buf: RowBuffer) raises:
         if not len(self.columns):
             if len(buf.data):
                 self.file.write_all(Span(buf.data))
@@ -392,7 +403,7 @@ struct Output(Movable):
         return writer^.finish()
 
     def close(deinit self) raises:
-        if len(self.columns):
+        if len(self.columns) and not self._failed:
             self.flush_group()
             var metadata = self.footer()
             append_word(metadata, UInt32(len(metadata)))

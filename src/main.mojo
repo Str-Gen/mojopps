@@ -616,7 +616,12 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
                 stream[M, D](opt, decoder, file, output, part)
             report.add(part)
     except e:
-        output^.close()
+        # A partial capture can still have a valid Parquet prefix. Try
+        # to finish it, but keep the input or transfer error as the cause.
+        try:
+            output^.close()
+        except closing:
+            print("warning: output close failed:", closing, file=stderr)
         raise e^
     var closing = report.device.stages.now()
     output^.close()

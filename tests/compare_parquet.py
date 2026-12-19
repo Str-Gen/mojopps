@@ -114,6 +114,19 @@ def check(args, folder):
     fixture.write_bytes(skew())
     case(fixture, "rustiflow")
     assert pq.ParquetFile(actual).num_row_groups >= 2
+    # A bad next capture still closes the completed rows of the first,
+    # including the final partial group. Check the surviving footer and
+    # every value through three independent readers.
+    bad = folder / "malformed.pcap"
+    bad.write_bytes(bytes(60))
+    for backend in args.backends:
+        failure = run([
+            *program(args, backend, "rustiflow"), "-f", "rustiflow",
+            "--output", "parquet", "--export-path", actual, "pcap", fixture, bad,
+        ], False)
+        assert "Unknown capture magic" in failure.stderr, failure.stderr
+        verify(pq.read_table(ref), cross_read(actual), ("valid prefix", backend))
+        count += 1
     if args.row_groups:
         # A full numeric tile, a complete row group and a partial tail.
         # Close each key immediately to keep the UNSW watermark ordered.

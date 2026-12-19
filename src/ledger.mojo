@@ -245,7 +245,7 @@ struct Ledger[M: Metrics](Movable):
             write_results[Self.M](
                 ctx,
                 self.results,
-                host.data,
+                host,
                 self.emitted,
                 opt.workers,
                 opt.projection,

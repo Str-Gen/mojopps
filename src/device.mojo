@@ -40,7 +40,7 @@ def write_results[
 ](
     ctx: DeviceContext[],
     src: DeviceBuffer[DType.uint8],
-    mut host: List[Result[M]],
+    mut host: Staging[Result[M]],
     n: Int,
     workers: Int,
     projection: Projection,
@@ -48,6 +48,10 @@ def write_results[
     mut stages: Stages,
 ) raises:
     comptime stride = size_of[Result[M]]()
+    if n < 0 or n > len(src) // stride or not (1 <= workers <= 256):
+        raise Error("Invalid result transfer dimensions")
+    if not n:
+        return
     var width = min(n, workers * 512)
     var chunks = List[RowBuffer](
         length=workers,
@@ -57,9 +61,11 @@ def write_results[
     # SAFETY: results are plain numeric records. Retain two disjoint
     # halves and fence each copy before the host observes its bytes.
     var size = min(n, 2 * width)
-    debug_assert(size <= host.capacity())
-    host.resize(unsafe_uninit_length=size)
-    var storage = host.unsafe_ptr()
+    host.check_copy(ctx, size)
+    if not (src.context_unknown() == ctx.copy().into_unknown_target()):
+        raise Error("Result buffer belongs to a different stream")
+    host.data.resize(unsafe_uninit_length=size)
+    var storage = host.data.unsafe_ptr()
 
     def fetch(base: Int, slot: Int) raises {imm}:
         var count = min(n - base, width)
@@ -72,36 +78,48 @@ def write_results[
 
     var slot = 0
     var pending = stages.now()
-    fetch(0, slot)
-    for base in range(0, n, width):
-        var count = min(n - base, width)
-        ctx.synchronize()
-        var start = stages.lap["copy_results"](pending)
-        var rows = storage.unsafe_offset(slot)
-        if not stages.enabled and base + width < n:
-            slot = width - slot
-            fetch(base + width, slot)
+    try:
+        fetch(0, slot)
+        for base in range(0, n, width):
+            var count = min(n - base, width)
+            ctx.synchronize()
+            var start = stages.lap["copy_results"](pending)
+            var rows = storage.unsafe_offset(slot)
+            if not stages.enabled and base + width < n:
+                slot = width - slot
+                fetch(base + width, slot)
 
-        # SAFETY: every worker owns its buffer and a distinct slice of
-        # the completed half until parallelize joins them.
-        def format_part(w: Int) {imm}:
-            # Keep the byte counters thread-local as they change per field.
-            var buf = RowBuffer()
-            swap(buf, ptr.unsafe_offset(w)[])
-            buf.clear()
-            for i in range(w * count // workers, (w + 1) * count // workers):
-                ref r = rows.unsafe_offset(i)[]
-                projection.emit(buf, r.flow, Int(r.cause))
-            ptr.unsafe_offset(w)[] = buf^
+            # SAFETY: every worker owns its buffer and a distinct slice of
+            # the completed half until parallelize joins them.
+            def format_part(w: Int) {imm}:
+                # Keep the byte counters thread-local as they change per field.
+                var buf = RowBuffer()
+                swap(buf, ptr.unsafe_offset(w)[])
+                buf.clear()
+                for i in range(
+                    w * count // workers, (w + 1) * count // workers
+                ):
+                    ref r = rows.unsafe_offset(i)[]
+                    projection.emit(buf, r.flow, Int(r.cause))
+                ptr.unsafe_offset(w)[] = buf^
 
-        parallelize(format_part, workers, workers)
-        start = stages.lap["format"](start)
-        for w in range(workers):
-            file.write(ptr.unsafe_offset(w)[])
-        pending = stages.lap["write"](start)
-        if stages.enabled and base + width < n:
-            slot = width - slot
-            fetch(base + width, slot)
+            parallelize(format_part, workers, workers)
+            start = stages.lap["format"](start)
+            for w in range(workers):
+                file.write(ptr.unsafe_offset(w)[])
+            pending = stages.lap["write"](start)
+            if stages.enabled and base + width < n:
+                slot = width - slot
+                fetch(base + width, slot)
+    except e:
+        # An output failure can interrupt the previous half while a
+        # transfer into the next half is pending. Join before returning
+        # ownership to a caller that can reuse either half immediately.
+        try:
+            ctx.synchronize()
+        except:
+            pass
+        raise e^
 
 
 comptime BLOCK = 4 * WARP_SIZE
@@ -521,7 +539,7 @@ struct Waves[M: Metrics](Movable):
             write_results[Self.M](
                 ctx,
                 self.results,
-                self.buffer.data,
+                self.buffer,
                 Int(written),
                 plan.workers,
                 plan.projection,

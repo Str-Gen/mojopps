@@ -39,12 +39,12 @@ depends-on = ["build", "reference"]
 
 [tasks.test-io]
 description = "Check file boundaries and truncation on CPU"
-cmd = "python tests/compare_io.py"
+cmd = "python tests/compare_io.py && python tests/compare_output.py"
 depends-on = ["build"]
 
 [tasks.test-io-gpu]
 description = "Check CPU and GPU windows, framing, memory limits and spills"
-cmd = "python tests/compare_io.py --backends cpu gpu"
+cmd = "python tests/compare_io.py --backends cpu gpu && python tests/compare_output.py --backends cpu gpu"
 depends-on = ["build"]
 
 [tasks.test-parquet]
@@ -100,6 +100,11 @@ description = "Compare scalar and cooperative final copies, bounds and clock han
 cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_close.mojo"
 depends-on = ["deps"]
 
+[tasks.test-publication]
+description = "Verify result copy ownership and immediate reuse after an output failure"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_publication.mojo"
+depends-on = ["deps"]
+
 [tasks.test-framing]
 cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_framing.mojo"
 
@@ -118,7 +123,7 @@ depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", 
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
-depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-group", "test-close", "test-long"]
+depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-group", "test-close", "test-publication", "test-long"]
 
 [dependencies]
 max = ">=26.8.0,<26.9"

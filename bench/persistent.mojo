@@ -55,7 +55,7 @@ def publish(
         write_results[Detailed](
             gpu.ctx,
             owner.results,
-            host.data,
+            host,
             n,
             workers,
             projection,

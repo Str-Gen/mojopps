@@ -39,11 +39,15 @@ struct Staging[T: Copyable & Deinitable](Movable):
     """
 
     var data: List[Self.T]
+    var _limit: Int
     var _pages: Optional[DeviceBuffer[DType.uint8]]
     var _ctx: DeviceContext[]
 
     def __init__(out self, ctx: DeviceContext[], n: Int) raises:
+        if n < 0 or n > Int.max // max(1, size_of[Self.T]()):
+            raise Error("Invalid staging capacity")
         self._ctx = ctx.copy()
+        self._limit = n
         self.data = List[Self.T](capacity=n)
         self._pages = None
         var size = n * size_of[Self.T]()
@@ -56,6 +60,13 @@ struct Staging[T: Copyable & Deinitable](Movable):
                 )
             except:
                 pass
+
+    def check_copy(self, ctx: DeviceContext[], count: Int) raises:
+        # The allocator can supply more than the registered byte count.
+        if not (0 <= count <= self._limit) or count > self.data.capacity():
+            raise Error("Transfer exceeds staging capacity")
+        if not (ctx == self._ctx):
+            raise Error("Transfer uses a different staging stream")
 
     def __deinit__(deinit self):
         # MAX queues host unregistration on drop. Drain both that event

@@ -90,7 +90,11 @@ parallel, and uses the pinned [Pyroquet](deps/pyroquet) flat writer and
   headers. It does not reassemble IP datagrams.
 - The reader warns on a truncated final record and finishes the valid
   prefix. A corrupt record raises an error. An output file can contain a
-  valid prefix after an error, so check the exit status.
+  valid prefix after an error, so check the exit status. With a healthy
+  sink the writer finishes the Parquet footer for completed rows. A failed
+  page write stops the writer immediately and can leave an unreadable file.
+  If a capture error and an output close error both occur, the capture
+  error remains primary and the close failure is reported as a warning.
 - Expiration uses the capture clock. Defaults are 3,600 seconds active,
   120 seconds idle and 60 seconds between expiration scans. RustiFlow's
   timeout comparison is strict in whole seconds. Override with
