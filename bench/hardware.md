@@ -104,6 +104,44 @@ A paired run processes two copies of the input. Its throughput uses the
 combined packet count divided by wall time until both processes exit.
 Single-capture scaling uses `bench/run.py` and keeps total input fixed.
 
+To keep both devices visible and compare the same capture under different
+ownership policies, build the native worker. It opens the requested MAX
+device and checks its ordinal. The example uses the 100M interleaved
+headers in the [window study](results/windows.md).
+
+```sh
+pixi run --locked mojo build -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
+  -I packages/flywheel/src bench/ordinal.mojo -o build/ordinal
+python bench/independent.py build/headers.pcap --worker build/ordinal \
+  --threads 32 --window-mib 24 --io pread --gpu-memory-mib 120000 \
+  --gpu-stream-keys 1000000 --routed-keys 600000 --gpu-tile-mib 3072 \
+  --length-source wire --exchange peer --runs 7 --json build/owners.json
+```
+
+In this example each independent worker has 32 threads. The other
+configurations use a total of 64. Every case measures the full output
+path to the null device. Compare sorted CSV against a reference in a
+separate run before measuring. A repeated path represents independent
+files with identical bytes. Flows close at each file boundary.
+
+| Compare | Work held fixed |
+|---|---|
+| `one` and `routed` | One file, 64 workers, one process |
+| `sequential` and `pair` | Two files, 64 workers, one or two processes |
+| `sequential` and `routed_twice` | Two files in one process, one or two owners |
+| `single` and `pair` | One file and 32 workers **per device** |
+
+Use packets from **all** processes divided by elapsed time. Two-device
+efficiency is the resulting rate divided by twice the matching single-device
+rate. The JSON preserves commands, executable hash, warmups, all rotated
+samples and each child's peak RSS and CPU time. Child peaks can occur at
+different times. The wall clock includes both launches and exits. With
+the native worker, `span_s` runs from the first file-processing call to
+the last return on a common monotonic clock. It includes offsets between
+workers and printing counters. `overlap_s` measures intersecting call
+intervals. Concurrent calls alone do not prove simultaneous kernel activity.
+Use the [telemetry probe](telemetry.py) for that check.
+
 ### Checking the copy API
 
 MAX 26.8 with driver 580.178.04 allowed device buffer copies between
