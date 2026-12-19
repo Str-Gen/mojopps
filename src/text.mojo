@@ -1,6 +1,7 @@
 """RustiFlow's address, time and category spellings, in UTC."""
 
 from packet import Address
+from decimal_bytes import pair, large_integer
 
 comptime CAUSES = [
     StaticString("None"),
@@ -19,14 +20,13 @@ def port_group(port: UInt16) -> StaticString:
 
 
 def flags(value: UInt8) -> String:
-    var s = String()
+    var bytes = Array[UInt8, 6](fill=46)
     comptime letters = "UAPRSF"
     comptime for i in range(6):
         if value & UInt8(1 << (5 - i)):
-            s.write(letters[byte=i])
-        else:
-            s.write(".")
-    return s^
+            bytes[i] = letters.as_bytes()[i]
+    # SAFETY: all six bytes are ASCII dots or letters.
+    return String(unsafe_from_utf8=Span(bytes))
 
 
 def scope(a: Address, v: Int) -> StaticString:
@@ -76,16 +76,39 @@ def locality(a: StaticString, b: StaticString) -> StaticString:
     return "public" if a == "global" and b == "global" else "other"
 
 
+def _dotted(ip: UInt32, mapped: Bool) -> String:
+    """Four decimal octets with an optional IPv4-mapped prefix."""
+    # SAFETY: seven prefix bytes, twelve digits and three dots at most.
+    # This span contains only ASCII and the returned string owns a copy.
+    var bytes = Array[UInt8, 22](fill=0)
+    var pos = 0
+    if mapped:
+        comptime for i in range(7):
+            bytes[i] = "::ffff:".as_bytes()[i]
+        pos = 7
+    comptime for i in range(4):
+        comptime if i > 0:
+            bytes[pos] = 46
+            pos += 1
+        var octet = UInt8(ip >> UInt32(24 - 8 * i))
+        if octet < 10:
+            bytes[pos] = octet + 48
+            pos += 1
+        else:
+            if octet >= 100:
+                bytes[pos] = octet // 100 + 48
+                pos += 1
+            var packed = pair(octet % 100)
+            bytes[pos] = UInt8(packed)
+            bytes[pos + 1] = UInt8(packed >> 8)
+            pos += 2
+    return String(unsafe_from_utf8=Span(bytes)[:pos])
+
+
 def address(ip: Address, version: Int) -> String:
-    var result = String()
     if version == 4 or (ip[0] == 0 and ip[1] == 0 and ip[2] == 65535):
-        if version != 4:
-            result.write("::ffff:")
-        var x = ip[3]
-        result.write(
-            x >> 24, ".", (x >> 16) & 255, ".", (x >> 8) & 255, ".", x & 255
-        )
-        return result^
+        return _dotted(ip[3], version != 4)
+    var result = String()
     var best = -1
     var length = 1
     var run = 0
@@ -109,18 +132,8 @@ def address(ip: Address, version: Int) -> String:
     return result^
 
 
-def digits(mut s: String, n: Int, width: Int):
-    var limit = 10
-    for _ in range(1, width):
-        if n < limit:
-            s.write("0")
-        limit *= 10
-    s.write(n)
-
-
-def timestamp(ts: Int64) -> String:
+def _calendar(sec: Int) -> Tuple[Int, Int, Int]:
     # March-based Gregorian eras, each containing exactly 146097 days.
-    var sec = Int(ts) // 1_000_000
     var z = sec // 86400 + 719468
     var era = z // 146097
     var day = z % 146097
@@ -130,28 +143,55 @@ def timestamp(ts: Int64) -> String:
     var d = doy - (153 * m + 2) // 5 + 1
     m += 3 if m < 10 else -9
     year += era * 400 + Int(m <= 2)
-    var s = String(capacity_bytes=36)
-    if year < 0:
-        s.write("-")
-    elif year >= 10000:
-        s.write("+")
-    digits(s, abs(year), 4)
-    s.write("-")
-    digits(s, m, 2)
-    s.write("-")
-    digits(s, d, 2)
-    s.write(" ")
-    digits(s, sec // 3600 % 24, 2)
-    s.write(":")
-    digits(s, sec // 60 % 60, 2)
-    s.write(":")
-    digits(s, sec % 60, 2)
+    return year, m, d
+
+
+def append_timestamp(mut data: List[UInt8], ts: Int64):
+    """Emit UTC at whole-second, millisecond or microsecond precision."""
+    var sec = Int(ts) // 1_000_000
+    var (year, month, day) = _calendar(sec)
+    # The year uses at least four digits. Emit a sign and any extra
+    # digits first so the fixed-width suffix can handle expanded dates.
+    if year < 0 or year > 9999:
+        data.append(UInt8(45) if year < 0 else UInt8(43))
+        year = abs(year)
+        if year >= 10000:
+            large_integer(data, UInt64(year // 10000))
+            year %= 10000
     var frac = Int(ts) % 1_000_000
-    if frac:
-        s.write(".")
-        if frac % 1000:
-            digits(s, frac, 6)
+    var suffix = 0 if not frac else (7 if frac % 1000 else 4)
+    var base = len(data)
+    data.resize(unsafe_uninit_length=base + 23 + suffix)
+    var dst = data.unsafe_ptr().unsafe_offset(base)
+
+    @inline(.always)
+    def two(offset: Int, value: Int) {imm}:
+        dst.unsafe_offset(offset).unsafe_bitcast[UInt16]().unsafe_store[
+            alignment=1
+        ](pair(UInt8(value)))
+
+    # SAFETY: the date and time occupy 19 bytes. The fraction adds
+    # either zero, four or seven bytes before the fixed four-byte zone.
+    two(0, year // 100)
+    two(2, year % 100)
+    dst.unsafe_offset(4)[] = 45
+    two(5, month)
+    dst.unsafe_offset(7)[] = 45
+    two(8, day)
+    dst.unsafe_offset(10)[] = 32
+    two(11, sec // 3600 % 24)
+    dst.unsafe_offset(13)[] = 58
+    two(14, sec // 60 % 60)
+    dst.unsafe_offset(16)[] = 58
+    two(17, sec % 60)
+    if suffix:
+        dst.unsafe_offset(19)[] = 46
+        two(20, frac // 10000)
+        if suffix == 4:
+            dst.unsafe_offset(22)[] = UInt8(frac // 1000 % 10) + 48
         else:
-            digits(s, frac // 1000, 3)
-    s.write(" UTC")
-    return s^
+            two(22, frac // 100 % 100)
+            two(24, frac % 100)
+    dst.unsafe_offset(19 + suffix).unsafe_store[width=4, alignment=1](
+        SIMD[DType.uint8, 4](32, 85, 84, 67)
+    )

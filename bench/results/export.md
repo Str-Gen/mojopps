@@ -148,3 +148,56 @@ H200 runs do not establish a wall-time gain. The strongest evidence for
 keeping the writer is the million-key consumer test and lower publication
 times. For the large input the new code reaches 81.4% strong scaling on
 wall time and 90.4% using the pipeline timer.
+
+## Publishing an unchanged device table
+
+The optional final argument to [the resident probe](../persistent.mojo)
+selects `csv`, `clean-csv`, `parquet` or `clean-parquet`. It reduces the
+capture once, requires one row per key and republishes the same device
+results. Each trial opens a new null sink, allocates host scratch, copies
+the rows, formats them, writes them and closes the sink. Staging cleanup
+is timed. Trial zero warms the writer and the last trial fences the phases
+for diagnosis. Exclude both from throughput. The ordinary invocation still
+measures grouping and reduction.
+
+```sh
+pixi run --locked mojo build -I src -I deps/pyroquet/src \
+  -I deps/mojo-snappy/src -I packages/flywheel/src bench/persistent.mojo \
+  -o build/persistent
+build/persistent build/headers.pcap 100000000 1000000 100000000 64 9 wire csv
+```
+
+The [100M mixed header fixture](windows.md) produced one million full
+RustiFlow rows on one H200. Times below are medians ± sample SD across
+nine publications per process. Program order was shuffled. Each process
+used 64 workers on the same host. Individual rows of this table are
+separate experiments, so their differences do not add.
+
+| Change from the pair-digit writer | Full CSV ms | Clean CSV ms |
+|---|---:|---:|
+| Control | 136.33 ± 17.86 | 105.60 ± 10.37 |
+| Write UTC directly | 132.89 ± 17.02 | |
+| Dotted addresses and flag letters | 134.30 ± 25.07 | |
+| Empty statistics and eight short flag counters | 123.34 ± 16.66 | |
+| All three changes | 101.74 ± 10.16 | 100.37 ± 22.97 |
+| Eight digits per division alone | 141.07 ± 19.76 | |
+| All changes including eight digits | 105.15 ± 9.56 | 90.50 ± 9.91 |
+
+The combined three changes gave 9.83 million full rows/s. None of the
+small individual differences establishes a repeatable gain on its own.
+The longer division path added code and gave no clear advantage for
+full rows. The writer keeps pairs of digits. In a separate scheduling
+sweep with the eight-digit prototype, reducing each worker's batch
+from 512 to 32 rows raised the median from 105.56 to 352.11 ms.
+Doubling to 1024 gave 108.35 ms. Subdividing 512 rows into two, four
+or eight tasks took 116.14, 111.08 and 114.22 ms. The batch stays at 512.
+
+All six candidate builds matched the full sorted CPU CSV on a separate
+10M-record input. The experiment used the earlier general formatter for
+years outside 0000..9999. The final implementation emits a signed prefix
+and then the same fixed-width suffix for all years. `pixi run --locked
+test-text` checks expanded years, fractional seconds, IPv4-mapped addresses
+and single- and multi-digit counts. The typed UTC column still receives
+the original signed microseconds. The control published full Parquet
+in 635.73 ± 33.45 ms. A null device measures the cost of producing the
+bytes and submitting writes, excluding durable media.

@@ -246,8 +246,9 @@ Use `pixi run --locked test-close` for output capacity and clock checks.
 [Constant direction offsets](results/directions.md) compares a predecoded
 transaction with full CLI timings. The diagnostic `persistent.mojo`
 measures repeated grouping and aggregation into a fresh table. It
-requires one export per key. Use separate CLI comparisons for CSV,
-typed output and throughput from the capture file.
+requires one export per key. Append `csv`, `clean-csv`, `parquet` or
+`clean-parquet` to [measure publication separately](results/export.md#publishing-an-unchanged-device-table).
+Use separate CLI comparisons for content and throughput from the capture file.
 
 ## Aggregating resident packets
 

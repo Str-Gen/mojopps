@@ -15,7 +15,15 @@ from session import (
     FINISHED,
     RESET,
 )
-from text import CAUSES, address, timestamp, port_group, scope, locality, flags
+from text import (
+    CAUSES,
+    address,
+    append_timestamp,
+    port_group,
+    scope,
+    locality,
+    flags,
+)
 
 
 @fieldwise_init
@@ -37,9 +45,16 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
         comptime if Self.typed:
             self.buf[].fixed(MICROS, ts)
         else:
-            self.add(timestamp(ts))
+            if not self.first:
+                self.buf[].data.append(44)
+            self.first = False
+            append_timestamp(self.buf[].data, ts)
 
     def summary(mut self, s: Stats[1]):
+        comptime if not Self.typed:
+            if not self.first and not s.count:
+                self.buf[].data.extend(",0,0,0,0,0".as_bytes())
+                return
         self.add(s.total, s.mean, s.sd(), s.high, s.low)
 
     def range_stats(mut self, s: Stats[1]):
@@ -54,6 +69,19 @@ struct Row[typed: Bool, o: MutOrigin](ImplicitlyCopyable):
             self.summary(m.dirs[j].series.sizes.lane[i]())
 
     def bits(mut self, f: Flags):
+        comptime if not Self.typed:
+            if not self.first and f.cast[DType.uint64]().reduce_max() < 10:
+                # SAFETY: eight comma-digit pairs in little-endian order,
+                # written to the 16 bytes reserved below. A negative value
+                # or a multi-digit count takes the general path.
+                var bytes = f.cast[DType.uint16]() * 256 + ((48 << 8) | 44)
+                ref data = self.buf[].data
+                var start = len(data)
+                data.resize(unsafe_uninit_length=start + 16)
+                data.unsafe_ptr().unsafe_offset(start).unsafe_bitcast[
+                    UInt16
+                ]().unsafe_store[width=8, alignment=1](bytes)
+                return
         comptime for i in range(8):
             self.add(f[i])
 

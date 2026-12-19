@@ -1,33 +1,105 @@
 """Time complete tiled flow transactions on predecoded device records.
 
 This diagnostic expects an input with one emitted row per distinct key.
-It includes grouping, persistent-state updates, scans and final exports to
-device memory. It deliberately omits host publication and serialization.
+The default measures grouping, state updates, scans and final exports to
+device memory. An optional output mode measures just publication from
+the same device results to a fresh null sink, including serialization.
 Use a full CLI comparison to verify the exported values separately.
 """
 
 from std.sys import argv, size_of
 from std.time import perf_counter
-from backend import GPU, DecodePolicy, GPU_FP64
+from backend import Staging, GPU, DecodePolicy, GPU_FP64
 from capture import MAX_SNAP, Tick
-from device import RecordSet, Runs
+from device import RecordSet, Runs, write_results
+from export import Projection
 from features import Detailed
 from flywheel import FileWindows
 from ingest import Fragment, ReadPlan
 from ledger import Layout, Ledger
 from packet import Packet
 from profile import Stages
-from session import Policy
+from parquet import Output, RowBuffer
+from reduce import Result
+from schema import RUSTIFLOW, header
+from session import Flow, Policy, SHUTDOWN
+
+
+def publish(
+    gpu: GPU,
+    owner: Ledger[Detailed],
+    workers: Int,
+    repeats: Int,
+    mode: StaticString,
+) raises:
+    """Reuse immutable GPU results. Every publication has a fresh sink and host scratch.
+    """
+    var clean = mode == "clean-csv" or mode == "clean-parquet"
+    var binary = mode == "parquet" or mode == "clean-parquet"
+    var projection = Projection(RUSTIFLOW, clean, False, binary)
+    var layout = RowBuffer(describe=True)
+    if binary:
+        var dummy = Flow[Detailed](
+            Packet(), Policy(3601_000_000, 121_000_000, 0)
+        )
+        projection.emit(layout, dummy, SHUTDOWN)
+    var names = header(RUSTIFLOW, clean)
+    var n = owner.emitted
+    for trial in range(2 + repeats):
+        var profile = trial == repeats + 1
+        var stages = Stages(profile)
+        gpu.ctx.synchronize()
+        var start = perf_counter()
+        var sink = Output("/dev/null", names, layout.data, True, workers)
+        var host = Staging[Result[Detailed]](gpu.ctx, min(workers * 1024, n))
+        write_results[Detailed](
+            gpu.ctx,
+            owner.results,
+            host.data,
+            n,
+            workers,
+            projection,
+            sink,
+            stages,
+        )
+        _ = host^
+        if binary and sink.total + sink.count != n:
+            raise Error("Incomplete typed output")
+        var closing = stages.now()
+        sink^.close()
+        _ = stages.lap["close"](closing)
+        var elapsed = perf_counter() - start
+        print(
+            "publication",
+            trial,
+            "profile",
+            Int(profile),
+            "rows",
+            n,
+            "seconds",
+            elapsed,
+            "rows_s",
+            Float64(n) / elapsed,
+        )
+        stages.show()
 
 
 def main() raises:
     comptime assert GPU_FP64
     var args = argv()
-    if len(args) != 8:
+    if len(args) != 8 and len(args) != 9:
         raise Error(
             "Usage: persistent CAPTURE RECORDS KEYS TILE_RECORDS WORKERS"
-            " REPEATS captured|wire"
+            " REPEATS captured|wire [csv|clean-csv|parquet|clean-parquet]"
         )
+    var publish_only = len(args) == 9
+    if publish_only and not (
+        args[8] == "csv"
+        or args[8] == "clean-csv"
+        or args[8] == "parquet"
+        or args[8] == "clean-parquet"
+    ):
+        raise Error("Unknown publication mode")
     var n = Int(args[2])
     var keys = Int(args[3])
     var tile = Int(args[4])
@@ -95,7 +167,7 @@ def main() raises:
         shape.fixed,
     )
     var policy = Policy(3601_000_000, 121_000_000, 0)
-    for trial in range(1 + repeats):
+    for trial in range(1 if publish_only else 1 + repeats):
         var stages = Stages(True)
         var initialized = perf_counter()
         var owner = Ledger[Detailed](ctx, shape)
@@ -134,6 +206,9 @@ def main() raises:
                 "This benchmark requires all records and one emitted row per"
                 " distinct key"
             )
+        if publish_only:
+            publish(gpu, owner, workers, repeats, args[8])
+            return
         print(
             "trial",
             trial,

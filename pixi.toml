@@ -62,6 +62,11 @@ description = "Compare CSV numbers byte for byte with standard formatting"
 cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_decimal.mojo"
 depends-on = ["deps"]
 
+[tasks.test-text]
+description = "Check exact UTC, address and flag bytes and CSV fast paths"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_text.mojo"
+depends-on = ["deps"]
+
 [tasks.test-long]
 description = "Check GPU handoff for oversized per-key runs, including tag exhaustion"
 cmd = "python tests/compare_long.py --limits"
@@ -109,7 +114,7 @@ cmd = "python -m unittest discover -s tests -p 'test_*.py'"
 
 [tasks.check]
 description = "Run all CPU checks"
-depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", "test-decimal", "test-history", "test-handoff", "test-channels"]
+depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", "test-decimal", "test-text", "test-history", "test-handoff", "test-channels"]
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
