@@ -1,5 +1,13 @@
 # Continue the Mojo datacenter expedition within the existing lease
 
+> **Closed on 19 December 2026.** The original cluster 201 job ended early.
+> GPULab recorded `FAILED` at 12:23:34 UTC. The instructions below describe
+> the earlier pause. Do not replay the connection, submission or keepalive
+> commands. A new reservation requires fresh authorization.
+> See the [matched measurements](bench/results/expedition.md) and the
+> private continuation report at `~/exp-h200/continue19/REPORT.md` for the
+> recovered evidence, verification results and remaining gaps.
+
 Use this file as the continuation prompt. Work as the engineer responsible for the
 whole experiment. The goal is to find how much useful offline network analysis
 portable native Mojo can deliver on two H200s, while keeping consumer hardware

@@ -13,6 +13,12 @@ probes, peer validation and independent capture scaling.
 [Independent requests](results/requests.md) measures four fresh processes,
 a combined CLI export and four separate exports with a shared GPU backend.
 
+For large captures, the [four-billion-packet comparison](results/expedition.md)
+reports complete process and pipeline times for one and two H200s. The
+[ownership measurements](results/ownership.md) compare independent files
+with a shared capture. See [network scale](results/network-scale.md) for
+captured bytes, original lengths, file sync and limits on extrapolation.
+
 ## Diagnosing the resident pipeline
 
 Run the benchmark twice with identical inputs. Use the ordinary run for
