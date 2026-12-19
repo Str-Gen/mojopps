@@ -1,6 +1,6 @@
 # How much traffic did we process?
 
-At the 19 December 2026 checkpoint, a pair of H200s read a 294.84 GB
+In the first 19 December 2026 measurement, a pair of H200s read a 294.84 GB
 header capture from memory, decoded all 4,294,967,313 records and
 formatted 2,097,152 RustiFlow rows in **8.2911 ± 0.1520 seconds**. The
 process wrote CSV to the null device. This is **518.02 Mpps**, or 35.56
@@ -13,9 +13,48 @@ NIC, durable output, or shared filesystem on this path. A frame's
 original length can recover certain statistics. It cannot reveal
 discarded application bytes, encapsulations or missing header options.
 
+## One large file with the combined prototype
+
+For a fixed 4,294,967,313-packet input with 2,097,152 keys, the fastest
+CSV plan handled **570.88 Mpps on two H200s**. Read the
+[matched controls, stage times and hardware counters](expedition.md)
+for this later experiment. It combines single-card overlap with a
+two-card routing prototype. The control reported 524.54 Mpps in the
+same rotation. The following three output sweeps each used one warmup
+and seven measured processes per plan. Times are median ± sample SD.
+CSV and Parquet include encoding to the null device. None computes
+features for the same completed rows with output disabled.
+
+All rates below use complete wall time except the pipeline column.
+Cap counts bytes present in the capture excluding record headers.
+Wire counts original frame lengths, with no Ethernet overhead added.
+
+| Output | Plan | Wall s | Pipeline s | Wall Mpps | Pipeline Mpps | pcap GB/s | Cap Gbps | Wire Gbps | Rows/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CSV | Overlap × 1 | 10.6916 ± 0.0900 | 9.7092 ± 0.0778 | 401.71 | 442.36 | 27.58 | 169.20 | 2708.83 | 196,149 |
+| CSV | Peer × 2 | 7.5235 ± 0.2694 | 6.0717 ± 0.1708 | 570.88 | 707.37 | 39.19 | 240.45 | 3849.53 | 278,748 |
+| CSV | Staged × 2 | 8.9960 ± 0.2288 | 7.6182 ± 0.2124 | 477.43 | 563.78 | 32.78 | 201.09 | 3219.41 | 233,121 |
+| None | Overlap × 1 | 10.2295 ± 0.1479 | 9.2948 ± 0.0662 | 419.86 | 462.08 | 28.82 | 176.84 | 2831.20 | — |
+| None | Peer × 2 | 7.0069 ± 0.1041 | 5.6225 ± 0.1854 | 612.96 | 763.89 | 42.08 | 258.17 | 4133.33 | — |
+| None | Staged × 2 | 8.1620 ± 0.2137 | 6.9262 ± 0.1393 | 526.21 | 620.10 | 36.12 | 221.64 | 3548.36 | — |
+| Parquet | Overlap × 1 | 10.9974 ± 0.1023 | 10.0719 ± 0.0699 | 390.54 | 426.43 | 26.81 | 164.49 | 2633.51 | 190,695 |
+| Parquet | Peer × 2 | 7.8489 ± 0.2420 | 6.4645 ± 0.2382 | 547.20 | 664.39 | 37.56 | 230.48 | 3689.91 | 267,190 |
+| Parquet | Staged × 2 | 9.2768 ± 0.1503 | 7.9585 ± 0.1116 | 462.98 | 539.67 | 31.78 | 195.00 | 3121.96 | 226,065 |
+
+The peer pair achieved 73.00%, 71.06% and 70.06% wall efficiency
+for no output, CSV and Parquet respectively. The corresponding
+pipeline figures were 82.66%, 79.95% and 77.90%. The full CSV result
+represents 4.13 million average fixed lines or 1.06 million busy-hour
+households under the [assumptions below](#from-bytes-to-households).
+It takes 39.19 GB/s of these header records and an output consumer
+able to accept 278,748 rows/s to sustain that measured process rate.
+For example, a 250,000-row/s sink would bound this workload at
+512 Mpps. A 25 GB/s source would lower that bound to 364.17 Mpps.
+These estimates assume the pipeline overlaps all of its external I/O.
+
 ## Different workloads have different ceilings
 
-All CLI figures below use seven rotated fresh processes after warmup.
+The earlier CLI figures below use seven rotated fresh processes after warmup.
 See [restart experiments](restarts.md) for standard deviations, exact
 capture parameters, digests and control revisions. All records decoded,
 every packet reduced on a GPU and no packets spilled on these inputs.
@@ -67,7 +106,7 @@ hypothetical full capture.
 
 ## Hardware evidence
 
-Separate single observations on the large fixture used `bench/telemetry.py`
+Separate observations on the earlier build used `bench/telemetry.py`
 at 50 ms intervals. NVML reports device-wide memory including about
 0.60 GiB at idle. A sampled peak may miss a short allocation. Weighted
 GPM intervals covered 98.5%, 97.7% and 99.9% of process time. The
@@ -116,7 +155,7 @@ the synthetic key distribution establishes a residential traffic mix.
   separates fiber and DOCSIS medians. Those values cannot replace the
   residential mean or be summed to infer a combined peak.
 * At [OpenVault Q3 2026's 695.6 GB/month](https://openvault.com/wp-content/uploads/2026/11/3Q26_OVBI_Report-Final.pdf#page=4)
-  the largest header run corresponds to about 1.65 million monthly
+  the earlier 518.02 Mpps run corresponds to about 1.65 million monthly
   subscribers. At a hypothetical 5 Mbps busy hour it represents 699,000.
 
 Holding 518.02 Mpps fixed, means of 64, 256, 838.49 and 1,500 bytes
