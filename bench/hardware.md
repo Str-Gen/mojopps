@@ -122,6 +122,7 @@ python bench/independent.py build/headers.pcap --worker build/ordinal \
   --threads 32 --window-mib 24 --io pread --gpu-memory-mib 120000 \
   --gpu-stream-keys 1000000 --routed-keys 600000 --gpu-tile-mib 3072 \
   --length-source wire --exchange peer --runs 7 --json build/owners.json
+python bench/report.py --independent build/owners.json
 ```
 
 In this example each independent worker has 32 threads. The other
@@ -147,6 +148,10 @@ the last return on a common monotonic clock. It includes offsets between
 workers and printing counters. `overlap_s` measures intersecting call
 intervals. Concurrent calls alone do not prove simultaneous kernel activity.
 Use the [telemetry probe](telemetry.py) for that check.
+
+The report rechecks the commands, warmups, trial counts, device counters
+and timestamps before computing ratios. See [the ownership runs](results/ownership.md)
+for the crossover between 100M headers and the larger capture.
 
 ### Checking the copy API
 

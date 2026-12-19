@@ -3,10 +3,11 @@
 import sys
 import unittest
 from argparse import Namespace
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from bench.independent import configurations, launch, measure, per_input, validate
+from bench.independent import configurations, launch, measure, per_input, summarize_workers, validate
 
 
 class Independent(unittest.TestCase):
@@ -75,3 +76,42 @@ class Independent(unittest.TestCase):
         self.assertEqual([r["ordinal"] for r in result["samples"]], [0, 1])
         self.assertGreaterEqual(result["wall"], result["span_s"])
         self.assertLessEqual(result["overlap_s"], result["span_s"])
+
+    def test_summary_rechecks_samples_and_denominators(self):
+        self.args.routed_keys = None
+        self.args.runs = 2
+        report = dict(options=vars(self.args), commands={}, warmup={}, runs={})
+        for name, specs in configurations(self.args).items():
+            children = []
+            report["commands"][name] = [launch(self.args, spec)[0] for spec in specs]
+            for spec in specs:
+                pos = spec[0]
+                times = f"ordinal {pos} begin_ns {10 + pos} end_ns {20 + pos}"
+                children.append(validate(self.args, spec, self.log + times))
+            second = len(specs) == 2
+            row = dict(samples=children, wall=2 if second else 1,
+                       span_s=11e-9 if second else 10e-9, overlap_s=9e-9 if second else 0)
+            report["warmup"][name] = dict(row, wall=121)
+            report["runs"][name] = [deepcopy(row) for _ in range(self.args.runs)]
+        result = summarize_workers(report)
+        self.assertEqual(result["cases"]["pair"]["packets"], 200)
+        self.assertAlmostEqual(result["efficiency"]["weak"]["span"], 10 / 11)
+        self.assertAlmostEqual(result["efficiency"]["weak"]["wall"], .5)
+
+        for field in ("ordinal", "rows", "gpu1_packets", "host_decoded"):
+            bad = deepcopy(report)
+            bad["runs"]["pair"][1]["samples"][1][field] += 1
+            with self.assertRaises((RuntimeError, ValueError)):
+                summarize_workers(bad)
+        for field in ("overlap_s", "span_s", "wall"):
+            bad = deepcopy(report)
+            bad["warmup"]["pair"][field] = -1
+            with self.assertRaises(ValueError):
+                summarize_workers(bad)
+        bad = deepcopy(report)
+        bad["commands"]["single"][0].append("--profile")
+        with self.assertRaises(ValueError):
+            summarize_workers(bad)
+        report["runs"]["pair"].pop()
+        with self.assertRaises(ValueError):
+            summarize_workers(report)

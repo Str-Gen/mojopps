@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -57,13 +58,24 @@ def launch(args, spec):
 
 
 def validate(args, spec, log):
-    device, gpus, threads, copies = spec
     stats = parse_stats(log)
+    if args.worker:
+        line, = [s for s in log.splitlines() if s.startswith("ordinal ")]
+        fields = line.split()
+        if fields[::2] != ["ordinal", "begin_ns", "end_ns"]:
+            raise RuntimeError("Unexpected worker timing fields")
+        stats.update(dict(zip(fields[::2], map(int, fields[1::2]), strict=True)))
+    check_sample(args, spec, stats)
+    return stats
+
+
+def check_sample(args, spec, stats):
+    device, gpus, threads, copies = spec
     if (stats["backend"] != "gpu" or stats["reducer"] != "gpu" or
             not 0 < stats["gpu_packets"] == stats["packets"] <= stats["records"] or
             stats["workers"] != threads or stats["files"] != copies or
             stats.get("length_source", "captured") != args.length_source):
-        raise RuntimeError(log)
+        raise RuntimeError(f"Different worker or reduction path for {spec} {stats}")
     if args.gpu_stream_keys:
         plan = argparse.Namespace(
             gpus=gpus, gpu_exchange=args.exchange if gpus == 2 else None,
@@ -75,14 +87,17 @@ def validate(args, spec, log):
         if gpus == 1 and (stats["gpu1_packets"] or stats["peer_bytes"] or
                           stats["staged_exchange_bytes"]):
             raise RuntimeError("Unexpected second owner for independent input")
-    if args.worker:
-        line, = [s for s in log.splitlines() if s.startswith("ordinal ")]
-        fields = line.split()
-        span = dict(zip(fields[::2], map(int, fields[1::2]), strict=True))
-        if span["ordinal"] != device or span["end_ns"] <= span["begin_ns"]:
-            raise RuntimeError("Invalid reported device or interval")
-        stats.update(span)
-    return stats
+    if args.worker and (stats["ordinal"] != device or stats["end_ns"] <= stats["begin_ns"]):
+        raise RuntimeError("Invalid reported device or interval")
+
+
+def intervals(samples):
+    start = min(s["begin_ns"] for s in samples)
+    stop = max(s["end_ns"] for s in samples)
+    overlap = 0
+    if len(samples) > 1:
+        overlap = max(0, min(s["end_ns"] for s in samples) - max(s["begin_ns"] for s in samples))
+    return start, stop, overlap
 
 
 def measure(args, jobs):
@@ -118,15 +133,11 @@ def measure(args, jobs):
     if args.worker:
         # The native workers share a monotonic clock. Include any skew in
         # first touch and tail work between the first and last pipeline.
-        first = min(s["begin_ns"] for s in samples)
-        last = max(s["end_ns"] for s in samples)
+        first, last, common = intervals(samples)
         if not start <= first < last <= stop:
             raise RuntimeError("Inconsistent clocks between worker processes")
         result["span_s"] = (last - first) / 1e9
-        result["overlap_s"] = 0
-        if len(jobs) > 1:
-            common = min(s["end_ns"] for s in samples) - max(s["begin_ns"] for s in samples)
-            result["overlap_s"] = max(0, common) / 1e9
+        result["overlap_s"] = common / 1e9
     return result
 
 
@@ -136,6 +147,62 @@ def per_input(sample):
     if copies <= 0 or any(sample[k] % copies for k in fields):
         raise RuntimeError("Unequal work between input copies")
     return tuple(sample[k] // copies for k in fields)
+
+
+def summarize_workers(report):
+    """Recheck the rotated measurements and keep each scaling comparison explicit."""
+    opts = {"worker": None, "routed_keys": None, **report["options"]}
+    args = argparse.Namespace(**opts)
+    # Only the commands are reconstructed. No saved device identifier
+    # or environment is needed to check the visible-device variant.
+    args.visible = ["0", "1"]
+    plans = configurations(args)
+    if args.runs < 2 or any(report[k].keys() != plans.keys()
+                           for k in ("runs", "commands", "warmup")):
+        raise ValueError("Incomplete independent capture report")
+    counts = None
+    cases = {}
+    for name, specs in plans.items():
+        runs = report["runs"][name]
+        if (len(runs) != args.runs or
+                report["commands"][name] != [launch(args, spec)[0] for spec in specs]):
+            raise ValueError(f"Incomplete or inconsistent commands for {name}")
+        for sample in [report["warmup"][name], *runs]:
+            wall = sample["wall"]
+            if not math.isfinite(wall) or wall <= 0:
+                raise ValueError("Invalid elapsed time")
+            for spec, child in zip(specs, sample["samples"], strict=True):
+                check_sample(args, spec, child)
+                counts = counts or per_input(child)
+                if per_input(child) != counts:
+                    raise ValueError("Unequal input work")
+            if args.worker:
+                first, last, common = intervals(sample["samples"])
+                if (sample["span_s"] != (last - first) / 1e9 or
+                        sample["overlap_s"] != common / 1e9 or sample["span_s"] > wall):
+                    raise ValueError("Inconsistent worker clocks")
+        packets = sum(child["packets"] for child in runs[0]["samples"])
+        times = [s["wall"] for s in runs]
+        result = dict(packets=packets, wall_s=median(times), wall_sd_s=stdev(times),
+                      wall_Mpps=packets / median(times) / 1e6)
+        if args.worker:
+            spans = [s["span_s"] for s in runs]
+            result.update(span_s=median(spans), span_sd_s=stdev(spans),
+                          overlap_s=median(s["overlap_s"] for s in runs),
+                          span_Mpps=packets / median(spans) / 1e6)
+        cases[name] = result
+    comparisons = dict(weak=("single", "pair"))
+    if args.routed_keys:
+        comparisons.update(one_file=("one", "routed"),
+                           two_independent=("sequential", "pair"),
+                           two_routed=("sequential", "routed_twice"))
+    efficiency = {}
+    for name, (base, pair) in comparisons.items():
+        efficiency[name] = {
+            rate: cases[pair][rate + "_Mpps"] / (2 * cases[base][rate + "_Mpps"])
+            for rate in (("wall", "span") if args.worker else ("wall",))
+        }
+    return dict(cases=cases, efficiency=efficiency)
 
 
 def main():

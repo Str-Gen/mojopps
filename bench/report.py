@@ -173,10 +173,21 @@ def device_usage(header, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("jsonl", type=Path, help="Complete sweep.py or telemetry.py file")
+    parser.add_argument("jsonl", type=Path, help="Complete sweep, telemetry or independent worker file")
+    parser.add_argument("--independent", action="store_true", help="Check independent.py JSON")
     parser.add_argument("--traffic", type=Path, help="Generator stderr for one input copy")
     parser.add_argument("--reference", help="Name of the one-device variant for strong scaling")
     args = parser.parse_args()
+    if args.independent:
+        if args.traffic or args.reference:
+            parser.error("Use --traffic and --reference with a sweep")
+        if __package__:
+            from .independent import summarize_workers
+        else:
+            from independent import summarize_workers
+        result = summarize_workers(json.loads(args.jsonl.read_text()))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
     with args.jsonl.open() as stream:
         header = json.loads(next(stream))
         records = [json.loads(line) for line in stream]
