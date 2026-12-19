@@ -138,3 +138,43 @@ the legacy accessor. These numbers cannot measure hardware utilization.
 pixi run --locked mojo run -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
     -I packages/flywheel/src bench/resources.mojo
 ```
+
+### Integrated comparison
+
+The repeat used the split algorithm from `80f147b`, a zero-initialized
+counter reserved for the next experiment and the same 32-worker probe.
+The benchmark copy predates the field-count assertions. Its two controls
+were the previous implementation and the same code compiled with
+`MOJOPPS_ORDERED_RUNS`. These are 11 warm measurements in ms on one
+H200 with the fixtures above.
+
+| Records and tiles | `faad54e` | Split | Forced ordered |
+|---|---:|---:|---:|
+| 10M in one | 6.457 ± 0.023 | 3.874 ± 0.016 | 6.428 ± 0.027 |
+| 100M in four | 79.533 ± 0.110 | 51.999 ± 0.330 | 79.984 ± 0.075 |
+| 100M in one | 65.413 ± 0.060 | 42.241 ± 0.064 | 65.510 ± 0.078 |
+
+With the early policy the 100M single tile took 65.483 ± 0.061 ms before
+and 65.561 ± 0.057 ms after. For the default policy, 42.241 ms gives
+2,367 Mpps. A separate complete command read the 100M file three times
+per fresh process with a 768 MiB tile, 64 workers, 24 MiB read windows
+and full CSV to the null device. Seven shuffled repetitions after a
+warmup gave 2.2772 ± 0.1128 s forced ordered and 2.3146 ± 0.0827 s split.
+The respective pipeline medians were 1.4723 and 1.3927 s. On this input
+the faster kernel alone gave no clear process gain. Both builds
+matched the sorted single-file CPU digest in [windows](windows.md).
+
+The resource probe reported 1,792 bytes per saved cursor and 1,728 per
+result. Each block used 128 threads. The H200 limit was 64 warps per SM.
+
+| Pass | Registers per thread | Local bytes per thread | Maximum resident warps per SM |
+|---|---:|---:|---:|
+| Ordered | 255 | 1,120 | 8 |
+| Core | 255 | 256 | 8 |
+| Directions | 150 | 0 | 12 |
+| Scalar close | 168 | 0 | 12 |
+| Cooperative close | 34 | 0 | 48 |
+
+Splitting reduced local storage while the core still reached the same
+register limit. These attributes describe compiled kernels. Only a
+separate utilization measurement can establish how busy the device was.

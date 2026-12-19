@@ -171,3 +171,41 @@ build/mojopps --backend gpu --threads 64 --io pread --window-mib 24 \
   --stats --length-source wire --export-path /dev/null pcap "$f" "$f" "$f"
 python tests/compare_tiled.py --gpus 2 --gpu-exchange staged --require-staging-overlap
 ```
+
+## Can we skip the payload transfer?
+
+A private experiment framed a mapped capture on the CPU and packed up to
+96 bytes of each frame with 16 bytes of metadata. This covers Ethernet,
+the longest IPv4 header and the mandatory TCP header. The GPU decoded
+only the bytes present. Larger frames with variable link headers or IPv6
+extensions sent the whole batch back through the usual decoder. Another
+control decoded entirely on the CPU and uploaded the 64-byte packet.
+All variants grouped and reduced on the GPU. The host decoder is a
+mixed input path.
+
+The two files at the top of this page were each read three times per
+process. The full CSV went to the null device. The trial order was
+shuffled, with seven fresh processes after one warmup, a 6,144 MiB tile
+target, 64 workers, 24 MiB windows and peer exchange on the pair.
+Times are median ± sample SD in seconds. The first row used the
+earlier split build with regular reads. The second isolates the cost
+of building in the extra code without taking the new path.
+
+| Input path | Full, one H200 | Full, two | Headers, one H200 | Headers, two |
+|---|---:|---:|---:|---:|
+| Positioned reads, control | 1.8338 ± 0.1708 | 1.8577 ± 0.0993 | 2.4280 ± 0.1289 | 2.3301 ± 0.1186 |
+| Positioned reads, experiment | 1.9407 ± 0.0687 | 1.9066 ± 0.1069 | 2.4276 ± 0.0948 | 2.4854 ± 0.0686 |
+| Map and pack prefixes | 2.1894 ± 0.3045 | 2.7934 ± 0.2556 | 5.5494 ± 0.1495 | 4.4944 ± 0.1766 |
+| Map and decode on CPU | 2.3703 ± 0.1710 | 2.6130 ± 0.2253 | 5.0755 ± 0.1231 | 4.2421 ± 0.1821 |
+
+All 16 sorted CSV checks matched. The counters showed every record
+took its intended path. The packing test compared 73,749 decoded
+records byte for byte and verified eight refusals on both GPU models.
+Memcheck, initcheck, synccheck and racecheck passed on each. There
+were 56 end-to-end single-card checks and six per transport on the pair.
+
+Mapping reduced the time reported for device decode on full frames.
+It also moved boundary discovery, page access and packing into the
+host path. The median peak RSS of the one-card full-frame process
+rose from 331 to 8,420 MiB, including resident mapped pages. At this
+size there was no end-to-end win. The tiled CLI keeps positioned reads.
