@@ -15,8 +15,8 @@ discarded application bytes, encapsulations or missing header options.
 
 ## One large file with the combined prototype
 
-For a fixed 4,294,967,313-packet input with 2,097,152 keys, the fastest
-CSV plan handled **570.88 Mpps on two H200s**. Read the
+In the matched seven-plan comparison on a 4,294,967,313-packet input
+with 2,097,152 keys, the fastest CSV plan handled **570.88 Mpps on two H200s**. Read the
 [matched controls, stage times and hardware counters](expedition.md)
 for this later experiment. It combines single-card overlap with a
 two-card routing prototype. The control reported 524.54 Mpps in the

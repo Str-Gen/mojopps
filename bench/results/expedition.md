@@ -7,6 +7,13 @@ have to agree on time, keep both directions of each connection together
 and return state in capture order. The file lived in private shared
 memory. The time includes complete CSV formatting to the null device.
 
+The combined prototype predates the current source. Later checks
+kept [bounded routing](ownership.md#direct-scatter-after-ranking),
+changed [clock recovery](ownership.md#recovering-the-second-readers-clock)
+and added [interrupted direction passes](continuation.md#interrupting-a-direction-pass)
+and [earlier grouping submission](streaming.md#grouping-before-the-reader-join).
+The allocation ended before the new combination could run on H200.
+
 ## What changed
 
 We used one copy of the large [restart workload](restarts.md#crossing-the-32-bit-record-count).

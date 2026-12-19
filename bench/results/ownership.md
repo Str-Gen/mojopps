@@ -256,3 +256,40 @@ sequential replay. Each checks exact event indices, timestamps and
 the outgoing deadline with and without extra space, including one
 byte below the required capacities. Additional cases cover empty and
 malformed descriptors, prior ticks and an invalid interval.
+
+## Direct scatter after ranking
+
+One experimental route gave each device space for a complete incoming
+and local range. When a large transfer fit, it could scatter local
+and outgoing packets directly and rank the two readers concurrently.
+A control in the same source retained bounded output storage and the
+original rank order. Both used the same clock recovery. This comparison
+changes two choices together.
+
+For the predecoded 100M-header file with a 60-second scan interval,
+the peer route fell from 8.231 ± 0.007 to 6.987 ± 0.052 ms. Staging
+fell from 39.641 ± 0.005 to 38.392 ± 0.070 ms. These are medians and
+sample SDs over 13 peer or nine staged trials after warmup. The
+[routing probe](../routing.mojo) checked the packed records and
+projected clocks before and after the timing loop.
+
+Complete runs gave a different answer. Each fresh process read the
+100M input twice, with 64 workers, 24 MiB windows, wire lengths and
+full RustiFlow CSV to the null device. All 200M records were assigned
+and reduced on the two devices. The tiled path used 3,072 MiB per
+reader and 600,000 keys per owner. The resident comparison used
+`--gpu-routing split --gpu-decode device`. Here are seven shuffled
+peer runs after one warmup, with the same definitions as above.
+
+| Path | Storage | Process s | Pipeline s | Exchange ms |
+|---|---|---:|---:|---:|
+| Resident | Bounded | 1.9671 ± 0.0634 | 0.8204 ± 0.0538 | 29.314 ± 7.524 |
+| Resident | Direct | 1.9872 ± 0.0815 | 0.8367 ± 0.0494 | 50.546 ± 17.872 |
+| Tiled | Bounded | 1.9660 ± 0.0573 | 0.8373 ± 0.0216 | 37.896 ± 5.989 |
+| Tiled | Direct | 1.9637 ± 0.0269 | 0.8575 ± 0.0375 | 75.245 ± 14.971 |
+
+The larger reservations and extra scheduling did not produce a
+repeatable process-level gain. The CLI keeps the bounded route.
+The [four-billion-record experiment](expedition.md) used an earlier
+combined prototype. Its result cannot establish an independent speedup
+for direct scatter or concurrent ranking.
