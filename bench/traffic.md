@@ -114,6 +114,13 @@ and zero reported packet loss on both sides. The all-traffic mean is
 838.49 bytes, using total bytes divided by total packets across both
 directions of all five pairs.
 
+On 19 December the public summary still had generation date 2026-12-10
+and SHA-256 `e014812d43be13f43283551afaaef5ab4f04f5122eff3a8992567e5efbd716ef`.
+Group the 2026 entries by capture timestamp, require both directions with
+equal duration and zero loss, then sum both counters before dividing.
+The five pairs total 276,145,322,570 packets and 231,544,707,164,587 bytes.
+Individual means ranged from 779.60 bytes in January to 896.71 in November.
+
 The six TCP, UDP and ICMP classes used here account for 272,641,391,144
 packets with a mean of 842.87 bytes. The sampling table has 16,384
 equal-weight quantiles for each class and direction. The generator clamps

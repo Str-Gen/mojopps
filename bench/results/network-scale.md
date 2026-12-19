@@ -112,6 +112,9 @@ the synthetic key distribution establishes a residential traffic mix.
   reports 1.544 GB downstream and 0.096 GB upstream in the 9 pm hour.
   Together these average 3.644 Mbps. This separate residential population
   supplies a busy-hour scenario. It does not measure Belgian peaks.
+  [Q1 2026](https://openvault.com/wp-content/uploads/2026/05/OVBI_1Q26_ltrudeau.pdf#page=6)
+  separates fiber and DOCSIS medians. Those values cannot replace the
+  residential mean or be summed to infer a combined peak.
 * At [OpenVault Q3 2026's 695.6 GB/month](https://openvault.com/wp-content/uploads/2026/11/3Q26_OVBI_Report-Final.pdf#page=4)
   the largest header run corresponds to about 1.65 million monthly
   subscribers. At a hypothetical 5 Mbps busy hour it represents 699,000.
@@ -131,6 +134,14 @@ could therefore represent at most 982 Gbps of original frames on this
 path. Live capture would also have to sustain header selection, ordering,
 timestamping, loss handling and export. No live line rate was measured.
 
+The output rate can impose a tighter bound. The 4.295B input generated
+488.28 rows per million packets. A hypothetical consumer accepting
+100,000 rows/s therefore limits the combined path to 204.8 Mpps even
+with unlimited input. At 10 GB/s of input the lower 145.67 Mpps limit
+still applies. By comparison, the 100M-header workload exports 10,000
+rows per million packets. The same consumer could accept at most 10 Mpps
+of that workload. A row is an export event and a key can produce several.
+
 ## Reproduce the conversions
 
 Follow [the input and sweep recipe](restarts.md#reproducing-the-workloads).
@@ -145,6 +156,7 @@ pixi run --locked test-report
 
 Pass `--variant` to select one plan entry, `--mean-bytes` for a packet
 size sensitivity, or `--monthly-gb` and `--peak-hour-gb` for other
-populations. The calculator requires a complete sweep with at least five
+populations. Use `--sink-rows-s 100000` for the output example above.
+The calculator requires a complete sweep with at least five
 measured trials and every input record decoded. It reports host work
 separately. Verify file hashes and output equivalence before quoting rates.

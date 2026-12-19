@@ -14,7 +14,8 @@ class Accounting(unittest.TestCase):
         self.header = dict(plan=plan, capture_bytes=88, runs=2)
         self.rows = [
             dict(trial=i, name=k, backend="gpu", wall=elapsed, seconds=elapsed / 2,
-                 records=4, packets=2, rows=1, gpu_packets=2, gpu0_packets=1, gpu1_packets=1,
+                 records=4, packets=2, rows=1, gpu_packets=2,
+                 gpu0_packets=2 if k == "one" else 1, gpu1_packets=int(k == "two"),
                  gpu_indexed=3, host_decoded=0, cpu_percent=300, peak_rss_bytes=10)
             for k, times in (("one", [80, 3, 5]), ("two", [60, 1, 3]))
             for i, elapsed in enumerate(times)
@@ -44,6 +45,8 @@ class Accounting(unittest.TestCase):
     def test_denominators(self):
         row = summarize(self.header, self.rows, self.counts, "one")["two"]
         self.assertEqual(row["efficiency"], 1)
+        self.assertEqual(row["pipeline_efficiency"], 1)
+        self.assertEqual(row["max_owner_share_pct"], 50)
         self.assertEqual(row["samples"], 2)
         self.assertEqual(row["packet_mpps"], 1e-6)
         self.assertEqual(row["record_mpps"], 2e-6)
@@ -53,6 +56,34 @@ class Accounting(unittest.TestCase):
         self.assertEqual(row["captured_Gbps"], 32 * 8 / 1e9)
         self.assertEqual(row["original_equivalent_Gbps"], 64 * 8 / 1e9)
         self.assertEqual(row["logical_file_GB_s"], 88 / 1e9)
+
+    def test_owner_balance_and_pipeline(self):
+        for r in self.rows:
+            r.update(records=10, packets=10, gpu_packets=10, gpu0_packets=10)
+            if r["name"] == "two":
+                first = 2 if r["trial"] == 2 else 8
+                r.update(gpu0_packets=first, gpu1_packets=10 - first)
+                r["seconds"] /= 2
+        point = summarize(self.header, self.rows, reference="one")["two"]
+        self.assertEqual(point["gpu0_packets"], 5)
+        self.assertEqual(point["max_owner_share_pct"], 80)
+        self.assertEqual(point["pipeline_efficiency"], 2 * point["efficiency"])
+        self.rows[0]["gpu1_packets"] = 1
+        with self.assertRaises(ValueError):
+            summarize(self.header, self.rows)
+
+    def test_saved_stream_requires_tagged_spill(self):
+        self.header["allow_spill"] = True
+        self.header["plan"].pop("two")
+        self.header["plan"]["one"].update(gpu_stream_keys=20)
+        rows = [dict(r, records=5000, packets=5000, gpu_packets=903, gpu0_packets=903,
+                     host_packets=4097, reducer="mixed", files=2, stream_files=2,
+                     stream_tiles=3, stream_peak_keys=18, stream_host_runs=1)
+                for r in self.rows if r["name"] == "one"]
+        self.assertEqual(summarize(self.header, rows)["one"]["max_host_reduced"], 4097)
+        for bad in (dict(stream_host_runs=0), dict(stream_files=1), dict(host_decoded=2)):
+            with self.assertRaises(ValueError):
+                summarize(self.header, [dict(rows[0], **bad), *rows[1:]])
 
     def test_reject_incomplete_or_unmatched_runs(self):
         for rows in [self.rows[:-1], self.rows[1:], self.rows + self.rows[:1],
@@ -113,6 +144,21 @@ class NetworkScale(unittest.TestCase):
         self.assertAlmostEqual(slow["record_Mpps"], 5.)
         self.assertAlmostEqual(fast["record_Mpps"], 10.)
         self.assertAlmostEqual(slow["original_Gbps"], 4.)
+
+    def test_export_and_read_limits(self):
+        result = forecast(self.point, self.traffic, storage=(.292, 1), sink_rows=(3000, 9000))
+        self.assertEqual(result["measured_rate_and_equivalents"]["rows_per_million_packets"], 1000)
+        self.assertEqual([r["record_Mpps"] for r in result["ideal_export_overlap_bounds"]],
+                         [3, 3, 5, 9])
+        resident = forecast(self.point, self.traffic, sink_rows=(11000,))
+        row, = resident["ideal_export_overlap_bounds"]
+        self.assertIsNone(row["input_GB_s"])
+        self.assertEqual(row["rows_per_s"], 10000)
+        for bad in (dict(output="none"), dict(rows_per_s=0), dict(rows_per_s=float("nan"))):
+            with self.assertRaises(ValueError):
+                forecast(dict(self.point, **bad), self.traffic, sink_rows=(11000,))
+        with self.assertRaises(ValueError):
+            forecast(self.point, self.traffic, sink_rows=(0,))
 
     def test_refuse_unusable_trials(self):
         for bad in (dict(samples=4), dict(packets=19), dict(records=19, packets=19),

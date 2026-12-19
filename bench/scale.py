@@ -37,6 +37,7 @@ def forecast(
     traffic,
     *,
     storage=(),
+    sink_rows=(),
     packet_sizes=(64, 256, CAIDA_MEAN, 1500),
     month=BELGIUM_MONTH,
     hour=EVENING_TOTAL,
@@ -62,11 +63,15 @@ def forecast(
     if not math.isclose(expected, point["original_equivalent_Gbps"], rel_tol=1e-10):
         raise ValueError("Original byte totals disagree with this series")
     measured = equivalents(expected, month, hour)
+    rows_per_million = point["rows_per_s"] / mpps
+    if not math.isfinite(rows_per_million) or rows_per_million < 0:
+        raise ValueError("Invalid export rate")
     measured.update(
         record_Mpps=mpps,
         captured_Gbps=mpps * captured / count * 0.008,
         file_GB_s=mpps * size / count / 1000,
         rows_per_s=point["rows_per_s"],
+        rows_per_million_packets=rows_per_million,
         input_file_reduction_pct=100 * (1 - size / (24 + 16 * count + original)),
         gpu_aggregate_pct=point["gpu_aggregate_pct"],
         max_host_reduced=point["max_host_reduced"],
@@ -81,6 +86,9 @@ def forecast(
         for n in packet_sizes
     ]
     limits = []
+    combined = []
+    if sink_rows and (point["output"] == "none" or not rows_per_million):
+        raise ValueError("A sink limit requires a measured export workload")
     for gb_s in storage:
         # Physical pcap includes the global header and 16 bytes per record.
         rate = min(mpps, positive(gb_s) * 1000 * count / size)
@@ -91,6 +99,22 @@ def forecast(
                 **equivalents(rate * original / count * 0.008, month, hour),
             )
         )
+    # Keep the observed row density and schema. An independent sink may
+    # limit throughput even when input is already resident.
+    for capacity in sink_rows:
+        for gb_s in storage or (None,):
+            ceiling = min(mpps, positive(capacity) / rows_per_million)
+            if gb_s is not None:
+                ceiling = min(ceiling, gb_s * 1000 * count / size)
+            combined.append(
+                dict(
+                    input_GB_s=gb_s,
+                    sink_rows_per_s=capacity,
+                    record_Mpps=ceiling,
+                    rows_per_s=ceiling * rows_per_million,
+                    **equivalents(ceiling * original / count * 0.008, month, hour),
+                )
+            )
     return dict(
         input_records=count,
         original_bytes=original,
@@ -101,6 +125,7 @@ def forecast(
         measured_rate_and_equivalents=measured,
         fixed_Mpps_sensitivity=sizes,
         ideal_read_overlap_bounds=limits,
+        ideal_export_overlap_bounds=combined,
     )
 
 
@@ -117,6 +142,8 @@ def main():
     parser.add_argument("--monthly-gb", type=float, default=BELGIUM_MONTH)
     parser.add_argument("--peak-hour-gb", type=float, default=EVENING_TOTAL)
     parser.add_argument("--input-gb-s", nargs="+", type=float, default=[], help="Decimal GB/s")
+    parser.add_argument("--sink-rows-s", nargs="+", type=float, default=[],
+                        help="External sink capacities for this schema, in rows per second")
     parser.add_argument("--mean-bytes", nargs="+", type=float, default=[64, 256, CAIDA_MEAN, 1500])
     args = parser.parse_args()
     with args.sweep.open() as stream:
@@ -141,6 +168,7 @@ def main():
                 point,
                 traffic,
                 storage=args.input_gb_s,
+                sink_rows=args.sink_rows_s,
                 packet_sizes=args.mean_bytes,
                 month=args.monthly_gb,
                 hour=args.peak_hour_gb,

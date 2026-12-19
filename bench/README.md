@@ -301,7 +301,12 @@ pixi run --locked test-report
 
 Supply a complete `sweep.py` file and optionally name a one-GPU reference.
 Use a matched thread count when reporting scaling. `same_threads` flags
-mismatches. The optional traffic file is stderr from one `build/traffic`
+mismatches. For a fixed input, `efficiency` and `pipeline_efficiency` each
+divide the two-device packet rate by twice the one-device rate on the
+corresponding clock. `max_owner_share_pct` is the larger device's share of
+GPU aggregation in the most imbalanced measured trial. Saved streaming
+trials have to pass the same commit, decode and spill checks as live runs.
+The optional traffic file is stderr from one `build/traffic`
 invocation. Counts and byte lengths must match the measured input. Keep
 the seed, model and input digest with it since size alone cannot identify
 a capture. For repeated copies the byte totals scale with `--copies`.
@@ -321,6 +326,12 @@ assumed input bandwidth, monthly consumption and busy-hour usage, run
 python bench/scale.py build/trials.jsonl build/generation.log --input-gb-s 1 5 10 20 \
   --monthly-gb 306 --peak-hour-gb 1.64 --mean-bytes 64 256 838.49 1500
 ```
+
+For CSV or Parquet sweeps with exported rows, append `--sink-rows-s 100000 250000`
+to model an external consumer. Each input and sink combination uses the
+smallest of the measured processing rate, input limit and sink limit at
+the observed row density. Omitting `--input-gb-s` models resident input.
+These bounds assume perfect overlap and a consumer of the same schema.
 
 For a separate `telemetry.py` run, the same command weights each GPM
 observation by its interval. The memory estimate multiplies the observed

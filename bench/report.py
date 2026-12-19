@@ -6,6 +6,12 @@ import math
 from pathlib import Path
 import re
 from statistics import median, stdev
+from types import SimpleNamespace
+
+if __package__:
+    from .run import check_stream
+else:
+    from run import check_stream
 
 
 def traffic_counts(text):
@@ -46,9 +52,16 @@ def rates(samples, plan, size, traffic):
         cpu_pct=med("cpu_percent"), peak_rss_bytes=max(r["peak_rss_bytes"] for r in samples),
     )
     for key in ("device_init_s", "decode_s", "exchange_s", "group_s", "publish_s",
-                "stream_tiles", "stream_peak_keys", "peer_bytes", "staged_exchange_bytes"):
+                "stream_tiles", "stream_peak_keys", "peer_bytes", "staged_exchange_bytes",
+                "gpu0_packets", "gpu1_packets", "gpu0_decoded", "gpu1_decoded"):
         if all(key in r for r in samples):
             result[key] = med(key)
+    if plan["gpus"] == 2:
+        # A balanced median can conceal a different overloaded owner each time.
+        result["max_owner_share_pct"] = max(
+            100 * max(r["gpu0_packets"], r["gpu1_packets"]) / r["gpu_packets"]
+            for r in samples
+        )
     if traffic:
         count, original, captured, file_size = traffic
         if n != count * copies or file_size != size:
@@ -86,10 +99,27 @@ def summarize(header, rows, traffic=None, reference=None):
             raise ValueError("No verified GPU aggregation")
         if not header.get("allow_spill", False) and row["gpu_packets"] != row["packets"]:
             raise ValueError("Unexpected host spill")
-        if plan[row["name"]]["gpus"] == 2:
+        spec = plan[row["name"]]
+        if spec.get("gpu_stream_keys"):
+            # Recheck the committed path even for saved or externally assembled
+            # results. An opt-in to tagged long runs cannot admit full replay.
+            settings = SimpleNamespace(
+                gpus=spec["gpus"], gpu_exchange=spec.get("gpu_exchange"),
+                gpu_stream_keys=spec["gpu_stream_keys"],
+                allow_spill=header.get("allow_spill", False),
+            )
+            try:
+                check_stream(row, settings)
+            except (KeyError, RuntimeError) as error:
+                raise ValueError(f"Unverified streaming trial {key}") from error
+        if spec["gpus"] == 2:
             a, b = row["gpu0_packets"], row["gpu1_packets"]
             if min(a, b) <= 0 or a + b != row["gpu_packets"]:
                 raise ValueError("Both owners must aggregate packets")
+        elif spec["gpus"] != 1 or row.get("gpu1_packets", 0) or (
+            row.get("gpu0_packets", row["gpu_packets"]) != row["gpu_packets"]
+        ):
+            raise ValueError("Device counts disagree with the one-owner plan")
         if any(not math.isfinite(row[k]) or row[k] <= 0 for k in ("wall", "seconds")):
             raise ValueError("Invalid timing")
         if row["trial"]:
@@ -104,6 +134,9 @@ def summarize(header, rows, traffic=None, reference=None):
                 group["reference"] = reference
                 group["same_threads"] = group["threads"] == baseline["threads"]
                 group["efficiency"] = group["packet_mpps"] / (2 * baseline["packet_mpps"])
+                group["pipeline_efficiency"] = (
+                    group["pipeline_packet_mpps"] / (2 * baseline["pipeline_packet_mpps"])
+                )
     return result
 
 def device_usage(header, rows):
