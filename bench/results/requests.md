@@ -66,6 +66,41 @@ The two pcap SHA-256 values were
 and `382b15613f5bc8cbf7751b10550557e3565a85ef315e14236e0658d3588e5a29`
 in request order.
 
+## First touch
+
+Starting the two contexts on separate workers did not improve startup
+on this host. The [context probe](../context.mojo) synchronizes both
+contexts, constructs a peer link, allocates four device buffers and two
+host windows, then checks every byte of a duplex exchange of 4,097 bytes
+per direction. Each process runs that sequence three times with new
+objects. The pair stays visible in both modes.
+
+| Mode | First construction ms | Second construction ms | First buffers ms | Process ms |
+|---|---:|---:|---:|---:|
+| Serial | 774.08 ± 31.61 | .0284 ± .0014 | 3.82 ± .88 | 1,082.84 ± 34.42 |
+| Two workers | 788.93 ± 46.39 | .2410 ± .0329 | 4.07 ± .47 | 1,115.64 ± 63.65 |
+
+Each cell is the median ± sample SD of 11 fresh processes after one
+warmup per mode. The launch order alternated. The worker time includes
+the join. Process time includes host runtime startup, the other probes
+and teardown. The first serial link took .0103 ms and its first exchange
+took .2401 ms including host initialization of the test bytes. These small
+transfers check ownership and ordering. Use [the duplex test](../hardware.md)
+for bandwidth. The CLI keeps serial construction.
+
+On a peer-capable pair, measure process time around each invocation.
+The first line gives the cold timings in seconds. The next two lines
+show how much initialization persists after releasing both contexts.
+
+```sh
+pixi run --locked mojo build -I src -I packages/flywheel/src bench/context.mojo -o build/context
+for i in $(seq 0 11); do
+    modes="serial parallel"
+    if [ $((i % 2)) -eq 1 ]; then modes="parallel serial"; fi
+    for mode in $modes; do /usr/bin/time -f "%e s" build/context "$mode"; done
+done
+```
+
 ## Reproduce
 
 Prepare the two files as described in the [traffic guide](../traffic.md).
