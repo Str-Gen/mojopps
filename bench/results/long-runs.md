@@ -401,3 +401,58 @@ and 232 MiB peak host RSS. Each reported 30M host reductions and zero
 host decodes. CPU alone finished in 1.7785 ± .0119 s and used 1,983 MiB.
 The sorted full CSV matched in every case. The one-key input has no
 parallelism across flows and provides no evidence of device reduction.
+
+## Keeping the longest keys on the device
+
+A fast way to gather indices did little to shorten the serial updates
+within one flow. We tried two ways to construct a **stable** range of
+indices for each verified long tag using space released after grouping.
+The first counted a warp's votes separately for each tag. The second
+grouped equal tags within each warp before incrementing a shared count.
+Both used a block prefix sum per tag and checked every count and range
+against the original grouping before scattering. The ordinary device
+continuation then consumed these ranges. A third control simply allowed
+the existing sort to accept runs up to 1,048,576 packets.
+
+Here are wall milliseconds for one predecoded tile on one H200. Host
+is the registered handoff, which reduced half the packets on the CPU
+and the rest on the device. Both warp methods used 16 steps of 32 lanes.
+The last three columns kept every reduction on the GPU. Each observation
+includes grouping, ordering, state updates and final close with stage
+fences. It excludes process startup, decoding and publication. See
+[the resident clock](continuation.md#resident-measurements).
+
+| Hot keys | Host | Votes per tag | Equal lanes | Higher sort limit |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 30.525 ± 0.950 | 3,469.844 ± 18.016 | 3,468.449 ± 13.094 | — |
+| 2 | 41.084 ± 0.884 | 1,895.425 ± 61.957 | 1,867.410 ± 61.620 | — |
+| 8 | 36.384 ± 1.191 | 587.037 ± 17.033 | 564.010 ± 25.197 | — |
+| 17, TCP history | 23.861 ± 0.640 | 302.690 ± 10.887 | 300.394 ± 8.511 | — |
+| 32 | 25.600 ± 1.567 | 186.485 ± 6.004 | 183.092 ± 4.378 | 491.889 ± 69.076 |
+| 100 | 18.419 ± 4.559 | 67.093 ± 1.171 | 66.030 ± 2.305 | 176.645 ± 13.210 |
+| 253 | 22.516 ± 1.293 | 27.604 ± 0.449 | 27.579 ± 0.462 | 65.236 ± 8.564 |
+
+Each input contained 2,097,152 records and 32,768 keys with exactly
+1,048,576 records distributed across the hot keys. Generate with
+`elephant-K` or `history-17`, sampled directions, base headers and seed
+42. The resident probe used 32 workers. Values are median ± sample SD
+over nine timed iterations after warmup, seven for one and two keys.
+Executable order was shuffled per input. Dashes mark omitted expensive
+controls. The local `hot-order` and `hot-proof` archives retain generator commands,
+modified resident probes and observations. The underlying experimental
+build predates the final continuation layout.
+
+At 100 keys, grouping equal lanes took 0.50 ms for ordering, including
+the regular keys. The core and directional passes took 43.71 and
+21.52 ms respectively. With the higher sort limit, ordering alone took
+119.54 ms. Changing the warp span from 16 to 8 or 32 steps kept the
+total between 65 and 68 ms for the two mask algorithms on this input.
+Even at the 253-key tag limit the registered handoff stayed faster.
+
+All timed variants passed a separate full-CSV comparison to the CPU,
+including all 1,048,576 hot records. Both 16-step variants passed
+25 one-device long-flow comparisons and 23 per two-device exchange
+policy. Their order and count tests also passed memcheck, initcheck,
+synccheck and racecheck. Per-key capture order and exact arithmetic
+still constrain parallelism. We kept the registered handoff and the
+4,096-record cutoff.
