@@ -1,6 +1,7 @@
 """Bounded streaming with persistent, capture-wide GPU ownership."""
 
 from std.sys import size_of, stderr
+from max.gpu.host import DeviceContext
 from schedule import try_pair
 from std.time import perf_counter
 from backend import GPU
@@ -147,16 +148,17 @@ def _pair[
     return True
 
 
-def _single[
+def _reduce_tile[
     M: Metrics
 ](
-    gpu: GPU,
+    ctx: DeviceContext[],
     opt: Options,
     mut report: Report,
     mut owner: Ledger[M],
     chunk: Fragment,
     available: Int,
     final: Bool,
+    workers: Int,
 ) raises -> Bool:
     var t = perf_counter()
     if not owner.shape.fits(
@@ -164,7 +166,6 @@ def _single[
     ):
         return _reject(opt, report, "workspace")
     ref stats = report.device.stages
-    ref ctx = gpu.ctx
     var groups = Runs(
         ctx, chunk.packets, chunk.records, 0, 1, owner.shape.slots, stats
     )
@@ -172,7 +173,7 @@ def _single[
     var data = RecordSet(chunk.packets.copy(), chunk.records, Span(chunk.ticks))
     var spilling = stats.now()
     if groups.spilled and not resume(
-        ctx, owner, groups, data, opt.policy, opt.workers
+        ctx, owner, groups, data, opt.policy, workers
     ):
         return _reject(opt, report, "spill", groups.spilled)
     if groups.spilled:
@@ -186,6 +187,92 @@ def _single[
     report.stream_host_runs += groups.long_keys
     report.device.group_time += perf_counter() - t
     return True
+
+
+def _single[
+    M: Metrics
+](
+    ctx: DeviceContext[],
+    opt: Options,
+    mut report: Report,
+    mut owner: Ledger[M],
+    chunk: Fragment,
+    available: Int,
+    final: Bool,
+    workers: Int,
+) raises -> Bool:
+    # A refusal or exception can leave work on a different stream
+    # from the one that owns the input. Preserve the earliest error.
+    var ok = False
+    var failure: Optional[Error] = None
+    try:
+        ok = _reduce_tile(
+            ctx, opt, report, owner, chunk, available, final, workers
+        )
+    except e:
+        failure = e^
+    if not ok:
+        try:
+            ctx.synchronize()
+        except e:
+            if not failure:
+                raise e^
+        if failure:
+            raise failure.take()
+    return ok
+
+
+def _consumer(producer: DeviceContext[], enable: Bool) -> DeviceContext[]:
+    """A distinct reduction stream is optional. The ordinary path needs none."""
+    if enable:
+        try:
+            return DeviceContext(Int(producer.device().id), api=producer.api())
+        except:
+            pass
+    return producer.copy()
+
+
+def _overlap[
+    M: Metrics
+](
+    gpu: GPU,
+    ctx: DeviceContext[],
+    opt: Options,
+    mut file: FileWindows,
+    mut current: Fragment,
+    plan: ReadPlan,
+    pos: Int,
+    stop: Int,
+    threshold: Int64,
+    previous: Fragment,
+    mut report: Report,
+    mut owner: Ledger[M],
+    available: Int,
+) raises -> Bool:
+    """Join both tasks while the two disjoint packet stores are still owned."""
+    # SAFETY: the reader alone mutates the descriptor and current fragment.
+    # Only the reducer touches the ledger, previous packets and report. The
+    # read scratch has already moved out of previous into current.
+    var input = Pointer(to=file)
+    var next = Pointer(to=current)
+    var stats = Pointer(to=report)
+    var state = Pointer(to=owner)
+
+    def advance(i: Int) raises {imm} -> Bool:
+        if not i:
+            return next[].read(gpu, input[], plan, pos, stop, threshold)
+        return _single(
+            ctx,
+            opt,
+            stats[],
+            state[],
+            previous,
+            available,
+            False,
+            opt.workers - plan.workers,
+        )
+
+    return try_pair(advance)
 
 
 def tiled_capture[
@@ -216,7 +303,10 @@ def tiled_capture[
     var target = opt.tile << 20
     if not target:
         target = max(1, min(256, available // (32 * width))) * width
-    var workers = opt.workers // opt.gpus
+    # Even an empty classic record has a 16-byte header. Leave two
+    # windows for a short folded range or a record spanning the boundary.
+    limit = min(limit, (target + 2 * width) // 16)
+    var workers = opt.readers()
     var plan = ReadPlan(
         limit,
         available,
@@ -239,7 +329,22 @@ def tiled_capture[
             shape.pages,
             file=stderr,
         )
-    var left = Ledger[M](gpu.ctx, shape)
+    # Reserve both allocations of a growing next tile before deciding
+    # whether the current one can be reduced at the same time.
+    var reserve = 2 * limit * size_of[Packet]()
+    var ctx0 = _consumer(
+        gpu.ctx,
+        opt.may_overlap()
+        and not gpu.partner
+        and file.size > target
+        and available > reserve + shape.table(),
+    )
+    var separate = not (
+        ctx0.copy().into_unknown_target()
+        == gpu.ctx.copy().into_unknown_target()
+    )
+    var pending: Optional[Fragment] = None
+    var left = Ledger[M](ctx0, shape)
     var right: Optional[Ledger[M]] = None
     var other: Optional[FileWindows] = None
     # Each exchange drains the link. Retain the staging allocation
@@ -319,21 +424,58 @@ def tiled_capture[
             ):
                 return False
         else:
-            if (
-                not a.read(gpu, file, plan, pos, stop, threshold)
-                or a.truncated
-                or a.end < stop
-                or not a.records
-            ):
+            if pending:
+                if not _overlap(
+                    gpu,
+                    ctx0,
+                    opt,
+                    file,
+                    a,
+                    plan,
+                    pos,
+                    stop,
+                    threshold,
+                    pending.value(),
+                    report,
+                    left,
+                    available,
+                ):
+                    return _reject(opt, report, "overlap")
+                report.stream_overlaps += 1
+                pending = None
+            elif not a.read(gpu, file, plan, pos, stop, threshold):
+                return _reject(opt, report, "boundary")
+            if a.truncated or a.end < stop or not a.records:
                 return _reject(opt, report, "boundary")
             report.account(a)
             pos = a.end
             threshold = a.next_scan
-            if not _single(
-                gpu, opt, report, left, a, available, pos == file.size
+            if separate:
+                # The producer's allocation and writes must be visible to
+                # the consumer even on a final tile with no new read.
+                gpu.ctx.synchronize()
+            if (
+                separate
+                and pos < file.size
+                and shape.fits(
+                    len(a.packets), a.records, len(a.ticks), available - reserve
+                )
             ):
-                return False
-            cache0 = a^.recycle(plan)
+                cache0 = a.release_cache(plan)
+                pending = a^
+            else:
+                if not _single(
+                    ctx0,
+                    opt,
+                    report,
+                    left,
+                    a,
+                    available,
+                    pos == file.size,
+                    opt.workers,
+                ):
+                    return False
+                cache0 = a^.recycle(plan)
         report.stream_tiles += 1
     if link:
         report.stream_staging_bytes = link.value().staged_bytes()
@@ -351,7 +493,7 @@ def tiled_capture[
     report.stream_split_runs = left.separated
     report.stream_ordered_runs = left.grouped - left.separated
     var publishing = perf_counter()
-    left.publish(gpu.ctx, opt, output, report.device.stages)
+    left.publish(ctx0, opt, output, report.device.stages)
     if right:
         ref second = right.value()
         report.rows += second.emitted

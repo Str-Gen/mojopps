@@ -562,7 +562,7 @@ def open_capture[
         method=mode,
         window_bytes=opt.window << 20,
         lookahead=MAX_SNAP + 24,
-        readers=max(1, opt.workers // 2) if opt.split else opt.workers,
+        readers=opt.readers(),
     )
     comptime if GPU_ENABLED and D == GPU:
         file.attach(rebind[GPU](decoder).ctx)
@@ -662,6 +662,8 @@ def process[M: Metrics, D: Decoder](opt: Options, decoder: D) raises:
             report.stream_ordered_runs,
             "stream_split_runs",
             report.stream_split_runs,
+            "stream_overlaps",
+            report.stream_overlaps,
             "stream_repairs",
             report.stream_repairs,
             "discarded_records",

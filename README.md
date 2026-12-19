@@ -147,6 +147,7 @@ while the batch and partition counts report maxima.
 | `peer_bytes`, `staged_exchange_bytes` | Logical payload by inter-device transport |
 | `stream_staging_bytes`, `stream_staging_slots` | Maximum retained host payload and slot count per active direction for a tiled link. Bytes include both directions. Peer transfers use zero. |
 | `stream_split_runs`, `stream_ordered_runs` | Nonempty GPU key ranges processed by separate direction passes or by the full ordered update. A key contributes once for each tile where it runs on the device. |
+| `stream_overlaps` | Number of tiles reduced alongside the following read on a separate stream. Only completed files count. |
 | `exchange_s`, `group_s`, `publish_s` | Wall time in exchange, grouping through count retrieval, and reduction through publication |
 | `gpu_partitions` | Disjoint key passes over the device packet buffer, zero with the CPU flow table |
 | `lanes`, `workers`, `max_batch` | Compiled UInt32 SIMD width, host worker count and largest actual batch |
@@ -279,6 +280,15 @@ The previous valid record count guides the next allocation. It never
 determines a boundary or limits how many packets the reader accepts.
 [Small-tile measurements](bench/results/streaming.md#resuming-a-reader)
 include changing record density, full frames and header-only captures.
+
+On one GPU with at least two workers, the next tile can be read and
+decoded while a second stream groups and reduces the previous tile.
+The reader gets half the workers, rounded down. The rest can handle
+long runs on the host. A tight budget, an unavailable second stream or
+`--profile` keeps the stages serial. The reader can reuse its scratch
+after the previous read has completed. Each packet buffer stays live
+until its own reduction finishes. Check [overlap measurements](bench/results/streaming.md#overlapping-tiles)
+for the memory and timing tradeoff.
 
 For a two-device input the second range starts at a speculative record
 boundary. If the preceding reader disagrees, the new reader discards

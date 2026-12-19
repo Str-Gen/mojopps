@@ -246,6 +246,11 @@ def verify(args, folder):
             assert 0 < split + ordered <= int(stats["gpu_packets"]), stats
             if "--early-export" in flags:
                 assert not split, stats
+            overlaps = int(stats["stream_overlaps"])
+            assert 0 <= overlaps < int(stats["stream_tiles"]), stats
+            workers = int(command[command.index("--threads") + 1])
+            if args.gpus == 2 or workers < 2 or "--profile" in extra:
+                assert overlaps == 0, stats
             if args.gpus == 2:
                 for k in ("gpu0_packets", "gpu1_packets", "gpu0_decoded", "gpu1_decoded"):
                     assert int(stats[k]) > 0, stats
@@ -291,10 +296,24 @@ def verify(args, folder):
             assert int(stats["stream_split_runs"]) + ordered == 4 * 256, stats
             if args.require_split:
                 assert ordered == (2 * ((256 + step - 1) // step) if step else 0), stats
+            if args.require_overlap:
+                assert int(stats["stream_overlaps"]) == 3, stats
+    if args.gpus == 1:
+        # Exercise admission with only one task, one worker per task,
+        # and a diagnostic mode that fences the stages separately.
+        for workers, profile in ((1, []), (2, []), (4, ["--profile"])):
+            command[command.index("--threads") + 1] = str(workers)
+            stats = prove(resets(7), ("reader", workers, profile), ["-f", "rustiflow", *deadlines],
+                          rust=True, extra=["--io", "pread", *profile])
+            if args.require_overlap and workers == 2:
+                assert int(stats["stream_overlaps"]) == 3, stats
+        command[command.index("--threads") + 1] = "4"
     density = changing_density()
     for label, budget in (("changing density", []), ("tight growth", ["--gpu-memory-mib", "104"])):
-        prove(density, label, ["-f", "rustiflow", *clocks], rust=True,
+        stats = prove(density, label, ["-f", "rustiflow", *clocks], rust=True,
               extra=["--io", "pread", *budget])
+        if budget and args.gpus == 1:
+            assert int(stats["stream_overlaps"]) == 0, stats
     long_history = history()
     stats = prove(long_history, "wide history", ["-f", "rustiflow"], rust=True)
     assert int(stats["stream_promoted"]) == 3, stats
@@ -305,6 +324,28 @@ def verify(args, folder):
     prove(samples, "output overflow", ["-f", "basic", *clocks], 96, fallback="state code 3")
     overflow = history(97)
     prove(overflow, "history overflow", keys=512, fallback="state code 2")
+    # A speculative failure between two successful files must not leak
+    # its table, rows or overlap count. Check each file's output range
+    # separately since the ordering of keys within a file is unspecified.
+    accepted = folder / "accepted.pcap"
+    accepted.write_bytes(resets(7))
+    inputs = [accepted, fixture, accepted]
+    flags = ["-f", "rustiflow", *deadlines]
+    batch = run([*command, "--gpu-stream-keys", "512", *flags, "pcap", *inputs])
+    assert "stream_rejected state code 2" in batch.stderr, batch.stderr
+    stats = counters(batch)
+    assert stats["files"] == "3" and stats["stream_files"] == "2", stats
+    if args.require_overlap:
+        assert int(stats["stream_overlaps"]) == 6, stats
+    lines = batch.stdout.splitlines(keepends=True)
+    start = 1
+    for i, source in enumerate(inputs):
+        expected = run([args.exe, "--backend", "cpu", *flags, source]).stdout
+        end = start + len(expected.splitlines()) - 1
+        compare(expected, lines[0] + "".join(lines[start:end]), ("retry", i))
+        start = end
+    assert start == len(lines)
+    successes += 1
     # Two hot ranges first lend a persistent cursor to the host. A later
     # burst of ordinary keys exhausts pages and must replay from byte zero.
     hot = b"".join(record(i, frame(4301, i % 2, seq=7 * i, payload=b"abc").ljust(112, b"\0"))
@@ -369,9 +410,11 @@ if __name__ == "__main__":
                      help="Require a multi-slot staged link on the large fixture")
     cli.add_argument("--require-split", action="store_true",
                      help="Require separate direction passes on eligible one-device runs")
+    cli.add_argument("--require-overlap", action="store_true",
+                     help="Require a second stream on the one-device reset fixture")
     args = cli.parse_args()
-    if args.require_split and args.gpus != 1:
-        cli.error("--require-split needs --gpus 1")
+    if (args.require_split or args.require_overlap) and args.gpus != 1:
+        cli.error("--require-split and --require-overlap need --gpus 1")
     if args.require_staging_overlap and (args.gpus != 2 or args.gpu_exchange != "staged"):
         cli.error("--require-staging-overlap needs --gpus 2 --gpu-exchange staged")
     with tempfile.TemporaryDirectory() as tmp:

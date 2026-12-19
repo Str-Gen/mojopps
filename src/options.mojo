@@ -2,7 +2,7 @@
 
 from std.builtin.globals import global_constant
 from std.pathlib import Path
-from std.sys import num_physical_cores
+from std.sys import is_defined, num_physical_cores
 from backend import DecodePolicy
 from session import Policy
 from schema import RUSTIFLOW, UNSW, NAMES
@@ -292,6 +292,24 @@ struct Options(Movable):
                 524288, 32768 * self.workers
             )
 
+    def may_overlap(self) -> Bool:
+        return (
+            not is_defined["MOJOPPS_SERIAL_TILES"]()
+            and self.stream_keys > 0
+            and self.gpus == 1
+            and self.workers > 1
+            and not self.profile
+        )
+
+    def readers(self) -> Int:
+        # Keep the positioned readers, framing and a simultaneous host
+        # handoff within one worker count. An odd worker goes to the latter.
+        if self.split:
+            return max(1, self.workers // 2)
+        if self.may_overlap():
+            return max(1, self.workers // 2)
+        return self.workers
+
 
 struct Report:
     var records: Int
@@ -311,6 +329,7 @@ struct Report:
     var stream_host_runs: Int
     var stream_ordered_runs: Int
     var stream_split_runs: Int
+    var stream_overlaps: Int
     var stream_repairs: Int
     var discarded_records: Int
     var routed_files: Int
@@ -342,6 +361,7 @@ struct Report:
         self.stream_host_runs = 0
         self.stream_ordered_runs = 0
         self.stream_split_runs = 0
+        self.stream_overlaps = 0
         self.stream_repairs = 0
         self.discarded_records = 0
         self.routed_files = 0
@@ -390,6 +410,7 @@ struct Report:
         self.stream_host_runs += other.stream_host_runs
         self.stream_ordered_runs += other.stream_ordered_runs
         self.stream_split_runs += other.stream_split_runs
+        self.stream_overlaps += other.stream_overlaps
         self.stream_repairs += other.stream_repairs
         self.discarded_records += other.discarded_records
         self.routed_files += other.routed_files

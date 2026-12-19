@@ -42,6 +42,12 @@ Fences serialize device work and remove overlap between result readback
 and formatting. Never add these timers to the ordinary overlapping phase
 totals. The pipeline timer also includes uninstrumented setup and teardown.
 `device_init_s` is measured separately before opening the first input.
+Single-device tiled jobs can also overlap `frame_s` and `decode_s`
+with `group_s` for the preceding tile. Inspect `stream_overlaps` on
+the timed command. The count proves that the tasks used separate
+streams, but cannot tell how long both engines were busy.
+Profiling disables that overlap. Build with `-D MOJOPPS_SERIAL_TILES`
+to measure the serial control without profiling fences.
 
 ## Comparing builds and runtime policies
 

@@ -78,7 +78,7 @@ def check_sample(args, spec, stats):
         raise RuntimeError(f"Different worker or reduction path for {spec} {stats}")
     if args.gpu_stream_keys:
         plan = argparse.Namespace(
-            gpus=gpus, gpu_exchange=args.exchange if gpus == 2 else None,
+            gpus=gpus, threads=threads, gpu_exchange=args.exchange if gpus == 2 else None,
             gpu_stream_keys=args.routed_keys if gpus == 2 else args.gpu_stream_keys,
         )
         check_stream(stats, plan)

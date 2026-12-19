@@ -102,6 +102,13 @@ the checked-out dependencies match the pinned commits.
   the ordered pass before either direction is updated. Check the last
   scan even when the last packet of a key predates that scan.
 
+- Use `python tests/compare_tiled.py --require-overlap --require-split`
+  on one GPU with two available streams. A pending tile still owns its
+  packets and scan positions. Only its fenced read scratch can move to
+  the next tile. Reserve both packet allocations for reader growth, join
+  both tasks on a refusal or exception and publish only after validation.
+  The serial control uses `-D MOJOPPS_SERIAL_TILES`.
+
 ## Quick checks
 
 ```sh

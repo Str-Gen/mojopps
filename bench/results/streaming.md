@@ -315,3 +315,56 @@ build/mojopps --backend gpu --gpus 2 --gpu-exchange peer --threads 64 \
 failures. `tests/compare_tiled.py` changes the average record size
 from 4,096 to 64 bytes and back to 2,048, including skipped frames and
 clock regressions. It also checks this input with a 104 MiB budget.
+
+## Overlapping tiles
+
+On one device a completed read can release its index scratch while its
+packets and clock events remain live. Once the input stream has fenced
+the packet writes, one task can reduce those packets on a second stream
+while another reads the next tile. They share no mutable flow state.
+The host joins both before checking the next boundary or discarding a
+failed transaction. The last reduction always finishes before publication.
+
+The reader may need the old and new allocations at once during growth.
+Admission therefore reserves twice the reader's record limit times 64
+bytes alongside the full cost of grouping the preceding tile. Each pcap
+record has at least 16 header bytes. The cap allows two additional
+windows for a folded range or a record at a boundary. A previous tile's
+record count can guide allocation but cannot reduce this reservation.
+
+### Sharing the host workers
+
+One H200 on the same host, Mojo 1.3.0 and MAX 26.8, 64 workers, positioned
+reads and a 120,000 MiB device budget. Timings include fresh process
+startup and full RustiFlow CSV with wire lengths and a null sink. Values
+are median ± sample SD in seconds over seven shuffled runs after warmup.
+The comparison uses the [integrated split implementation](continuation.md#integrated-comparison).
+All eight independent sorted CSV checks matched the CPU.
+
+* The header workload read the [100M fixture](windows.md) three times
+  with 1M keys, a 3,072 MiB tile and a 24 MiB window. All 300M packets
+  were decoded and aggregated on the GPU. Each file had three tiles.
+* The [40M elephant-100 case](long-runs.md) used 100,000 keys, a 512 MiB
+  tile and a 16 MiB window. The GPU decoded the entire capture. The CPU
+  processed 19,629,679 packets in 500 long runs. Five of six tiles
+  could overlap the next read.
+
+| Scheduling | Headers wall s | Pipeline Mpps | Elephant wall s | Pipeline Mpps |
+|---|---:|---:|---:|---:|
+| Serial, 64 workers | 2.2890 ± 0.0250 | 223.31 | 1.5521 ± 0.0750 | 69.45 |
+| Overlap, 32 readers and 32 host workers | 2.3478 ± 0.0725 | 230.59 | 1.4650 ± 0.0541 | 74.32 |
+| Overlap, 48 readers and 16 host workers | 2.3622 ± 0.0422 | 226.13 | 1.5889 ± 0.0402 | 66.53 |
+
+Giving each task the entire worker budget improved the mixed case to
+83.67 pipeline Mpps and 1.4554 ± 0.0493 s wall. That experiment could
+exceed the requested number of workers. Splitting the budget equally
+kept the mixed improvement with a lower CPU cost, 5.46 average cores
+compared with 7.01. The short header test shows how easily startup and
+publication costs can outweigh a small change in pipeline speed.
+
+Use `-D MOJOPPS_SERIAL_TILES` to build the control. Check
+`stream_overlaps` on the ordinary timed CLI. A profiled run disables
+overlap and can use all workers on one task. The read and grouping
+timers can overlap, so use the pipeline clock to compare throughput.
+The regression suite exercises one and two workers, a tight budget,
+repeated files and a failed middle file with a valid host replay.

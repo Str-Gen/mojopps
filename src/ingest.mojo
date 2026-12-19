@@ -109,12 +109,15 @@ struct Fragment(Movable):
         self.stages = Stages(profile)
         self.cache = cache^
 
-    def recycle(deinit self, plan: ReadPlan) -> ReadCache:
-        """Keep scratch only after all window reads have joined."""
-        # The previous tile is a sizing hint, never a validity or length
-        # guarantee. Keep no packet buffer or state from the previous tile.
+    def release_cache(mut self, plan: ReadPlan) -> ReadCache:
+        """Transfer fenced I/O scratch without releasing the packet store."""
         self.cache.hint = _hint(self.records, plan.limit, plan.budget)
-        return self.cache^
+        var storage = self.cache^
+        self.cache = ReadCache()
+        return storage^
+
+    def recycle(deinit self, plan: ReadPlan) -> ReadCache:
+        return self.release_cache(plan)
 
     def read(
         mut self,

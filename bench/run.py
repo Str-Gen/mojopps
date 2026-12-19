@@ -98,7 +98,7 @@ def parse_stats(stderr):
         "staged_exchange_bytes", "stream_files", "stream_tiles",
         "stream_staging_bytes", "stream_staging_slots",
         "stream_peak_keys", "stream_promoted", "stream_host_runs", "stream_repairs", "discarded_records",
-        "stream_ordered_runs", "stream_split_runs",
+        "stream_ordered_runs", "stream_split_runs", "stream_overlaps",
     ):
         if key in row:
             row[key] = int(row[key])
@@ -168,6 +168,11 @@ def check_stream(row, args):
         split = row.get("stream_split_runs", -1)
         if min(ordered, split) < 0 or not 0 < ordered + split <= gpu:
             raise RuntimeError(f"Invalid GPU run counts: {row}")
+    overlaps = row.get("stream_overlaps", 0)
+    serial = (args.gpus != 1 or getattr(args, "profile", False)
+              or getattr(args, "threads", None) == 1)
+    if not 0 <= overlaps <= row.get("stream_tiles", 0) - row["files"] or (serial and overlaps):
+        raise RuntimeError(f"Invalid stream overlap count: {row}")
     mixed = (getattr(args, "allow_spill", False) and not getattr(args, "require_gpu", False)
              and row["reducer"] == "mixed" and 0 < runs <= host // 4097)
     if (

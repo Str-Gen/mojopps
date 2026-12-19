@@ -53,7 +53,7 @@ def rates(samples, plan, size, traffic):
     )
     for key in ("device_init_s", "decode_s", "exchange_s", "group_s", "publish_s",
                 "stream_tiles", "stream_peak_keys", "peer_bytes", "staged_exchange_bytes",
-                "stream_split_runs", "stream_ordered_runs",
+                "stream_split_runs", "stream_ordered_runs", "stream_overlaps",
                 "stream_staging_bytes", "stream_staging_slots",
                 "gpu0_packets", "gpu1_packets", "gpu0_decoded", "gpu1_decoded"):
         if all(key in r for r in samples):
@@ -109,6 +109,7 @@ def summarize(header, rows, traffic=None, reference=None):
                 gpus=spec["gpus"], gpu_exchange=spec.get("gpu_exchange"),
                 gpu_stream_keys=spec["gpu_stream_keys"],
                 allow_spill=header.get("allow_spill", False),
+                profile=spec.get("profile", False), threads=spec["threads"],
             )
             try:
                 check_stream(row, settings)

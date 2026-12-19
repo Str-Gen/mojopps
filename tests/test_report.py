@@ -68,15 +68,25 @@ class Accounting(unittest.TestCase):
         plan = Namespace(gpus=1, gpu_exchange=None, gpu_stream_keys=200)
         row = dict(files=2, stream_files=2, stream_tiles=7, stream_peak_keys=100,
                    packets=703, gpu_packets=703, host_packets=0, host_decoded=0,
-                   reducer="gpu", stream_ordered_runs=3, stream_split_runs=700)
+                   reducer="gpu", stream_ordered_runs=3, stream_split_runs=700,
+                   stream_overlaps=5)
         check_stream(row, plan)
         for override in (dict(stream_ordered_runs=-1), dict(stream_split_runs=701),
-                         dict(stream_split_runs=0, stream_ordered_runs=0)):
+                         dict(stream_split_runs=0, stream_ordered_runs=0),
+                         dict(stream_overlaps=-1), dict(stream_overlaps=6)):
             with self.assertRaises(RuntimeError):
                 check_stream(dict(row, **override), plan)
         for key in ("stream_ordered_runs", "stream_split_runs"):
             with self.assertRaises(RuntimeError):
                 check_stream({k: v for k, v in row.items() if k != key}, plan)
+        plan.threads = 1
+        with self.assertRaises(RuntimeError):
+            check_stream(row, plan)
+        plan.threads = 2
+        plan.profile = True
+        with self.assertRaises(RuntimeError):
+            check_stream(row, plan)
+        check_stream(dict(row, stream_overlaps=0), plan)
 
     def test_denominators(self):
         row = summarize(self.header, self.rows, self.counts, "one")["two"]
