@@ -235,6 +235,10 @@ the CPU. It measures a resident window. Use the CLI for input bandwidth.
 
 ## Measuring tiled updates
 
+[Exact ranks and capture order](results/grouping.md) measures slot lookup,
+rank reservation, scatter and bounded repair on the same inputs.
+Run `pixi run --locked test-group` for both ranking paths.
+
 [Constant direction offsets](results/directions.md) compares a predecoded
 transaction with full CLI timings. The diagnostic `persistent.mojo`
 measures repeated grouping and aggregation into a fresh table. It

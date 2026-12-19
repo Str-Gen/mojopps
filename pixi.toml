@@ -81,6 +81,15 @@ depends-on = ["deps"]
 description = "Compare rotating TCP history with the ordered host list"
 cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I packages/flywheel/src tests/test_history.mojo"
 
+[tasks.test-group]
+description = "Check GPU ranks, spill and capture order with both rank allocators"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_group.mojo"
+depends-on = ["test-group-scalar"]
+
+[tasks.test-group-scalar]
+cmd = "mojo run -D ASSERT=all -D MOJOPPS_SCALAR_RANKS -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_group.mojo"
+depends-on = ["deps"]
+
 [tasks.test-framing]
 cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_framing.mojo"
 
@@ -99,7 +108,7 @@ depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", 
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
-depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-long"]
+depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-group", "test-long"]
 
 [dependencies]
 max = ">=26.8.0,<26.9"

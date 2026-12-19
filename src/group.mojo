@@ -1,8 +1,11 @@
 """Exact GPU grouping. Atomics assign space, never packet order."""
 
 from std.atomic import Atomic
-from std.bit import count_leading_zeros
-from max.gpu import global_idx
+from std.bit import count_leading_zeros, count_trailing_zeros, pop_count
+from std.sys import is_defined
+from std.sys.info import CompilationTarget
+from max.gpu import global_idx, thread_idx, WARP_SIZE
+from max.gpu.primitives import warp
 from packet import Packet
 
 comptime Input = ImmPointer[UInt32, ImmUntrackedOrigin]
@@ -43,39 +46,39 @@ def sketch(data: Bytes, registers: Output, n: UInt32):
             )
 
 
-def assign(
+@inline(.always)
+def _find_slot(
     data: Bytes,
     slots: Output,
-    counts: Output,
-    keys: Output,
-    ranks: Output,
     totals: Output,
     n: UInt32,
     mask: UInt32,
     part: UInt32,
     partitions: UInt32,
-):
+) -> UInt32:
     var i = global_idx.x
     if i >= Int(n):
-        return
-    # SAFETY: data holds n decoded packets, slots and counts have mask+1
-    # entries. Slots hold one-based indices into immutable packet storage.
+        return 0
+    # SAFETY: data holds n decoded packets. There are mask+1 slots.
+    # Slots hold one-based indices into immutable packet storage.
     var packets = data.unsafe_bitcast[Packet]()
     var p = packets.unsafe_offset(i)[]
     if not p.kind:
-        keys.unsafe_offset(i)[] = 0
-        return
+        return 0
     # Select on high bits and probe on low bits. Both directions and
     # every reopening of the same key stay in exactly one partition.
     var hash = p.fingerprint()
     if UInt32((UInt64(hash) * UInt64(partitions)) >> 32) != part:
-        keys.unsafe_offset(i)[] = 0
-        return
+        return 0
     var slot = hash & mask
     var probes = 0
     while True:
-        var seen: UInt32 = 0
-        if Atomic[UInt32].compare_exchange[weak=True](
+        # No packet fields are published by this kernel. Once installed,
+        # a representative is immutable, even when a count changes.
+        var seen = Atomic[UInt32].load[ordering=.relaxed](
+            slots.unsafe_offset(Int(slot))
+        )
+        if not seen and Atomic[UInt32].compare_exchange[weak=True](
             slots.unsafe_offset(Int(slot)), seen, UInt32(i + 1)
         ):
             break
@@ -90,13 +93,61 @@ def assign(
             # Slots never change owners. If all 128 contain other keys,
             # every packet of this key must take the same spill path.
             _ = Atomic[UInt32].fetch_add(totals.unsafe_offset(2), 1)
-            keys.unsafe_offset(i)[] = UInt32.max
-            return
+            return UInt32.max
         slot = (slot + 1) & mask
-    keys.unsafe_offset(i)[] = slot + 1
-    ranks.unsafe_offset(i)[] = Atomic[UInt32].fetch_add(
-        counts.unsafe_offset(Int(slot)), 1
-    )
+    return slot + 1
+
+
+def assign(
+    data: Bytes,
+    slots: Output,
+    counts: Output,
+    keys: Output,
+    ranks: Output,
+    totals: Output,
+    n: UInt32,
+    mask: UInt32,
+    part: UInt32,
+    partitions: UInt32,
+):
+    # SAFETY: keys and ranks have n entries. The table bound ensures
+    # one-based slots fit below the spill tag. Counts have mask+1 entries.
+    var i = global_idx.x
+    var key = _find_slot(data, slots, totals, n, mask, part, partitions)
+    var live = key != 0 and key != UInt32.max
+    # Use native match only on known targets with this instruction.
+    # Other targets can issue independent increments without a group vote.
+    comptime if CompilationTarget.current()._is_sm_8x_or_newer() and not is_defined[
+        "MOJOPPS_SCALAR_RANKS"
+    ]():
+        # Every lane participates, including padding. Only keys that have
+        # already matched complete representatives can share an increment.
+        var peers = warp.match_any(key)
+        var first = UInt32(count_trailing_zeros(peers))
+        comptime Mask = Scalar[
+            DType.uint32 if WARP_SIZE <= 32 else DType.uint64
+        ]
+        var lane = UInt32(thread_idx.x % WARP_SIZE)
+        var prior = (Mask(1) << Mask(lane)) - 1
+        var taken = UInt32(0)
+        if live and lane == first:
+            taken = Atomic[UInt32].fetch_add[ordering=.relaxed](
+                counts.unsafe_offset(Int(key) - 1), UInt32(pop_count(peers))
+            )
+        var base = warp.shuffle_idx(taken, first)
+        if i < Int(n):
+            keys.unsafe_offset(i)[] = key
+            if live:
+                ranks.unsafe_offset(i)[] = base + UInt32(
+                    pop_count(peers & prior)
+                )
+    else:
+        if i < Int(n):
+            keys.unsafe_offset(i)[] = key
+            if live:
+                ranks.unsafe_offset(i)[] = Atomic[UInt32].fetch_add[
+                    ordering=.relaxed
+                ](counts.unsafe_offset(Int(key) - 1), 1)
 
 
 def allocate_runs(
@@ -199,22 +250,28 @@ def restore_order(
     var slot = Int(groups.unsafe_offset(i)[])
     var a = order.unsafe_offset(Int(starts.unsafe_offset(slot)[]))
     var size = Int(counts.unsafe_offset(slot)[])
-    if size > 32:
-        # Widely separated packets often arrive already ordered. Only a
-        # complete check permits skipping the sort, regardless of launch order.
-        var k = 1
-        while k < size and a.unsafe_offset(k - 1)[] < a.unsafe_offset(k)[]:
-            k += 1
-        if k == size:
-            return
-    else:
-        for j in range(1, size):
-            var x = a.unsafe_offset(j)[]
-            var k = j
-            while k and a.unsafe_offset(k - 1)[] > x:
-                a.unsafe_offset(k)[] = a.unsafe_offset(k - 1)[]
-                k -= 1
-            a.unsafe_offset(k)[] = x
+    if size < 2:
+        return
+    # A rare inversion should cost only the shifts it needs. Each
+    # insertion restores a permutation before any fallback. Even an
+    # adversarial order cannot cost more than linear work before heap sort.
+    var budget = size
+    # Insertion shifts the old maximum right. Its value stays the same.
+    var prev = a[]
+    for j in range(1, size):
+        var x = a.unsafe_offset(j)[]
+        if x >= prev:
+            prev = x
+            continue
+        var k = j
+        while k and a.unsafe_offset(k - 1)[] > x:
+            a.unsafe_offset(k)[] = a.unsafe_offset(k - 1)[]
+            k -= 1
+        a.unsafe_offset(k)[] = x
+        budget -= j - k
+        if budget < 0:
+            break
+    if budget >= 0:
         return
     var j = size // 2
     while j:
