@@ -41,6 +41,7 @@ struct Plan(TrivialRegisterPassable):
     var paired: Bool
     var seed: UInt32
     var payload: Int
+    var hot: Int
 
     def position(self, i: Int) -> Tuple[Int, Int]:
         """Map a global ordinal to a key and the number of earlier visits."""
@@ -64,10 +65,14 @@ struct Plan(TrivialRegisterPassable):
             var begin = finish // 10 if level < 3 else 0
             var j = (i >> (level + 1)) if level < 3 else i >> 3
             return begin + j % (finish - begin), j // (finish - begin)
-        if self.mode == 3:
+        if self.hot:
+            # Even and odd ordinals visit disjoint key sets. Keep the
+            # per-key visit number independent of shard boundaries.
+            var j = i // 2
             if i % 2 == 0:
-                return 0, i // 2
-            return 1 + (i // 2) % (f - 1), (i // 2) // (f - 1)
+                return j % self.hot, j // self.hot
+            var cold = f - self.hot
+            return self.hot + j % cold, j // cold
         if self.mode == 8:
             return (i // 8) % f, (i // (8 * f)) * 8 + i % 8
         return i % f, i // f
@@ -409,6 +414,14 @@ def main() raises:
     comptime for k in range(len(MODES)):
         if args[5] == comptime (MODES[k]):
             mode = k
+    var hot = Int(mode == 3)
+    if args[5].startswith("elephant-") or args[5].startswith("history-"):
+        mode = 3 if args[5].startswith("elephant-") else 7
+        hot = Int(args[5].split("-", maxsplit=1)[1])
+        if not 0 < hot < flows:
+            raise Error(
+                "Choose fewer hot keys than total keys and at least one"
+            )
     var paired = args[6] == "paired"
     var seed = Int(args[7])
     var workers = Int(args[8])
@@ -448,7 +461,7 @@ def main() raises:
         if len(model) != 48 + 24 * QUANTILES:
             raise Error("Invalid size for traffic model")
     generate(
-        Plan(n, flows, snap, mode, paired, UInt32(seed), payload),
+        Plan(n, flows, snap, mode, paired, UInt32(seed), payload, hot),
         Span(model),
         workers,
         first,

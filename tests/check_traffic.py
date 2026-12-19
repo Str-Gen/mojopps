@@ -125,7 +125,37 @@ def payloads(args):
         assert result.returncode and not result.stdout
 
 
+def hot_keys(args):
+    """The even and odd streams must preserve independent visit histories."""
+    count, flows = 2003, 263
+    for family in ("elephant", "history"):
+        for hot in (1, 2, 17, 253, flows - 1):
+            mode = f"{family}-{hot}"
+            data, _ = generate(args, mode, -1, 4, count, flows)
+            if mode == "elephant-1":
+                assert data == generate(args, "elephant", -1, 1, count, flows)[0]
+            frames = list(parse(data))
+            part, _ = generate(args, mode, -1, 1, count, flows, interval=(733, 1253))
+            assert list(parse(part)) == frames[733:1253]
+            # Use one ordinary round-robin stream as a per-key oracle.
+            # Visit j of key k is at j * flows + k.
+            ordinary = "history" if family == "history" else "interleaved"
+            rounds = max((count + 1) // 2 // hot, count // 2 // (flows - hot)) + 1
+            base, _ = generate(args, ordinary, -1, 2, rounds * flows, flows)
+            expected = list(parse(base))
+            for i, (_, wire, packet) in enumerate(frames):
+                width, offset = (hot, 0) if not i % 2 else (flows - hot, hot)
+                visit, key = divmod(i // 2, width)
+                assert (wire, packet) == expected[visit * flows + offset + key][1:]
+        for bad in ("0", "-1", str(flows), str(flows + 1), "x", "2-1", ""):
+            result = subprocess.run([args.exe, "-", "1000", str(flows), "-1",
+                                     f"{family}-{bad}", "sampled", "42", "1"],
+                                    capture_output=True)
+            assert result.returncode and not result.stdout, bad
+
+
 def main(args):
+    hot_keys(args)
     payloads(args)
     long_flows(args)
     modes = ("interleaved", "churn", "tail", "elephant", "minimum", "mtu",

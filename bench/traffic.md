@@ -84,6 +84,13 @@ Wire sequence and acknowledgment fields still wrap at 32 bits.
 | history | TCP sequence wraparound and repeated sequence ranges |
 | bursts | Eight consecutive visits to a key, 65,536-record bursts every two seconds |
 
+Append a hot key count to `elephant` or `history`, for example
+`elephant-8` or `history-17`. Even ordinals cycle through the first
+N keys and odd ordinals through all remaining keys. Require 1 ≤ N < FLOWS.
+This varies the number of independent hot keys at a fixed 50% share
+for even record counts. `elephant-1` reproduces `elephant` byte for byte.
+Plain `history` still cycles through all keys equally.
+
 `paired` alternates directions and `sampled` uses each class's measured
 directional share with a deterministic initial phase. Both use a fixed
 size per direction of each key. This allows independent generation of any
