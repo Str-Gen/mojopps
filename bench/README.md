@@ -29,8 +29,10 @@ The `stages` object records wall seconds, including submission and fences.
 `copy_meta`, `verify` and `decode` cover speculative windows. The checked
 reader uses `host_index` and `stage`, including packet-store growth.
 `reserve` includes zeroing the grouping arrays. The grouping and ordering
-kernels have separate timers. For tiled reductions `ordered` and `close_runs`
-are parts of `reduce`. The latter times the sweep over installed keys.
+kernels have separate timers. Tiled reductions include `core`, `sides`,
+`ordered` and `close_runs` inside `reduce`. The first two time session
+and direction passes. The third times the complete ordered update for
+remaining groups. The last times the sweep over installed keys.
 Other backends can also include the row counter readback in `reduce`.
 `format` measures row projection. `write` includes the writer's work on
 full row groups and `close` includes the last flush. `spill` includes

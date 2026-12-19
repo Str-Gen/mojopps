@@ -94,6 +94,14 @@ the checked-out dependencies match the pinned commits.
   the partial final group. Changes to `--stats`
   must keep benchmark gates strict for untagged fallback.
 
+- Use `python tests/compare_tiled.py --require-split` after changing
+  detailed statistics or session boundaries. Keep `_copy_core` and
+  `side_runs` in sync with `Detailed.add[False]`, `Cursor.track` and
+  `Direction.update`. Only the core pass touches interval histories and
+  cross-direction bulks on the split path. A rejected range goes to
+  the ordered pass before either direction is updated. Check the last
+  scan even when the last packet of a key predates that scan.
+
 ## Quick checks
 
 ```sh

@@ -73,6 +73,51 @@ def directions():
     return data
 
 
+def scan_boundary():
+    """Only a skipped record reaches the deadline, then the clock regresses."""
+    base = 1_700_000_000_000_000
+    data = bytearray(HEADER)
+    background = [frame(6000 + k, proto=17) for k in range(128)]
+    for i in range(4 * 8192):
+        tile, slot = divmod(i, 8192)
+        ts = base + 2_000_000
+        packet = background[slot % len(background)]
+        if i == 0:
+            ts = base
+            packet = b""
+        elif tile == 2 and slot == 64:
+            ts = base + 5_000_000
+            packet = b""
+        elif 1 <= slot % 64 <= 6 and slot < 128:
+            k = slot % 64 - 1
+            if k < 3:
+                # The last timestamp puts the idle deadline one microsecond
+                # before, exactly on or one microsecond after the scan.
+                ts = base + 1_000_000 + k - 1
+            elif tile == 2 and slot < 64:
+                # Regress within a retained session. Its earliest timestamp
+                # moves the active deadline across the same three points.
+                ts = base + k - 4
+            packet = frame(9100 + k, slot > 64, seq=101 + tile, payload=b"x")
+        data.extend(record(ts, packet.ljust(112, b"\0")))
+    return data
+
+
+def resets(step):
+    """Four complete tiles with exactly two batches of terminal keys."""
+    data = bytearray(HEADER)
+    for i in range(4 * 8192):
+        tile, slot = divmod(i, 8192)
+        visit, key = divmod(slot, 256)
+        reset = step and key % step == 0 and visit == 20 and tile % 2
+        flags = 4 if reset else 18 if visit == 0 else 16
+        # Promote eight histories, including one that reopens after a reset.
+        seq = 100 + i if key < 8 else 100 + 48 * tile + 3 * (visit // 2)
+        packet = frame(2000 + key, visit % 2, flags, seq, seq - 3, b"abc")
+        data.extend(record(1_700_000_000_000_000 + 40 * i, packet.ljust(112, b"\0")))
+    return data
+
+
 def transitions(seed):
     """Reuse and reopen keys on both sides of the short-run threshold."""
     rng = random.Random(seed)
@@ -196,6 +241,11 @@ def verify(args, folder):
                 assert 0 < retained <= min(32 << 20, staged) and slots in (1, 3), stats
             else:
                 assert slots == retained == 0, stats
+            split = int(stats["stream_split_runs"])
+            ordered = int(stats["stream_ordered_runs"])
+            assert 0 < split + ordered <= int(stats["gpu_packets"]), stats
+            if "--early-export" in flags:
+                assert not split, stats
             if args.gpus == 2:
                 for k in ("gpu0_packets", "gpu1_packets", "gpu0_decoded", "gpu1_decoded"):
                     assert int(stats[k]) > 0, stats
@@ -220,6 +270,27 @@ def verify(args, folder):
     for schema, seed in (("rustiflow", 315), ("cic", 10003)):
         prove(transitions(seed), ("transitions", schema), ["-f", schema, *deadlines],
               rust=True, extra=["--io", "pread"])
+    # RustiFlow expires when whole elapsed seconds exceed the argument.
+    # Active 4 and idle 3 therefore turn over at 5s and 4s respectively.
+    edge = prove(scan_boundary(), "scan deadline", [
+        "-f", "rustiflow", "--expiration-check-interval", "5",
+        "--active-timeout", "4", "--idle-timeout", "3",
+    ], rust=True, extra=["--io", "pread"])
+    # The invalid packet expires two active and two idle sessions. The
+    # other two remain open. The next tile reads the resulting cursors.
+    assert int(edge["rows"]) == 128 + 6 + 4, edge
+    if args.require_split and args.gpus == 1:
+        assert int(edge["stream_ordered_runs"]) == 4, edge
+    for step in (0, 1, 7, 256):
+        stats = prove(resets(step), ("resets", step), ["-f", "rustiflow", *deadlines],
+                      rust=True, extra=["--io", "pread"])
+        # The two-reader path may fold adjacent ranges into one tile.
+        if args.gpus == 1:
+            assert int(stats["stream_tiles"]) == 4, stats
+            ordered = int(stats["stream_ordered_runs"])
+            assert int(stats["stream_split_runs"]) + ordered == 4 * 256, stats
+            if args.require_split:
+                assert ordered == (2 * ((256 + step - 1) // step) if step else 0), stats
     density = changing_density()
     for label, budget in (("changing density", []), ("tight growth", ["--gpu-memory-mib", "104"])):
         prove(density, label, ["-f", "rustiflow", *clocks], rust=True,
@@ -296,7 +367,11 @@ if __name__ == "__main__":
     cli.add_argument("--gpus", type=int, choices=[1, 2], default=1)
     cli.add_argument("--require-staging-overlap", action="store_true",
                      help="Require a multi-slot staged link on the large fixture")
+    cli.add_argument("--require-split", action="store_true",
+                     help="Require separate direction passes on eligible one-device runs")
     args = cli.parse_args()
+    if args.require_split and args.gpus != 1:
+        cli.error("--require-split needs --gpus 1")
     if args.require_staging_overlap and (args.gpus != 2 or args.gpu_exchange != "staged"):
         cli.error("--require-staging-overlap needs --gpus 2 --gpu-exchange staged")
     with tempfile.TemporaryDirectory() as tmp:

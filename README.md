@@ -146,6 +146,7 @@ while the batch and partition counts report maxima.
 | `gpu_compacted` | Input records split into two stable owner sequences |
 | `peer_bytes`, `staged_exchange_bytes` | Logical payload by inter-device transport |
 | `stream_staging_bytes`, `stream_staging_slots` | Maximum retained host payload and slot count per active direction for a tiled link. Bytes include both directions. Peer transfers use zero. |
+| `stream_split_runs`, `stream_ordered_runs` | Nonempty GPU key ranges processed by separate direction passes or by the full ordered update. A key contributes once for each tile where it runs on the device. |
 | `exchange_s`, `group_s`, `publish_s` | Wall time in exchange, grouping through count retrieval, and reduction through publication |
 | `gpu_partitions` | Disjoint key passes over the device packet buffer, zero with the CPU flow table |
 | `lanes`, `workers`, `max_batch` | Compiled UInt32 SIMD width, host worker count and largest actual batch |
@@ -284,6 +285,14 @@ boundary. If the preceding reader disagrees, the new reader discards
 that range and rereads it from the exact position. Check `stream_repairs`
 for such retries and `discarded_records` for their discarded decoded
 prefixes. Normal record counters count each record once.
+
+For detailed features, the GPU checks whether a session can continue
+through its whole range. It includes the last scan even if a skipped
+packet triggered that scan. When the check succeeds, one lane updates
+the session, interval histories and combined statistics in capture order.
+Two other lanes then update the direction-specific statistics, each in
+the same order. A possible close, timeout or early export keeps the
+entire update in a single lane. See [the tiled results](bench/results/continuation.md).
 
 When a key has over 4,096 packets in a tile, its owner lends just that
 run and its saved TCP state to the CPU. The CPU preserves capture order

@@ -309,6 +309,8 @@ struct Report:
     var stream_staging_slots: Int
     var stream_promoted: Int
     var stream_host_runs: Int
+    var stream_ordered_runs: Int
+    var stream_split_runs: Int
     var stream_repairs: Int
     var discarded_records: Int
     var routed_files: Int
@@ -338,6 +340,8 @@ struct Report:
         self.stream_staging_slots = 0
         self.stream_promoted = 0
         self.stream_host_runs = 0
+        self.stream_ordered_runs = 0
+        self.stream_split_runs = 0
         self.stream_repairs = 0
         self.discarded_records = 0
         self.routed_files = 0
@@ -384,6 +388,8 @@ struct Report:
         )
         self.stream_promoted += other.stream_promoted
         self.stream_host_runs += other.stream_host_runs
+        self.stream_ordered_runs += other.stream_ordered_runs
+        self.stream_split_runs += other.stream_split_runs
         self.stream_repairs += other.stream_repairs
         self.discarded_records += other.discarded_records
         self.routed_files += other.routed_files

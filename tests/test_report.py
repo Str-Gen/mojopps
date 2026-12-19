@@ -64,6 +64,20 @@ class Accounting(unittest.TestCase):
         del row["stream_staging_slots"]
         check_stream(row, args)  # Older CLI version.
 
+    def test_stream_runs(self):
+        plan = Namespace(gpus=1, gpu_exchange=None, gpu_stream_keys=200)
+        row = dict(files=2, stream_files=2, stream_tiles=7, stream_peak_keys=100,
+                   packets=703, gpu_packets=703, host_packets=0, host_decoded=0,
+                   reducer="gpu", stream_ordered_runs=3, stream_split_runs=700)
+        check_stream(row, plan)
+        for override in (dict(stream_ordered_runs=-1), dict(stream_split_runs=701),
+                         dict(stream_split_runs=0, stream_ordered_runs=0)):
+            with self.assertRaises(RuntimeError):
+                check_stream(dict(row, **override), plan)
+        for key in ("stream_ordered_runs", "stream_split_runs"):
+            with self.assertRaises(RuntimeError):
+                check_stream({k: v for k, v in row.items() if k != key}, plan)
+
     def test_denominators(self):
         row = summarize(self.header, self.rows, self.counts, "one")["two"]
         self.assertEqual(row["efficiency"], 1)

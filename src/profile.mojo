@@ -23,6 +23,8 @@ comptime _STAGES = [
     "counts",
     "reorder",
     "prepare_reduce",
+    "core",
+    "sides",
     "ordered",
     "close_runs",
     "reduce",

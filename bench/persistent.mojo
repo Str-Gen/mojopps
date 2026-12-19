@@ -7,7 +7,7 @@ the same device results to a fresh null sink, including serialization.
 Use a full CLI comparison to verify the exported values separately.
 """
 
-from std.sys import argv, size_of
+from std.sys import argv, is_defined, size_of
 from std.time import perf_counter
 from backend import Staging, GPU, DecodePolicy, GPU_FP64
 from capture import MAX_SNAP, Tick
@@ -166,7 +166,10 @@ def main() raises:
         "fixed_bytes",
         shape.fixed,
     )
-    var policy = Policy(3601_000_000, 121_000_000, 0)
+    # Exercise the ordered path on the same short fixture without
+    # introducing extra output rows during the measurement.
+    comptime early = 3601_000_000 if is_defined["MOJOPPS_EARLY_POLICY"]() else 0
+    var policy = Policy(3601_000_000, 121_000_000, Int64(early))
     for trial in range(1 if publish_only else 1 + repeats):
         var stages = Stages(True)
         var initialized = perf_counter()

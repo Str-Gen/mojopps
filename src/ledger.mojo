@@ -9,6 +9,9 @@ from backend import Staging
 from capture import Tick
 from continuation import (
     Saved,
+    FRESH,
+    REJECTED,
+    side_runs,
     continue_runs,
     close_tile,
     CLOSE_LANES,
@@ -89,12 +92,18 @@ struct Ledger[M: Metrics](Movable):
     var results: Buffer
     var known: Int
     var promoted: Int
+    var candidates: Int
+    var grouped: Int
+    var separated: Int
     var emitted: Int
 
     def __init__(out self, ctx: DeviceContext[], shape: Layout[Self.M]) raises:
         self.shape = shape
         self.known = 0
         self.promoted = 0
+        self.candidates = 0
+        self.grouped = 0
+        self.separated = 0
         self.emitted = 0
         self.slots = ctx.enqueue_create_buffer[.uint32](shape.slots)
         self.keys = ctx.enqueue_create_buffer[.uint8](
@@ -120,7 +129,7 @@ struct Ledger[M: Metrics](Movable):
             self.results.enqueue_fill(0)
 
     def advance(
-        self,
+        mut self,
         ctx: DeviceContext[],
         runs: Runs,
         data: RecordSet,
@@ -146,35 +155,75 @@ struct Ledger[M: Metrics](Movable):
             self.rows.enqueue_fill(0)
         start = stages.wait["prepare_reduce"](ctx, start)
         comptime stride = size_of[Saved[Self.M]]()
+        self.candidates = 0
+        self.grouped += runs.distinct
         if runs.distinct:
-            ctx.enqueue_function[continue_runs[Self.M, stride]](
-                data.packets,
-                runs.order,
-                runs.groups,
-                runs.counts,
-                runs.starts,
-                scans,
-                self.slots,
-                self.keys,
-                self.states,
-                self.scratch,
-                self.control,
-                self.results,
-                self.rows,
-                UInt32(runs.distinct),
-                UInt32(count),
-                UInt32(self.known),
-                UInt32(self.shape.keys),
-                UInt32(self.shape.slots - 1),
-                UInt32(self.shape.pages),
-                UInt32(self.shape.rows),
-                policy.active,
-                policy.idle,
-                policy.early,
-                grid_dim=ceildiv(runs.distinct, BLOCK),
-                block_dim=BLOCK,
-            )
-            _ = stages.wait["ordered"](ctx, start)
+            # Runs released two n-word key and rank arrays after
+            # grouping. The mapping fits in one of their budgets.
+            var mapping = runs.totals.copy()
+            var split = False
+            comptime if Self.M == Detailed:
+                split = (
+                    not is_defined["MOJOPPS_ORDERED_RUNS"]()
+                    and self.shape.keys <= Int(FRESH)
+                    and not policy.early
+                )
+                if split:
+                    mapping = ctx.enqueue_create_buffer[.uint32](runs.distinct)
+                    self.candidates = runs.distinct
+                    self.control.create_sub_buffer[.uint32](
+                        REJECTED, 1
+                    ).enqueue_fill(0)
+            comptime for turn in range(2 if Self.M == Detailed else 1):
+                comptime fast = Self.M == Detailed and turn == 0
+                if not fast or split:
+                    var part = stages.now()
+                    ctx.enqueue_function[continue_runs[Self.M, stride, fast]](
+                        data.packets,
+                        runs.order,
+                        runs.groups,
+                        runs.counts,
+                        runs.starts,
+                        scans,
+                        self.slots,
+                        self.keys,
+                        self.states,
+                        self.scratch,
+                        self.control,
+                        self.results,
+                        self.rows,
+                        mapping,
+                        UInt32(split),
+                        UInt32(runs.distinct),
+                        UInt32(count),
+                        UInt32(self.known),
+                        UInt32(self.shape.keys),
+                        UInt32(self.shape.slots - 1),
+                        UInt32(self.shape.pages),
+                        UInt32(self.shape.rows),
+                        policy.active,
+                        policy.idle,
+                        policy.early,
+                        grid_dim=ceildiv(runs.distinct, BLOCK),
+                        block_dim=BLOCK,
+                    )
+                    comptime if not fast:
+                        _ = stages.wait["ordered"](ctx, part)
+                    comptime if fast:
+                        part = stages.wait["core"](ctx, part)
+                        ctx.enqueue_function[side_runs](
+                            data.packets,
+                            runs.order,
+                            runs.groups,
+                            runs.counts,
+                            runs.starts,
+                            mapping,
+                            self.states,
+                            UInt32(runs.distinct),
+                            grid_dim=ceildiv(2 * runs.distinct, BLOCK),
+                            block_dim=BLOCK,
+                        )
+                        _ = stages.wait["sides"](ctx, part)
         # Newly bound long runs are absent from runs.distinct, but still
         # own rows. Include them even on the first and only tile.
         var upper = min(
@@ -221,6 +270,13 @@ struct Ledger[M: Metrics](Movable):
             ctx.synchronize()
         if info[ERROR]:
             return Int(info[ERROR])
+        if self.candidates:
+            # collect() waits for all passes. Only this tile's eligible
+            # launches reset the counter, so ignore it on all other tiles.
+            if Int(info[REJECTED]) > self.candidates:
+                raise Error("Invalid fallback run count")
+            self.separated += self.candidates - Int(info[REJECTED])
+            self.candidates = 0
         self.known = Int(info[KEYS])
         self.promoted = Int(info[LARGE])
         if self.shape.rows:

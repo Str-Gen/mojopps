@@ -53,3 +53,88 @@ partial groups, existing rows and undersized result arenas. It checks
 untouched prefixes and suffixes and compares every byte of cooperative
 flow copies. The CLI differential tests independently check projected
 rows.
+
+## Updating directions independently
+
+In a 100M-record resident transaction, 50.12 of 65.43 ms went into a
+single ordered update per key. A key with 100 packets forced one lane to
+hold both direction histories as well as the shared session. A first pass
+can keep the shared state and leave two independent subsequences for a
+second pass. A proof that the whole run belongs to one session is essential.
+
+The first pass looks up each full key once. It checks every packet's time
+and flags, any earlier FIN, the saved session and the final scan of this
+tile. A possible expiration or close routes that entire key to the ordinary
+update. The proof uses strict inequalities at both timeout boundaries.
+Early export disables the split throughout. The mapping holds the assigned
+index, the initial SYN+ACK exception and the need to reset direction
+statistics on a fresh session. The table cannot use this mapping if its
+keys need more than 29 bits. A failed claim precludes both subsequent
+updates and rejects the transaction.
+
+For eligible keys the first pass processes the session, interval histories,
+bulks and combined statistics in order. Within each key the other two lanes
+each replay just one direction, retaining the original order of floating
+point additions. The data layout stays the same on the CPU and GPU.
+`stream_split_runs` and `stream_ordered_runs` count nonempty GPU ranges,
+including repeated appearances of the same key across tiles. A host
+handoff counts separately.
+
+### Results on one H200
+
+These are intermediate builds on the same fixtures, runtime and timing
+boundaries as the shutdown sweep above. The control was `faad54e`.
+Each cell is the median ± sample SD in milliseconds from 11 measured
+resident transactions after warmup. The input was decoded once. The result
+arena holds one full RustiFlow row per key. A separate complete CSV run
+verified the contents. A second policy enables early export with a deadline
+after the capture ends. It forces the ordered path on exactly the same data.
+
+| Records and tiles | Control | Split enabled | Early policy, control | Early policy, new |
+|---|---:|---:|---:|---:|
+| 10M in one | 6.423 ± 0.025 | 3.851 ± 0.013 | 6.444 ± 0.036 | 6.455 ± 0.037 |
+| 100M in four | 79.518 ± 0.070 | 51.808 ± 0.064 | 79.492 ± 0.043 | 80.048 ± 0.064 |
+| 100M in one | 65.425 ± 0.087 | 42.178 ± 0.152 | 65.464 ± 0.074 | 65.582 ± 0.051 |
+
+On 100M in one tile the new core took 16.88 ms, the direction pass 9.93,
+the remaining ordered launch 0.016 and shutdown 2.29. The resulting
+2,371 Mpps describes the resident transaction only. For complete CSV
+throughput see [network scale](network-scale.md).
+
+Three decisions came from additional controls.
+
+* A rearranged state with packed flags gave 42.530 ± 0.041 ms on 100M
+  but 71.638 ± 0.063 ms under the early policy. A separate ordered-only
+  specialization still took 71.633 ± 0.066 ms. Keeping the original
+  layout avoids most of that penalty.
+* On an earlier split prototype with 2,097,152 records and one packet
+  per key the ordered path took 17.754 ± 0.036 ms. Allowing the split
+  at every density took 13.755 ± 0.035 ms. An eight-packet average
+  threshold discarded that gain.
+* For 32,768 TCP keys with a final RST on about 1% of keys, copying
+  the rejected indices into a separate list increased the median from
+  1.837 ± 0.035 to 2.066 ± 0.032 ms. With 25% resets the list helped
+  (2.178 ± 0.040 to 2.082 ± 0.032 ms). The simpler implementation
+  marks each run in place and leaves ordering to the original kernel.
+
+### Reproduce the path
+
+Use the [resident grouping commands](grouping.md#reproduction).
+Build `bench/persistent.mojo` normally and with `-D MOJOPPS_ORDERED_RUNS`
+to compare at the same revision. Add `-D MOJOPPS_EARLY_POLICY` to the
+probe for the long early deadline. The production flag is `--early-export`.
+Run `python tests/compare_tiled.py --require-split` against the default
+CLI. It checks the number of ordered exceptions on known RST positions
+and a skipped record exactly at a scan deadline. Other cases compare
+RustiFlow on either side of the deadline, reversed clocks and keys
+which close and reopen across tiles.
+
+The resource probe uses the runtime's compiled kernel attributes.
+Reported active blocks and warps are occupancy limits at the production
+block size. A negative attribute indicates that this backend lacks
+the legacy accessor. These numbers cannot measure hardware utilization.
+
+```sh
+pixi run --locked mojo run -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
+    -I packages/flywheel/src bench/resources.mojo
+```
