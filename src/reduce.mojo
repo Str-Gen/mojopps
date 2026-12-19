@@ -9,7 +9,7 @@ from capture import Tick
 from session import Metrics, Flow, Policy, Session, SHUTDOWN, OPEN
 from history import Interval, Scratch, MAX_INTERVALS
 from features import Detailed
-from packet import Packet
+from packet import Packet, FIN, RST
 
 
 @fieldwise_init
@@ -68,6 +68,36 @@ def scan_between(
     return OPEN
 
 
+struct RunBounds(TrivialRegisterPassable):
+    """Conservative bounds for processing a run without a session boundary."""
+
+    var earliest: Int64
+    var latest: Int64
+    var flags: UInt8
+
+    def __init__(out self, session: Session):
+        self.earliest = session.first
+        self.latest = session.last
+        self.flags = 0
+
+    def include(mut self, p: Packet):
+        self.earliest = min(self.earliest, p.ts)
+        self.latest = max(self.latest, p.ts)
+        self.flags |= p.flags
+
+    def uninterrupted(self, session: Session, policy: Policy) -> Bool:
+        # First can move earlier but last can only increase. The caller
+        # includes even the last skipped-record scan in the upper bound.
+        return (
+            not policy.early
+            and not (self.flags & (FIN | RST))
+            and session.peers[0].fin_end < 0
+            and session.peers[1].fin_end < 0
+            and self.latest
+            < min(self.earliest + policy.active, session.last + policy.idle)
+        )
+
+
 struct Cursor[M: Metrics](Copyable):
     """State at a boundary in a single bidirectional key's ordered run."""
 
@@ -89,6 +119,30 @@ struct Cursor[M: Metrics](Copyable):
         # A merge may shrink a rotated history without restoring a contiguous
         # prefix. All physical slots were initialized before the first turn.
         return MAX_INTERVALS if self.heads[side] else Int(self.sizes[side])
+
+    @inline(.always)
+    def track(
+        mut self,
+        p: Packet,
+        d: Int,
+        intervals: MutPointer[Interval, MutUntrackedOrigin],
+        extent: Int,
+    ):
+        comptime if Self.M == Detailed:
+            if p.proto() == 6:
+                var tmp = Scratch(
+                    intervals.unsafe_offset(d * (extent - 1)),
+                    1 - 2 * d,
+                    Int(self.sizes[d]),
+                    Int(self.heads[d]),
+                )
+                ref m = rebind[Detailed](self.flow.metrics)
+                var added = tmp.observe(p)
+                comptime for side in range(2):
+                    if d == side:
+                        m.dirs[side].retrans += added
+                self.sizes[d] = Int32(tmp.n)
+                self.heads[d] = UInt16(tmp.head)
 
     @inline(.always)
     def step(
@@ -122,20 +176,7 @@ struct Cursor[M: Metrics](Copyable):
             self.opened = True
         comptime if Self.M == Detailed:
             if p.proto() == 6:
-                var d = self.flow.session.direction(p)
-                var tmp = Scratch(
-                    intervals.unsafe_offset(d * (extent - 1)),
-                    1 - 2 * d,
-                    Int(self.sizes[d]),
-                    Int(self.heads[d]),
-                )
-                ref m = rebind[Detailed](self.flow.metrics)
-                var added = tmp.observe(p)
-                comptime for side in range(2):
-                    if d == side:
-                        m.dirs[side].retrans += added
-                self.sizes[d] = Int32(tmp.n)
-                self.heads[d] = UInt16(tmp.head)
+                self.track(p, self.flow.session.direction(p), intervals, extent)
         cause = self.flow.update(p)
         if cause:
             save(self.flow, cause, results, rows, capacity)

@@ -273,8 +273,11 @@ for such retries and `discarded_records` for their discarded decoded
 prefixes. Normal record counters count each record once.
 
 When a key has over 4,096 packets in a tile, its owner lends just that
-run and its saved TCP state to the CPU. The CPU visits the packets in
-capture order and returns the state before the next expiration scan.
+run and its saved TCP state to the CPU. The CPU preserves capture order
+within each feature and returns the state before the next expiration
+scan. Independent keys can use separate workers. For a single hot key,
+the two directions can run alongside session and combined feature updates
+when no packet or scan can end the session or trigger an export.
 The same key can resume on the GPU in the next tile. In `--stats`,
 `stream_host_runs` counts these handoffs across all tiles, and
 `host_packets` counts the packets processed by the CPU. With `--profile`,

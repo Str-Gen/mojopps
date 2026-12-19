@@ -69,7 +69,12 @@ depends-on = ["build", "reference"]
 
 [tasks.test-handoff]
 description = "Check bounded gathers, stable key tags and paired worker failures"
-cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_handoff.mojo"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_handoff.mojo"
+depends-on = ["deps"]
+
+[tasks.test-channels]
+description = "Compare ordered feature and history updates across a single large run"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_channels.mojo"
 depends-on = ["deps"]
 
 [tasks.test-history]
@@ -90,11 +95,11 @@ cmd = "python -m unittest discover -s tests -p test_report.py"
 
 [tasks.check]
 description = "Run all CPU checks"
-depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", "test-decimal", "test-history"]
+depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", "test-decimal", "test-history", "test-handoff", "test-channels"]
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
-depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-handoff", "test-long"]
+depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-long"]
 
 [dependencies]
 max = ">=26.8.0,<26.9"

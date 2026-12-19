@@ -19,8 +19,8 @@ carrying half the traffic, the CPU alone still won.
   A hot key can become a regular key in the next tile and vice versa.
 * The host returns updated state, live intervals, page allocations and
   partial results before ordinary device continuation and the shared
-  end-of-tile expiration sweep. Only one processor can update a key at a
-  time. The arena remains private until every tile succeeds.
+  end-of-tile expiration sweep. Each cursor has one writer. The arena
+  remains private until every tile succeeds.
 * The host reads a mask of one byte per record for an affected owner.
   It stages up to 65,536 selected packets. A single oversized key uses
   2,048 temporary result rows at most. With several keys the upper bound
@@ -130,9 +130,9 @@ its two sets of intervals belong exclusively to that worker until the join.
 Rows claim separate slots with the existing atomic counter. Every packet
 retains its position in the original range for expiration checks.
 
-For one oversized key the worker simply walks the gathered packets without
-a tag lookup. The hot loop has one known cursor. Giving several workers the
-same key would risk updating sequence history out of order.
+One oversized key needs no tag lookup. A single worker still owns its
+sequence history. The [single-key path](#one-dominant-connection) can
+update other fields at the same time.
 
 ### RTX 5090, 100 million records
 
@@ -286,3 +286,54 @@ the device with one owner. Host counts match within each comparison.
 For 100M tail on two devices, grouping fell from 1.117 to 0.365 s.
 The higher peak memory reflects overlapping host work. Neither speedup
 requires a change in packet order within any flow.
+
+## One dominant connection
+
+Increasing the gather size did little for a single hot key. Instead,
+a detailed run with one tag, at least 8,192 gathered packets and at
+least four available workers can use four ordered passes. One owns
+session state and TCP intervals. A second computes the combined features,
+including bulks that depend on the other direction. The remaining two
+update one direction each. All four keep the original observation order,
+including each floating-point recurrence. A join precedes assembly of
+the cursor. A first SYN+ACK reverses the key and has special direction
+even for identical endpoints.
+
+This is valid only when a batch cannot emit a row. Early exports,
+a pending FIN, or any FIN or RST in the batch keep the serial path.
+The earliest possible active deadline uses the minimum timestamp seen
+so far or in the batch. The earliest idle deadline uses the previous
+maximum timestamp. Every packet timestamp and the last monotone scan
+timestamp must precede both deadlines. This conservative test also
+covers skipped packets and a capture clock that moves backwards.
+Rejection leaves the cursor and interval storage untouched.
+
+With 50 million of 100 million packets in one hot connection, all 50
+million of its updates ran on the host. These are the same seven-trial
+rotations as the 100M tail above, using `elephant`. Each CSV, including
+the header, had sorted SHA-256
+`65643c988efd0051aa76a82984273e2572507155cf2c86d328b7958be5ec7e0c`.
+The four-pass build also included the circular interval storage.
+
+| H200s | Handoff | Wall s | Wall Mpps | Pipeline Mpps | CPU cores | Peak RSS MiB |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | Original | 4.3715 ± .0427 | 22.88 | 28.43 | 2.30 | 310 |
+| 1 | Full gather | 4.4920 ± .1176 | 22.26 | 29.15 | 2.28 | 312 |
+| 1 | Four passes | 3.3965 ± .0879 | 29.44 | 42.52 | 3.21 | 308 |
+| 2 | Original | 4.8439 ± .1005 | 20.64 | 28.09 | 1.86 | 392 |
+| 2 | Full gather | 4.4886 ± .1230 | 22.28 | 30.04 | 1.91 | 393 |
+| 2 | Four passes | 3.4116 ± .0515 | 29.31 | 44.13 | 2.81 | 390 |
+
+Precomputing a byte of direction per packet yielded 28.85 and 29.18
+Mpps, so we kept the direct comparisons. On 30 million records with
+**one key in the entire file**, the GPU decoded every packet and the
+CPU aggregated every packet. An earlier four-pass prototype measured
+2.2752 ± .0382 s versus 3.1031 ± .1017 s for the original handoff.
+CPU-only was faster at 1.7781 ± .0063 s. This case used the same
+512 MiB tiles, one H200 and a key limit of 4,096. Use `interleaved`
+with a flow count of one. A strict device-only gate must reject this case.
+
+Run `pixi run --locked test-channels` to compare serial and parallel state,
+every TCP interval, typed values and CSV bytes on 60 batches. The test
+includes short tails, 65,536 positions, mixed protocols, sequence wrap,
+identical endpoints, reversed clocks and all the rejection conditions.

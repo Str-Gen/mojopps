@@ -5,18 +5,20 @@ from std.sys import size_of, simd_width_of
 from std.bit import count_trailing_zeros
 from std.sys.info import Endian
 from std.memory import pack_bits
+from max.algorithm import parallelize
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
+from capture import Tick
 from continuation import Saved, _lookup, SHORT, LONG, LARGE
 from device import Runs, RecordSet, BLOCK
-from features import Detailed
+from features import Detailed, measurements
 from group import Bytes, MutableBytes, Output, LONG_TAG, MAX_LONG, gather
 from history import Interval
 from ledger import Ledger
 from packet import Packet
-from reduce import Cursor, Result
+from reduce import Cursor, Result, RunBounds
 from schedule import distribute
-from session import Metrics, Policy
+from session import Metrics, Policy, Session
 
 
 def _bind[
@@ -184,6 +186,75 @@ def _group_by_tag(
     starts[count] = limit
 
 
+def _unbroken(
+    mut cursor: Cursor[Detailed],
+    packets: ImmSpan[Packet, _],
+    last: Int,
+    policy: Policy,
+    ticks: ImmSpan[Tick, _],
+    intervals: MutPointer[Interval, MutUntrackedOrigin],
+) -> Bool:
+    """Process four independent streams in order, or leave the cursor alone."""
+    if policy.early or not len(packets):
+        return False
+    var initial = cursor.flow.session.copy() if cursor.opened else Session(
+        packets[0], policy
+    )
+    var bounds = RunBounds(initial)
+    for p in packets:
+        bounds.include(p)
+    if len(ticks):
+        bounds.latest = max(bounds.latest, ticks[len(ticks) - 1].ts)
+    if not bounds.uninterrupted(initial, policy):
+        return False
+    if not cursor.opened:
+        cursor = Cursor[Detailed](packets[0], policy)
+    var core = cursor.flow.metrics.copy()
+    var sides = core.dirs.copy()
+    var state = Pointer(to=cursor)
+    var common = Pointer(to=core)
+    var dirs = sides.unsafe_ptr()
+
+    def visit(task: Int) {imm}:
+        # SAFETY: only task zero writes the cursor and the two private
+        # LONG ranges. Each other task owns a separate metrics copy.
+        # All borrowers join before the result is assembled.
+        if task == 0:
+            for p in packets:
+                var d = state[].flow.session.direction(p)
+                state[].track(p, d, intervals, 2 * LONG)
+                _ = state[].flow.session.observe(p, d)
+        elif task == 1:
+            var prev = initial.last
+            for i in range(len(packets)):
+                ref p = packets[i]
+                var d = initial.direction(p, i)
+                common[].add[False](p, d, prev)
+                prev = max(prev, p.ts)
+        else:
+            var side = task - 2
+            for i in range(len(packets)):
+                ref p = packets[i]
+                var d = initial.direction(p, i)
+                if d == side:
+                    dirs.unsafe_offset(side)[].update(p, measurements(p))
+
+    parallelize(visit, 4, 4)
+    var history = cursor.flow.metrics.copy()
+    comptime for d in range(2):
+        # Completed bulks depend on both directions. TCP overlap counts
+        # travel with the session. All other fields belong to this side.
+        sides[d].packets = core.dirs[d].packets.copy()
+        sides[d].size = core.dirs[d].size.copy()
+        sides[d].duration = core.dirs[d].duration.copy()
+        sides[d].retrans = history.dirs[d].retrans
+    core.dirs = sides^
+    cursor.flow.metrics = core^
+    cursor.opened = True
+    cursor.previous = last
+    return True
+
+
 def resume[
     M: Metrics
 ](
@@ -291,6 +362,20 @@ def resume[
             )
         finally:
             ctx.synchronize()
+        comptime if M == Detailed:
+            if count == 1 and n >= 8192 and workers >= 4:
+                ref cursor = rebind[Cursor[Detailed]](states[0].cursor)
+                if _unbroken(
+                    cursor,
+                    packets[:n],
+                    Int(selected[n - 1]),
+                    policy,
+                    data.ticks,
+                    histories.unsafe_ptr().unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ](),
+                ):
+                    continue
         for begin in range(0, n, batch):
             var written: UInt32 = 0
             var pending = Pointer(to=written).unsafe_origin_cast[

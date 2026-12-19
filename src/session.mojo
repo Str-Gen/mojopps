@@ -73,9 +73,13 @@ struct Session(Copyable):
         self.syn = False
         self.handshake = False
 
-    def direction(self, p: Packet) -> Int:
+    def direction(self, p: Packet, offset: Int = 0) -> Int:
         # Even identical endpoints have an unambiguous first SYN+ACK.
-        return Int(self.initial_response or not self.key.forward(p))
+        # A worker reading the initial session throughout a batch must
+        # apply this exception to the first packet only.
+        return Int(
+            (not offset and self.initial_response) or not self.key.forward(p)
+        )
 
     def deadline(self, policy: Policy) -> Int64:
         return min(self.first + policy.active, self.last + policy.idle)

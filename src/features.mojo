@@ -77,6 +77,16 @@ struct Series[width: Int](Copyable):
 
 
 @inline(.always)
+def measurements(p: Packet) -> Values:
+    return Values(
+        Float64(p.length),
+        Float64(p.header),
+        Float64(p.payload),
+        Float64(p.window),
+    )
+
+
+@inline(.always)
 def flag_counts(flags: UInt8) -> Flags:
     # Wire order, with CWR before ECE in RustiFlow's schema.
     comptime shifts = SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 7, 6)
@@ -234,6 +244,13 @@ struct Detailed(Metrics):
             self.active_start = self.all.last
 
     def update(mut self, p: Packet, direction: Int, previous: Int64):
+        self.add[True](p, direction, previous)
+
+    def add[
+        directional: Bool
+    ](mut self, p: Packet, direction: Int, previous: Int64):
+        """Keep cross-direction bulks in order even with separate side updates.
+        """
         var gap = p.ts - previous
         if not self.subflows:
             self.subflows = 1
@@ -259,15 +276,11 @@ struct Detailed(Metrics):
             self.bulk_bytes += Int64(p.length)
             self.bulk_start = min(self.bulk_start, p.ts)
             self.bulk_end = max(self.bulk_end, p.ts)
-        var values = Values(
-            Float64(p.length),
-            Float64(p.header),
-            Float64(p.payload),
-            Float64(p.window),
-        )
+        var values = measurements(p)
         self.all.add(p.ts, values)
-        comptime for side in range(2):
-            if direction == side:
-                self.dirs[side].update(p, values)
+        comptime if directional:
+            comptime for side in range(2):
+                if direction == side:
+                    self.dirs[side].update(p, values)
         self.flags |= p.flags
         self.icmp.add(p)
