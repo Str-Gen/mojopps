@@ -311,6 +311,15 @@ Captured and original rates omit pcap record headers. Rows may include
 multiple exports for one key. CPU time is a percentage of one logical CPU.
 RSS and fallback counts show the maximum across measured samples.
 
+Use [the network scale report](results/network-scale.md) for a worked
+conversion from a native generator log and a verified sweep. To vary
+assumed input bandwidth, monthly consumption and busy-hour usage, run
+
+```sh
+python bench/scale.py build/trials.jsonl build/generation.log --input-gb-s 1 5 10 20 \
+  --monthly-gb 306 --peak-hour-gb 1.64 --mean-bytes 64 256 838.49 1500
+```
+
 For a separate `telemetry.py` run, the same command weights each GPM
 observation by its interval. The memory estimate multiplies the observed
 fraction of peak by twice the reported memory clock and bus width in bytes.

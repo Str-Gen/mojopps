@@ -3,6 +3,7 @@
 import unittest
 from argparse import Namespace
 from bench.run import check_stream
+from bench.scale import equivalents, forecast
 from bench.report import device_usage, summarize, traffic_counts
 
 
@@ -82,3 +83,45 @@ class Accounting(unittest.TestCase):
         self.assertIsNone(device_usage(header, rows)[0]["estimated_dram_GB_s"])
         with self.assertRaises(ValueError):
             device_usage(header, rows[:-1])
+
+
+class NetworkScale(unittest.TestCase):
+    def setUp(self):
+        # Two copies, 10 Mpps, 100 original and 40 captured bytes per frame.
+        self.traffic = (10, 1000, 400, 584)
+        self.point = dict(
+            records=20, packets=20, samples=5, record_mpps=10,
+            original_equivalent_Gbps=8, gpu_aggregate_pct=90, rows_per_s=10_000,
+            max_host_reduced=2, max_host_decode_records=4,
+            wall_s=2e-6, wall_sd_s=1e-8, output="csv",
+        )
+
+    def test_denominators(self):
+        rates = equivalents(8, monthly_gb=365 * 86400 / 12, hourly_gb=3600)
+        self.assertAlmostEqual(rates["monthly_line_equivalents"], 1.)
+        self.assertAlmostEqual(rates["peak_hour_household_equivalents"], 1.)
+        cases = forecast(self.point, self.traffic, storage=(.292, 1), packet_sizes=(50,))
+        self.assertEqual(cases["copies_per_trial"], 2)
+        point = cases["measured_rate_and_equivalents"]
+        self.assertEqual(point["max_host_reduced"], 2)
+        self.assertEqual(point["max_host_decode_records"], 4)
+        self.assertAlmostEqual(point["captured_Gbps"], 3.2)
+        self.assertAlmostEqual(point["file_GB_s"], .584)
+        self.assertAlmostEqual(point["input_file_reduction_pct"], 100 * (1 - 584 / 1184))
+        self.assertEqual(cases["fixed_Mpps_sensitivity"][0]["original_Gbps"], 4)
+        slow, fast = cases["ideal_read_overlap_bounds"]
+        self.assertAlmostEqual(slow["record_Mpps"], 5.)
+        self.assertAlmostEqual(fast["record_Mpps"], 10.)
+        self.assertAlmostEqual(slow["original_Gbps"], 4.)
+
+    def test_refuse_unusable_trials(self):
+        for bad in (dict(samples=4), dict(packets=19), dict(records=19, packets=19),
+                    dict(original_equivalent_Gbps=16), dict(record_mpps=float("nan"))):
+            with self.assertRaises(ValueError):
+                forecast(dict(self.point, **bad), self.traffic)
+        with self.assertRaises(ValueError):
+            forecast(self.point, (10, 1000, 400, 400))
+        for bad in (dict(storage=(0,)), dict(month=-1), dict(hour=float("inf")),
+                    dict(packet_sizes=(0,))):
+            with self.assertRaises(ValueError):
+                forecast(self.point, self.traffic, **bad)
