@@ -123,6 +123,43 @@ struct RowBuffer(Copyable, Writer):
         return len(self.data) + len(self.numbers) * 8
 
 
+struct _Range(Movable):
+    """Absolute row interval and reusable offsets into one worker's strings."""
+
+    var start: Int
+    var end: Int
+    var offsets: List[Int]
+
+    def __init__(out self):
+        self.start = 0
+        self.end = 0
+        self.offsets = []
+
+    def index(mut self, data: ImmSpan[UInt8, _], strings: Int):
+        self.offsets.clear()
+        if self.end == self.start:
+            return
+        var n = (self.end - self.start) * strings
+        self.offsets.reserve(n + 1)
+        var pos = 0
+        for _ in range(n):
+            if len(data) - pos < 4:
+                return
+            # SAFETY: exactly four bytes of length are in range.
+            var length = Int(
+                data.unsafe_ptr()
+                .unsafe_offset(pos)
+                .unsafe_bitcast[UInt32]()
+                .unsafe_load[alignment=1]()
+            )
+            if length > len(data) - pos - 4:
+                return
+            self.offsets.append(pos)
+            pos += 4 + length
+        if pos == len(data):
+            self.offsets.append(pos)
+
+
 struct Column(Movable):
     var name: String
     var kind: UInt8
@@ -188,7 +225,7 @@ struct Output(Movable):
     var columns: List[Column]
     var strings: List[Int]
     var numeric: List[Int]
-    var matrix: List[UInt64]
+    var _parts: List[_Range]
     var chunks: List[_WrittenGroup]
     var offset: Int
     var total: Int
@@ -207,7 +244,7 @@ struct Output(Movable):
     ) raises:
         self.columns = []
         self.strings = []
-        self.matrix = []
+        self._parts = []
         self.numeric = []
         self.chunks = []
         self.offset = 4
@@ -216,6 +253,8 @@ struct Output(Movable):
         self.workers = workers
         self.count = 0
         self._failed = False
+        if workers < 1:
+            raise Error("Expected at least one output worker")
         if len(layout):
             var fields = names.split(",")
             if len(fields) != len(layout):
@@ -228,7 +267,6 @@ struct Output(Movable):
                     self.numeric.append(i)
             if not len(self.numeric):
                 raise Error("Expected numeric flow columns")
-            self.matrix = List[UInt64](capacity=GROUP_ROWS * len(self.numeric))
         self.file = open(path, "w")
         if len(layout):
             self.file.write_all("PAR1".as_bytes())
@@ -240,45 +278,6 @@ struct Output(Movable):
         if not self.count:
             return
         var cols = self.columns.unsafe_ptr()
-        var matrix = self.matrix.unsafe_ptr()
-        var n = self.count
-        var width = len(self.numeric)
-
-        var numeric = self.numeric.unsafe_ptr()
-        comptime tile = 2 * simd_width_of[DType.uint64]()
-
-        # SAFETY: every numeric column appears once. Its disjoint byte
-        # storage is stable through the join. The matrix has n full rows.
-        def copy_tile[lanes: Int](base: Int) {imm}:
-            comptime Target = MutPointer[UInt64, MutUntrackedOrigin]
-
-            def target(j: Int) {imm} -> Target:
-                var index = numeric.unsafe_offset(base + j)[]
-                ref col = cols.unsafe_offset(index)[]
-                col.data.resize(unsafe_uninit_length=n * 8)
-                return (
-                    col.data.unsafe_ptr()
-                    .unsafe_bitcast[UInt64]()
-                    .unsafe_origin_cast[MutUntrackedOrigin]()
-                )
-
-            var targets = Array[Target, lanes](fill_with=target)
-            for r in range(n):
-                comptime for j in range(lanes):
-                    targets[j].unsafe_store[alignment=1](
-                        r, matrix.unsafe_offset(r * width + base + j)[]
-                    )
-
-        def transpose(i: Int) {imm}:
-            var base = i * tile
-            if base + tile <= width:
-                copy_tile[tile](base)
-            else:
-                for j in range(base, width):
-                    copy_tile[1](j)
-
-        var tasks = ceildiv(width, tile)
-        distribute(transpose, tasks, min(tasks, self.workers))
 
         def encode(i: Int) {imm}:
             ref col = cols.unsafe_offset(i)[]
@@ -287,6 +286,9 @@ struct Output(Movable):
         distribute(
             encode, len(self.columns), min(self.workers, len(self.columns))
         )
+        self._publish()
+
+    def _publish(mut self) raises:
         for i in range(len(self.columns)):
             ref column = self.columns[i]
             if column.size < 0:
@@ -310,65 +312,174 @@ struct Output(Movable):
             )
             self.offset += size
             column.data.clear()
-        self.matrix.clear()
         self.total += self.count
         self.groups += 1
         self.count = 0
 
     def write(mut self, buf: RowBuffer) raises:
-        # If a page write or layout check fails after a partial column,
-        # neither retry the group nor append a footer over incomplete data.
+        # SAFETY: the single borrowed row buffer is live through the join.
+        self.write_batch(Span(unsafe_ptr=Pointer(to=buf), length=1))
+
+    def write_batch(
+        mut self, rows: ImmSpan[RowBuffer, _], expected: Optional[Int] = None
+    ) raises:
+        """Write consecutive buffers in order, even when they span several groups.
+        """
+        # Neither retry a partial column nor append a footer over incomplete data.
         if self._failed:
             raise Error("Output already failed")
         self._failed = True
-        self._write(buf)
+        if len(self.columns):
+            self._typed(rows, expected)
+        else:
+            for i in range(len(rows)):
+                if len(rows[i].data):
+                    self.file.write_all(Span(rows[i].data))
         self._failed = False
 
-    def _write(mut self, buf: RowBuffer) raises:
-        if not len(self.columns):
-            if len(buf.data):
-                self.file.write_all(Span(buf.data))
-            return
-        # Variable-length strings are already length-prefixed. The fixed
-        # fields form a dense matrix transposed by the compression workers.
-        var pos = 0
+    def _typed(
+        mut self, rows: ImmSpan[RowBuffer, _], expected: Optional[Int]
+    ) raises:
         var width = len(self.numeric)
-        var values = len(buf.numbers)
-        if values % width:
-            raise Error("Incomplete numeric row")
-        var rows = values // width
-        var start = 0
-        while start < rows:
-            var chunk = min(rows - start, GROUP_ROWS - self.count)
-            self.matrix.extend(
-                Span(buf.numbers)[start * width : (start + chunk) * width]
+        var variable = len(self.strings)
+        var count = len(rows)
+        var total = 0
+        while len(self._parts) < count:
+            self._parts.append(_Range())
+        for i in range(count):
+            var words = len(rows[i].numbers)
+            if words % width:
+                raise Error("Incomplete numeric row")
+            var n = words // width
+            var size = len(rows[i].data)
+            if n > Int.max - total or (variable and n > size // 4 // variable):
+                raise Error("Incomplete packed record")
+            if size and (not n or not variable):
+                raise Error("Extra string data")
+            self._parts[i].start = total
+            total += n
+            self._parts[i].end = total
+        if expected and total != expected.value():
+            raise Error("Unexpected typed row count")
+        if not total:
+            return
+
+        var buffers = rows.unsafe_ptr()
+        if variable:
+            var scan = self._parts.unsafe_ptr()
+
+            # SAFETY: each task indexes exactly one buffer. All string lengths
+            # must be validated before a single column is touched.
+            def inspect(i: Int) {imm}:
+                scan.unsafe_offset(i)[].index(
+                    Span(buffers.unsafe_offset(i)[].data), variable
+                )
+
+            distribute(inspect, count, min(count, self.workers))
+            for i in range(count):
+                ref part = self._parts[i]
+                var n = part.end - part.start
+                if n and len(part.offsets) != n * variable + 1:
+                    raise Error("Incomplete string or extra string data")
+
+        # A short run of adjacent columns shares the input cache lines.
+        # Leave several independent tasks per large schema.
+        comptime tile = min(4, simd_width_of[DType.uint64]())
+        var groups = ceildiv(width, tile)
+        var tasks = groups + variable
+        var first = 0
+        var begin = 0
+        while begin < total:
+            var parts = self._parts.unsafe_ptr()
+            var cols = self.columns.unsafe_ptr()
+            var numeric = self.numeric.unsafe_ptr()
+            var strings = self.strings.unsafe_ptr()
+            var finish = begin + min(total - begin, GROUP_ROWS - self.count)
+            while self._parts[first].end <= begin:
+                first += 1
+            var last = first + 1
+            while self._parts[last - 1].end < finish:
+                last += 1
+            var prefix = self.count
+            var size = prefix + (finish - begin)
+            var full = size == GROUP_ROWS
+
+            # SAFETY: each numeric column belongs to a single task. All source
+            # buffers and index arrays are immutable until distribute returns.
+            def fixed[lanes: Int](base: Int) {imm}:
+                # Each destination is a different column. Only the owning
+                # task resizes it, once, before taking its address. These
+                # pointers remain private to this call of fixed().
+                comptime Target = MutPointer[UInt64, MutUntrackedOrigin]
+
+                def target(j: Int) {imm} -> Target:
+                    ref col = cols.unsafe_offset(
+                        numeric.unsafe_offset(base + j)[]
+                    )[]
+                    col.data.resize(unsafe_uninit_length=size * 8)
+                    return (
+                        col.data.unsafe_ptr()
+                        .unsafe_bitcast[UInt64]()
+                        .unsafe_origin_cast[MutUntrackedOrigin]()
+                    )
+
+                var targets = Array[Target, lanes](fill_with=target)
+                for w in range(first, last):
+                    ref part = parts.unsafe_offset(w)[]
+                    var lo = max(part.start, begin)
+                    var hi = min(part.end, finish)
+                    var src = buffers.unsafe_offset(w)[].numbers.unsafe_ptr()
+                    for r in range(lo, hi):
+                        comptime for j in range(lanes):
+                            targets[j].unsafe_store[alignment=1](
+                                prefix + (r - begin),
+                                src.unsafe_offset(
+                                    (r - part.start) * width + base + j
+                                )[],
+                            )
+                if full:
+                    comptime for j in range(lanes):
+                        ref col = cols.unsafe_offset(
+                            numeric.unsafe_offset(base + j)[]
+                        )[]
+                        col.encode()
+
+            def gather(i: Int) {imm}:
+                if i < groups:
+                    var base = tile * i
+                    if base + tile <= width:
+                        fixed[tile](base)
+                    else:
+                        for col in range(base, width):
+                            fixed[1](col)
+                else:
+                    var index = i - groups
+                    ref col = cols.unsafe_offset(
+                        strings.unsafe_offset(index)[]
+                    )[]
+                    for w in range(first, last):
+                        ref part = parts.unsafe_offset(w)[]
+                        var lo = max(part.start, begin) - part.start
+                        var hi = min(part.end, finish) - part.start
+                        ref data = buffers.unsafe_offset(w)[].data
+                        for r in range(lo, hi):
+                            var j = r * variable + index
+                            col.data.extend(
+                                Span(data)[
+                                    part.offsets[j] : part.offsets[j + 1]
+                                ]
+                            )
+                    if full:
+                        col.encode()
+
+            var workers = (
+                min(tasks, self.workers) if full or finish - begin >= 128 else 1
             )
-            for _ in range(chunk):
-                for i in self.strings:
-                    if pos + 4 > len(buf.data):
-                        raise Error("Incomplete packed record")
-                    # SAFETY: the four-byte string length is in bounds.
-                    var src = buf.data.unsafe_ptr().unsafe_offset(pos)
-                    var length = (
-                        Int(
-                            src.unsafe_bitcast[UInt32]().unsafe_load[
-                                alignment=1
-                            ]()
-                        )
-                        + 4
-                    )
-                    if pos + length > len(buf.data):
-                        raise Error("Incomplete string")
-                    self.columns[i].data.extend(
-                        Span(buf.data)[pos : pos + length]
-                    )
-                    pos += length
-            start += chunk
-            self.count += chunk
-            if self.count == GROUP_ROWS:
-                self.flush_group()
-        if pos != len(buf.data):
-            raise Error("Extra string data")
+            distribute(gather, tasks, workers)
+            self.count = size
+            if full:
+                self._publish()
+            begin = finish
 
     def footer(self) raises -> List[UInt8]:
         var writer = CompactWriter(CompactLimits(max_bytes=Int(UInt32.max)))

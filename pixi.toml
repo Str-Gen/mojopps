@@ -47,6 +47,11 @@ description = "Check CPU and GPU windows, framing, memory limits and spills"
 cmd = "python tests/compare_io.py --backends cpu gpu && python tests/compare_output.py --backends cpu gpu"
 depends-on = ["build"]
 
+[tasks.test-pages]
+description = "Check direct column gathering, invalid batches and exact Parquet bytes"
+cmd = "mkdir -p build && mojo build --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src tests/test_pages.mojo -o build/test-pages && uv run --script tests/compare_pages.py build/test-pages"
+depends-on = ["deps"]
+
 [tasks.test-parquet]
 description = "Compare CPU Parquet output with RustiFlow and three readers"
 cmd = "uv run --script tests/compare_parquet.py"
@@ -119,7 +124,7 @@ cmd = "python -m unittest discover -s tests -p 'test_*.py'"
 
 [tasks.check]
 description = "Run all CPU checks"
-depends-on = ["test", "test-io", "test-parquet", "test-planner", "test-report", "test-decimal", "test-text", "test-history", "test-handoff", "test-channels"]
+depends-on = ["test", "test-io", "test-parquet", "test-pages", "test-planner", "test-report", "test-decimal", "test-text", "test-history", "test-handoff", "test-channels"]
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"

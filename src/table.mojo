@@ -322,10 +322,25 @@ struct Table[M: Metrics](Movable):
                 var cause = shard.live[j].flow.session.expired(ts, shard.policy)
                 shard.emit(j, cause if cause else SHUTDOWN)
 
+        var buffers = List[RowBuffer]()
+        if len(file.columns) and remaining:
+            buffers = List[RowBuffer](
+                length=count, fill_with=lambda i: RowBuffer()
+            )
         while offset < remaining:
             distribute(export_wave, count, workers)
-            for k in range(count):
-                shards.unsafe_offset(k)[].flush(file)
+            if len(buffers):
+                # Transfer completed buffers in shard order and return their
+                # allocations only after all column workers have joined.
+                for k in range(count):
+                    swap(shards.unsafe_offset(k)[].buf, buffers[k])
+                file.write_batch(Span(buffers))
+                for k in range(count):
+                    buffers[k].clear()
+                    swap(shards.unsafe_offset(k)[].buf, buffers[k])
+            else:
+                for k in range(count):
+                    shards.unsafe_offset(k)[].flush(file)
             offset += wave
         comptime if Self.M == Unsw:
             self.collect(file, True)

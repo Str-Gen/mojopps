@@ -105,8 +105,7 @@ def write_results[
 
             parallelize(format_part, workers, workers)
             start = stages.lap["format"](start)
-            for w in range(workers):
-                file.write(ptr.unsafe_offset(w)[])
+            file.write_batch(Span(chunks), count)
             pending = stages.lap["write"](start)
             if stages.enabled and base + width < n:
                 slot = width - slot

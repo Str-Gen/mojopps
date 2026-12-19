@@ -74,8 +74,10 @@ Rows generally follow shard or device completion order. Compare rows by
 value, allowing for floating-point rounding. UNSW-NB15 preserves its required
 connection order. Parquet uses required fields, UTC microsecond timestamps
 where specified by RustiFlow, Snappy compression and groups of up to 8,192
-rows. The writer projects typed values directly, transposes numeric tiles in
-parallel, and uses the pinned [Pyroquet](deps/pyroquet) flat writer and
+rows. Column workers gather typed values from the row buffers, compress
+each complete column and join before the writer publishes pages in schema
+order. See [measurements and checks](bench/results/export.md#gathering-parquet-columns).
+The writer uses the pinned [Pyroquet](deps/pyroquet) flat writer and
 [mojo-snappy](deps/mojo-snappy) codec.
 
 ## Capture and session semantics

@@ -201,3 +201,73 @@ and single- and multi-digit counts. The typed UTC column still receives
 the original signed microseconds. The control published full Parquet
 in 635.73 ± 33.45 ms. A null device measures the cost of producing the
 bytes and submitting writes, excluding durable media.
+
+## Gathering Parquet columns
+
+The earlier writer copied fixed fields to a second row-major matrix and
+appended string values on one thread. A transpose and a separate pool of
+compression tasks followed. Varying the transpose alone from one to eight
+columns per task took 657–703 ms for a million full rows on the H200 host.
+The fastest revision removed the intermediate matrix.
+
+Each buffer now contributes a consecutive interval of rows. Check the
+numeric width and expected row count, then build separate indexes of
+length-prefixed strings. Validate even the last buffer before modifying
+the first column. Each task gathers either one string column or a small
+group of adjacent numeric columns, treating doubles and timestamps as
+64-bit words. Its columns belong to that task until compression finishes.
+The single writer then emits pages in schema order. An incomplete group
+stays open across batches, including switches between CPU and GPU rows.
+
+The following experiment used the [resident probe](../persistent.mojo)
+above with `parquet` or `clean-parquet` in place of `csv`, 64 host
+workers, one H200 and 1,000,000 result rows. Values are median ± sample
+SD for nine timed publications after a warm-up. Input, grouping and
+process startup are outside this interval. Both variants use the same
+Snappy codec and null output device.
+
+| Column gathering | Full ms | Clean ms |
+|---|---:|---:|
+| Original matrix and separate compression | 657.16 ± 22.22 | 603.52 ± 18.75 |
+| Direct, one numeric column per task | 316.21 ± 15.64 | |
+| Direct, two | 287.17 ± 25.48 | |
+| Direct, four | 253.00 ± 26.31 | 234.71 ± 21.89 |
+| Direct, eight | 295.76 ± 20.40 | |
+
+Four adjacent fields reached 3.95 million full rows/s. With 16, 32 and
+48 workers the four-column medians were 417.55, 297.51 and 257.97 ms.
+The implementation caps the numeric group at the target's UInt64 SIMD
+width. It uses a scalar tail. Strings have their own tasks.
+
+For a separate complete CLI test each process read the same 100M-header
+capture three times and wrote full typed output. Both GPUs remained
+visible. Each setting ran once for warm-up and seven times in rotation.
+The pair used peer exchange. All records were decoded and aggregated on
+device. The common sorted CSV matched the CPU before timing.
+
+| H200s | Matrix wall s | Direct wall s | Matrix → direct wall Mpps | Direct pipeline Mpps |
+|---|---:|---:|---:|---:|
+| 1 | 3.9574 ± 0.1210 | 2.8623 ± 0.0255 | 75.81 → 104.81 | 172.02 |
+| 2 | 4.0515 ± 0.1479 | 2.7951 ± 0.0774 | 74.05 → 107.33 | 188.08 |
+
+These are matched prototypes with common split flow updates and an
+experimental text formatter. The direct prototype indexed strings in
+the GPU result formatting workers. The integrated version checks the
+buffers inside the writer and uses it for CPU shard batches too.
+Reproduce the two-device workload with the [100M fixture](windows.md).
+Use one GPU and omit the exchange option for the single-device run.
+
+```sh
+python bench/run.py build/headers.pcap --backends gpu --gpus 2 \
+  --gpu-exchange peer --require-gpu --io pread --threads 64 --window-mib 24 \
+  --gpu-stream-keys 1000000 --gpu-tile-mib 6144 --gpu-memory-mib 120000 \
+  --length-source wire --features rustiflow --output parquet --copies 3 --runs 7
+```
+
+`pixi run --locked test-pages` compares complete bytes for one, two, seven
+and 32 workers against serial output, then checks row order, UTF-8, UTC
+microseconds, NaN payloads and negative zero in PyArrow. It mixes single
+buffers, empty ranges and parallel batches over four groups. A malformed
+final buffer after a full group's worth of valid rows must leave the
+sink at its initial magic bytes. The differential tests separately check
+all projections against RustiFlow and three readers.
