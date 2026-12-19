@@ -283,6 +283,7 @@ range as well as the writable packet stores.
 
 ```sh
 pixi run --locked test-routing
+pixi run --locked test-clock
 pixi run --locked mojo build -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
     -I packages/flywheel/src bench/routing.mojo -o build/routing
 build/traffic build/backbone.bin 10000000 100000 -1 interleaved sampled 42 32 >build/ten.pcap

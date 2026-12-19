@@ -115,6 +115,11 @@ description = "Check bytewise ownership comparisons and bounded routing readback
 cmd = "mojo run -D ASSERT=all -I bench -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_routing.mojo"
 depends-on = ["deps"]
 
+[tasks.test-clock]
+description = "Replay split scan events and check scratch limits at every boundary"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_clock.mojo"
+depends-on = ["deps"]
+
 [tasks.test-chain]
 description = "Check rejection, repair, clock events and destination guards across blocks"
 cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_chain.mojo"
@@ -139,7 +144,7 @@ depends-on = ["test", "test-io", "test-parquet", "test-pages", "test-planner", "
 
 [tasks.check-gpu]
 description = "Run all accelerator checks"
-depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-group", "test-close", "test-publication", "test-routing", "test-long"]
+depends-on = ["test-gpu", "test-io-gpu", "test-parquet-gpu", "test-framing", "test-group", "test-close", "test-publication", "test-routing", "test-clock", "test-long"]
 
 [dependencies]
 max = ">=26.8.0,<26.9"

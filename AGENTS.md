@@ -48,6 +48,10 @@ the checked-out dependencies match the pinned commits.
   `--gpu-routing split` also parallelizes `ingest.mojo`. Reconcile
   clocks before projecting events onto both owners. A failed speculative
   read must replay the original descriptor before emitting any rows.
+  Run `pixi run --locked test-clock` when changing the scan summaries or
+  their readback. A maximum can skip work. Only an actual record in
+  capture order can advance the deadline. Account for the maxima and
+  any extra timestamp buffer together.
   Run `python tests/compare_multi.py` for repeated and trailing scans,
   collisions and host spill on both peer-capable and staged paths.
 

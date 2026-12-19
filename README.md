@@ -296,6 +296,14 @@ that range and rereads it from the exact position. Check `stream_repairs`
 for such retries and `discarded_records` for their discarded decoded
 prefixes. Normal record counters count each record once.
 
+The second reader recovers its clock once it has the first reader's
+final deadline. Each GPU block finds the latest timestamp in a group
+of records, four per thread. That lets the reader skip whole groups.
+If two groups cross a deadline within 32,768 records of each other and
+there is spare memory, the reader gathers up to 1 MiB of timestamps at
+a time. It checks every candidate group in input order. See the
+[clock measurements](bench/results/ownership.md#recovering-the-second-readers-clock).
+
 For detailed features, the GPU checks whether a session can continue
 through its whole range. It includes the last scan even if a skipped
 packet triggered that scan. When the check succeeds, one lane updates

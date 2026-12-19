@@ -199,3 +199,60 @@ control and 137,529,006,080 with overlap. Stage timers can overlap.
 The extra concurrency came with a longer read and exchange. These
 measurements cannot isolate contention from the change in worker
 allocation. We retained sequential tile reduction on the pair.
+
+## Recovering the second reader's clock
+
+The first reader determines when the second should next scan for
+expired flows. A skipped packet can trigger a scan. A timestamp that
+moves backwards can never undo an earlier trigger. Copying individual
+groups of records to the host works well when deadlines are sparse.
+With more frequent scans the host spends most of its time waiting
+for many short transfers.
+
+Each block now summarizes four planes of consecutive records. On the
+H200, 128 threads produce one maximum for 512 records. A group whose
+maximum reaches the current deadline needs a closer look. Two such
+groups within 32,768 records of each other trigger a switch to
+timestamp-only transfers, if the device has room for at least four
+extra groups. The scratch is capped at 1 MiB per side of the transfer.
+The maximum by itself never moves the deadline. The host still checks
+candidate timestamps in order and advances from each triggering record.
+When the gap widens the reader fetches one group again.
+
+The [routing probe](../hardware.md#routing-predecoded-packets) timed
+only the recovery step below, after restoring the packet buffers.
+All nine builds used the same two H200s, peer exchange and destination
+layout. Each verified both owners' sequences, including projected
+scans, before and after the measurements. The table shows medians
+and sample SD in milliseconds over 13 rounds after warmup. The control
+copied individual groups of 128 complete records. The remaining columns
+vary the number of records per group with the same bounded timestamp
+path. The eight 10M cases deliberately use microsecond intervals.
+The CLI accepts whole seconds. The 100M case uses its default 60 s.
+
+| Records | Interval µs | Scans | Control | 128 | 256 | 512 | 1,024 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10M | 10 | 100,000 | 503.927 ± 0.510 | 8.894 ± 0.621 | 9.225 ± 0.660 | 9.556 ± 0.756 | 10.492 ± 0.477 |
+| 10M | 100 | 10,000 | 64.469 ± 0.042 | 4.139 ± 0.857 | 9.816 ± 5.496 | 7.407 ± 1.287 | 12.660 ± 0.163 |
+| 10M | 1,000 | 1,000 | 6.603 ± 0.004 | 2.072 ± 0.012 | 2.155 ± 0.077 | 2.447 ± 0.201 | 2.955 ± 0.029 |
+| 10M | 2,500 | 400 | 2.635 ± 0.007 | 1.894 ± 0.010 | 1.891 ± 0.021 | 2.000 ± 0.012 | 2.196 ± 0.021 |
+| 10M | 5,000 | 200 | 1.497 ± 0.009 | 1.489 ± 0.007 | 1.678 ± 0.006 | 2.194 ± 0.010 | 3.161 ± 0.028 |
+| 10M | 10,000 | 100 | 0.853 ± 0.009 | 0.837 ± 0.004 | 0.912 ± 0.028 | 1.145 ± 0.016 | 1.638 ± 0.022 |
+| 10M | 50,000 | 20 | 0.325 ± 0.002 | 0.316 ± 0.004 | 0.297 ± 0.004 | 0.319 ± 0.007 | 0.402 ± 0.016 |
+| 10M | 100,000 | 10 | 0.270 ± 0.003 | 0.263 ± 0.001 | 0.228 ± 0.034 | 0.225 ± 0.004 | 0.257 ± 0.004 |
+| 100M | 60,000,000 | 1 | 1.588 ± 0.011 | 1.378 ± 0.004 | 1.065 ± 0.003 | 0.926 ± 0.006 | 0.830 ± 0.015 |
+
+The 512-record choice keeps most of the benefit at one deadline and
+avoids the worst slowdowns of 1,024 at intermediate densities. At 200
+scans it still costs an extra 0.70 ms. The same 512-record design with
+pageable scratch took 4.548 ± 0.013 ms at 1,000 scans. Requesting the
+full-sized registration reduced that to 2.447 ± 0.201 ms. Gathering
+timestamps starting at the first event with pageable scratch took
+4.577 ± 0.026 ms. Changes this small in the sparse case need a separate
+end-to-end comparison.
+
+Run `pixi run --locked test-clock` to check 112 shapes against a
+sequential replay. Each checks exact event indices, timestamps and
+the outgoing deadline with and without extra space, including one
+byte below the required capacities. Additional cases cover empty and
+malformed descriptors, prior ticks and an invalid interval.

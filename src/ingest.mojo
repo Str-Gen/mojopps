@@ -3,10 +3,10 @@
 from std.math import ceildiv
 from std.sys import size_of
 from max.algorithm import parallelize
-from max.gpu import WARP_SIZE, block_idx, thread_idx, global_idx
+from max.gpu import WARP_SIZE, block_idx, thread_idx
 from max.gpu.primitives import block
 from std.time import perf_counter
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, DeviceBuffer
 from backend import GPU, Staging, DecodePolicy
 from capture import Frame, Reader, Tick, MAX_SNAP, plausible
 from exchange import Buffer
@@ -282,18 +282,118 @@ struct Fragment(Movable):
 comptime _CLOCK_WIDTH = 4 * WARP_SIZE
 
 
+# Stride across consecutive planes. Every lane votes, even in the
+# last short range. One maximum covers all timestamps in this range.
+comptime _CLOCK_STEPS = 4
+comptime _CLOCK_RANGE = _CLOCK_WIDTH * _CLOCK_STEPS
+
+
 def _maxima(
     data: Bytes, maxima: MutPointer[Int64, MutUntrackedOrigin], n: UInt32
 ):
     """Include the timestamps of records whose packet decoder returned kind 0.
     """
-    var i = global_idx.x
+    var start = Int(block_idx.x) * _CLOCK_RANGE + Int(thread_idx.x)
     var ts = Int64.min
-    if i < Int(n):
-        ts = data.unsafe_bitcast[Packet]().unsafe_offset(i)[].ts
+    comptime for j in range(_CLOCK_STEPS):
+        var i = start + j * _CLOCK_WIDTH
+        if i < Int(n):
+            ts = max(ts, data.unsafe_bitcast[Packet]().unsafe_offset(i)[].ts)
     var latest = block.max[block_size=_CLOCK_WIDTH, broadcast=False](ts)
     if thread_idx.x == 0:
         maxima.unsafe_offset(block_idx.x)[] = latest
+
+
+# Two deadlines close together justify reading only timestamps across
+# adjacent blocks. Bound the scratch independently of the tile size.
+comptime _DENSE = (32 << 10) // _CLOCK_RANGE
+comptime _LIMIT = (1 << 20) // (size_of[Int64]() * _CLOCK_RANGE)
+
+
+def _gather_times(
+    data: Bytes,
+    times: MutPointer[Int64, MutUntrackedOrigin],
+    base: UInt32,
+    n: UInt32,
+):
+    var start = Int(block_idx.x) * _CLOCK_RANGE + Int(thread_idx.x)
+    comptime for j in range(_CLOCK_STEPS):
+        var i = start + j * _CLOCK_WIDTH
+        if i < Int(n):
+            times.unsafe_offset(i)[] = (
+                data.unsafe_bitcast[Packet]().unsafe_offset(Int(base) + i)[].ts
+            )
+
+
+def _download[
+    dtype: DType, //
+](
+    ctx: DeviceContext[],
+    dst: MutPointer[Scalar[dtype], _],
+    src: DeviceBuffer[dtype],
+) raises:
+    # Fence any partial transfer before unwinding the borrowed host storage.
+    try:
+        ctx.enqueue_copy(dst, src)
+    except err:
+        try:
+            ctx.synchronize()
+        except:
+            pass
+        raise err^
+    ctx.synchronize()
+
+
+def _frequent(
+    ctx: DeviceContext[],
+    mut chunk: Fragment,
+    maxima: List[Int64],
+    var i: Int,
+    var threshold: Int64,
+    interval: Int64,
+    span: Int,
+) raises:
+    # Reuse one bounded window for adjacent scan events. A host maximum
+    # only permits skipping a block. It never advances the deadline.
+    var times = ctx.enqueue_create_buffer[.int64](span * _CLOCK_RANGE)
+    var staging = Staging[Int64](ctx, len(times))
+    var values = staging.data.unsafe_ptr()
+    var last = i
+    while i < len(maxima):
+        if maxima[i] < threshold:
+            i += 1
+            continue
+        var base = i * _CLOCK_RANGE
+        var width = span if i - last <= _DENSE else 1
+        var count = min(width * _CLOCK_RANGE, chunk.records - base)
+        var groups = ceildiv(count, _CLOCK_RANGE)
+        ctx.enqueue_function[_gather_times](
+            chunk.packets,
+            times,
+            UInt32(base),
+            UInt32(count),
+            grid_dim=groups,
+            block_dim=_CLOCK_WIDTH,
+        )
+        staging.check_copy(ctx, count)
+        if count == len(times):
+            _download(ctx, values, times)
+        else:
+            var view = times.create_sub_buffer[.int64](0, count)
+            _download(ctx, values, view)
+        for k in range(groups):
+            if maxima[i + k] < threshold:
+                continue
+            last = i + k
+            for j in range(
+                k * _CLOCK_RANGE, min((k + 1) * _CLOCK_RANGE, count)
+            ):
+                var ts = values[unsafe_offset=j]
+                if ts >= threshold:
+                    chunk.ticks.append(Tick(base + j, ts))
+                    threshold = ts + interval
+        i += groups
+    chunk.next_scan = threshold
 
 
 def resolve_clocks(
@@ -304,7 +404,19 @@ def resolve_clocks(
     available: Int,
 ) raises -> Bool:
     """Recover the second range's scan clock after the first range joins."""
-    var blocks = ceildiv(chunk.records, _CLOCK_WIDTH)
+    if (
+        available < 0
+        or interval <= 0
+        or chunk.ticks
+        or chunk.records < 0
+        or chunk.records > Int(Int32.max)
+        or chunk.records > len(chunk.packets) // size_of[Packet]()
+    ):
+        return False
+    if not chunk.records:
+        chunk.next_scan = threshold
+        return True
+    var blocks = ceildiv(chunk.records, _CLOCK_RANGE)
     if blocks * size_of[Int64]() > available:
         return False
     var maxima = ctx.enqueue_create_buffer[.int64](blocks)
@@ -316,23 +428,34 @@ def resolve_clocks(
         block_dim=_CLOCK_WIDTH,
     )
     var host = List[Int64](unsafe_uninit_length=blocks)
-    ctx.enqueue_copy(host.unsafe_ptr(), maxima)
-    ctx.synchronize()
+    _download(ctx, host.unsafe_ptr(), maxima)
     # Scan only blocks that can cross the current threshold. Revisit
     # their timestamps in capture order because they can go backwards.
-    var batch = List[Packet](unsafe_uninit_length=_CLOCK_WIDTH)
+    var batch = List[Packet](unsafe_uninit_length=_CLOCK_RANGE)
     comptime stride = size_of[Packet]()
-    debug_assert(not len(chunk.ticks))
+    var room = (available // size_of[Int64]() - blocks) // _CLOCK_RANGE
+    var last = -_DENSE - 1
     for i in range(blocks):
         if host[i] < threshold:
             continue
-        var base = i * _CLOCK_WIDTH
-        var count = min(_CLOCK_WIDTH, chunk.records - base)
+        if i - last <= _DENSE and room >= 4:
+            _frequent(
+                ctx,
+                chunk,
+                host,
+                i,
+                threshold,
+                interval,
+                min(room, len(host) - i, _LIMIT),
+            )
+            return True
+        last = i
+        var base = i * _CLOCK_RANGE
+        var count = min(_CLOCK_RANGE, chunk.records - base)
         var part = chunk.packets.create_sub_buffer[.uint8](
             base * stride, count * stride
         )
-        ctx.enqueue_copy(batch.unsafe_ptr().unsafe_bitcast[UInt8](), part)
-        ctx.synchronize()
+        _download(ctx, batch.unsafe_ptr().unsafe_bitcast[UInt8](), part)
         for k in range(count):
             if batch[k].ts >= threshold:
                 chunk.ticks.append(Tick(base + k, batch[k].ts))
