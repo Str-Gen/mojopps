@@ -30,6 +30,24 @@ def history(keys=3):
     return block
 
 
+def changing_density():
+    """Follow a sparse pair of ranges with much denser windows, then shrink."""
+    data = bytearray(HEADER)
+    background = [frame(k, k % 2, proto=17) for k in range(500, 787)]
+    ordinal = 0
+    for size in (4096, 4096, 64, 64, 128, 128, 2048, 2048):
+        for _ in range((1 << 20) // size):
+            ts = ordinal * 511
+            packet = background[ordinal % len(background)]
+            if ordinal in (8193, 32805):
+                # Scans from a skipped packet, followed by a clock regression.
+                ts += 10_000_000
+                packet = b""
+            data.extend(record(ts, packet.ljust(size - 16, b"\0")))
+            ordinal += 1
+    return data
+
+
 def absent(seed):
     """A missing key can expire on an invalid frame in a different tile."""
     rng = random.Random(seed)
@@ -108,6 +126,8 @@ def verify(args, folder):
         stats = prove(absent(seed), ("absent", seed), ["-f", "rustiflow", *clocks], rust=True)
         if args.gpus == 2:
             assert min(int(stats[k]) for k in ("gpu0_packets", "gpu1_packets")) == 3, stats
+    prove(changing_density(), "changing density", ["-f", "rustiflow", *clocks],
+          rust=True, extra=["--io", "pread"])
     long_history = history()
     stats = prove(long_history, "wide history", ["-f", "rustiflow"], rust=True)
     assert int(stats["stream_promoted"]) == 3, stats
@@ -116,7 +136,14 @@ def verify(args, folder):
     assert count_stats["stream_files"] == "2", count_stats
     assert int(count_stats["rows"]) == 2 * int(stats["rows"]), count_stats
     prove(samples, "output overflow", ["-f", "basic", *clocks], 96, fallback="state code 3")
-    prove(history(97), "history overflow", keys=512, fallback="state code 2")
+    overflow = history(97)
+    prove(overflow, "history overflow", keys=512, fallback="state code 2")
+    # Two hot ranges first lend a persistent cursor to the host. A later
+    # burst of ordinary keys exhausts pages and must replay from byte zero.
+    hot = b"".join(record(i, frame(4301, i % 2, seq=7 * i, payload=b"abc").ljust(112, b"\0"))
+                   for i in range(16384))
+    prove(HEADER + hot + overflow[len(HEADER):], "history overflow after handoff", ["-f", "rustiflow"],
+          keys=512, fallback="state code 2", rust=True)
     prove(long_history, "memory budget", fallback="budget", extra=["--gpu-memory-mib", "2"])
     # Each tile fits. Only the accumulated cardinality exceeds the limit.
     fresh = HEADER + b"".join(

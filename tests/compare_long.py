@@ -66,6 +66,30 @@ def interleaved_histories():
     return data
 
 
+def dominant_history():
+    """A single host key with enough records to split its feature updates."""
+    data = bytearray(HEADER)
+    background = [frame(k, k % 2, proto=17) for k in range(500, 1012)]
+    for i in range(196608):
+        ts = 31 * i + (6_000_001 if i >= 83003 else 0)
+        if i % 4 == 3:
+            packet = background[(i // 4) % len(background)]
+        else:
+            visit = i - i // 4
+            # Start on a SYN+ACK, wrap both histories, repeat some
+            # intervals and change direction in the middle of a bulk.
+            side = (visit // 9) % 2
+            index = visit - (1 if visit % 31 == 4 else 0)
+            flags = 18 if not visit else 20 if visit == 100001 else 16
+            packet = frame(441, side, flags, (0xFFFFFF00 + index * 7) % (1 << 32),
+                           visit // 4, b"abc" if visit % 13 else b"", ipv6=True,
+                           window=visit % 1511)
+            if visit % 257 == 44:
+                ts -= 105
+        data.extend(record(ts, packet.ljust(112, b"\0")))
+    return data
+
+
 def check(args, folder):
     fixture = folder / "test.pcap"
     csv = folder / "out.csv"
@@ -144,6 +168,11 @@ def check(args, folder):
         stats = prove(["-f", "rustiflow", *clocks], 16, host=17 * 5201)
         assert stats["stream_host_runs"] == "17", stats
     command[command.index("--threads") + 1] = "4"
+    fixture.write_bytes(dominant_history())
+    for flags in (["-f", "rustiflow"], ["-f", "cic", "--drop-contaminant-features"],
+                  ["-f", "rustiflow", *clocks]):
+        only = prove(flags, 32, host=147456)
+        assert only["stream_host_runs"] == "1", only
     if args.limits and args.gpus == 1:
         for ways in (253, 254):
             fixture.write_bytes(boundary(4097, ways))
