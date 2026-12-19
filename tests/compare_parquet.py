@@ -5,7 +5,6 @@
 """Compare typed output to RustiFlow and cross-read every file with three readers."""
 
 import argparse
-import math
 import tempfile
 from pathlib import Path
 
@@ -15,6 +14,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from compare import (
+    compare_rows,
     program,
     device_options,
     DATA,
@@ -33,17 +33,10 @@ from compare import (
 
 def verify(expected, actual, label):
     def records(table):
-        rows = [tuple(row.values()) for row in table.to_pylist()]
-        return rows if "ct_srv_src" in table.column_names else sorted(rows)
+        return [tuple(row.values()) for row in table.to_pylist()]
 
     assert expected.schema == actual.schema, (label, expected.schema, actual.schema)
-    assert len(expected) == len(actual), (label, len(expected), len(actual))
-    for ref, row in zip(records(expected), records(actual)):
-        for name, a, b in zip(expected.column_names, ref, row):
-            if a != b:
-                assert isinstance(a, float) and math.isclose(
-                    a, b, rel_tol=0 if "timestamp" in name else 1e-12, abs_tol=1e-9
-                ), (label, name, a, b)
+    compare_rows(expected.column_names, records(expected), records(actual), label)
 
 
 def cross_read(path):

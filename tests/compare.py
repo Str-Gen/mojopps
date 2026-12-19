@@ -1,6 +1,7 @@
 """Differential integration tests. Only the test harness needs Python and Rust."""
 
 import argparse
+from collections import defaultdict, deque
 import csv
 import io
 import ipaddress
@@ -213,32 +214,102 @@ def mixed():
     return section("<", -60, 9, 61500123999) + section(">", 10, 0x8A, 2048)
 
 
+def _inexact(x):
+    return isinstance(x, float) or (isinstance(x, str) and any(c in x for c in ".eE"))
+
+
+def _difference(names, a, b):
+    for name, x, y in zip(names, a, b, strict=True):
+        if x == y:
+            continue
+        if _inexact(x) or _inexact(y):
+            # A relative tolerance on epoch times can hide milliseconds.
+            rel = 0 if "timestamp" in name.lower() else 1e-12
+            try:
+                if math.isclose(float(x), float(y), rel_tol=rel, abs_tol=1e-9):
+                    continue
+            except (TypeError, ValueError):
+                pass
+        return name, x, y
+    return None
+
+
+def _match_group(names, left, right):
+    """Cover both multisets. A close match can have more than one candidate."""
+    if len(left) != len(right):
+        return False
+    assigned = [-1] * len(left)
+    owner = [-1] * len(right)
+    for start, row in enumerate(left):
+        if owner[start] < 0 and not _difference(names, row, right[start]):
+            assigned[start] = owner[start] = start
+            continue
+        # A greedy choice can strand a later row. Find an alternating
+        # path to an unused row, then reverse assignments along the path.
+        queue = deque([start])
+        via = {}
+        while queue:
+            i = queue.popleft()
+            for j, candidate in enumerate(right):
+                if j in via or _difference(names, left[i], candidate):
+                    continue
+                via[j] = i
+                if owner[j] >= 0:
+                    queue.append(owner[j])
+                    continue
+                while j >= 0:
+                    i = via[j]
+                    owner[j] = i
+                    assigned[i], j = j, assigned[i]
+                break
+            else:
+                continue
+            break
+        else:
+            return False
+    return True
+
+
+def _match_unordered(names, left, right):
+    # A tiny difference in an early float can swap rows whose later
+    # flags differ. Restrict the search to matching exact fields.
+    exact = [i for i in range(len(names))
+             if not any(_inexact(row[i]) for rows in (left, right) for row in rows)]
+
+    def groups(rows):
+        result = defaultdict(list)
+        for row in rows:
+            result[tuple(row[i] for i in exact)].append(row)
+        return result
+
+    a, b = groups(left), groups(right)
+    return a.keys() == b.keys() and all(_match_group(names, a[k], b[k]) for k in a)
+
+
+def compare_rows(names, left, right, label):
+    assert len(left) == len(right), (label, len(left), len(right))
+    ordered = "ct_srv_src" in names
+    if not ordered:
+        left, right = sorted(left), sorted(right)
+    for a, b in zip(left, right, strict=True):
+        problem = _difference(names, a, b)
+        if problem:
+            if not ordered and _match_unordered(names, left, right):
+                return
+            raise AssertionError((label, a[0], *problem))
+
+
 def compare(expected, actual, label):
     def parse(data):
         rows = list(csv.reader(io.StringIO(data)))
         assert rows, label
         assert all(len(r) == len(rows[0]) for r in rows), (label, "row width")
-        ordered = "ct_srv_src" in rows[0]
-        return rows[0], rows[1:] if ordered else sorted(rows[1:])
+        return rows[0], rows[1:]
 
     header, left = parse(expected)
     names, right = parse(actual)
     assert header == names, (label, header, names)
-    assert len(left) == len(right), (label, len(left), len(right))
-    for a, b in zip(left, right):
-        for name, x, y in zip(header, a, b):
-            if x == y:
-                continue
-            if any(c in x + y for c in ".eE"):
-                try:
-                    # Epoch values can be large enough for a relative
-                    # tolerance to mask an entire millisecond.
-                    rel_tol = 0 if "timestamp" in name else 1e-12
-                    if math.isclose(float(x), float(y), rel_tol=rel_tol, abs_tol=1e-9):
-                        continue
-                except ValueError:
-                    pass
-            raise AssertionError((label, a[0], name, x, y))
+    compare_rows(header, left, right, label)
 
 
 def run(cmd, ok=True):
