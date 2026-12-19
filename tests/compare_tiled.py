@@ -73,6 +73,43 @@ def directions():
     return data
 
 
+def transitions(seed):
+    """Reuse and reopen keys on both sides of the short-run threshold."""
+    rng = random.Random(seed)
+    data = bytearray(HEADER)
+    seq = [[0xFFFFFF00, 0xFFFFFF40] for _ in range(4096)]
+    for tile, width in enumerate((1401, 191, 1024, 1025, 64, 4096, 43, 1023)):
+        for i in range(8192):
+            key = i % width
+            ts = 1_700_000_000_000_000 + tile * 720_000 + i * 41
+            if tile in (4, 7) and i == 500:
+                data.extend(record(ts + 9_000_000, bytes(112)))
+                continue
+            if key == 1 and tile == 3:
+                ts -= 5_500_000
+            side = rng.randrange(2)
+            payload = rng.choice((0, 0, 1, 2, 20, 32))
+            pos = seq[key][side]
+            if rng.randrange(8):
+                seq[key][side] = (pos + payload) & 0xFFFFFFFF
+            # Reopen previously closed keys with SYN+ACK and with bare
+            # data. Leave other keys in flight through the same tiles.
+            flags = 16
+            if i + width >= 8192 and key % 3 == 0:
+                flags = 4
+            elif i < width and key % 6 == 0:
+                flags = 18
+            elif key % 37 == 0 and i + width >= 8192:
+                flags = 17
+            packet = frame(
+                5000 + key, side, flags, pos, seq[key][1 - side], bytes(payload),
+                proto=17 if key % 7 == 4 else 6, ipv6=key % 5 == 0,
+                window=0 if i % 23 == 0 else rng.randrange(65536),
+            )
+            data.extend(record(ts + rng.randrange(200), packet.ljust(112, b"\0")))
+    return data
+
+
 def changing_density():
     """Follow a sparse pair of ranges with much denser windows, then shrink."""
     data = bytearray(HEADER)
@@ -173,6 +210,9 @@ def verify(args, folder):
     runs = directions()
     for schema in ("rustiflow", "cic"):
         prove(runs, ("directions", schema), ["-f", schema, *deadlines], rust=True)
+    for schema, seed in (("rustiflow", 315), ("cic", 10003)):
+        prove(transitions(seed), ("transitions", schema), ["-f", schema, *deadlines],
+              rust=True, extra=["--io", "pread"])
     density = changing_density()
     for label, budget in (("changing density", []), ("tight growth", ["--gpu-memory-mib", "104"])):
         prove(density, label, ["-f", "rustiflow", *clocks], rust=True,

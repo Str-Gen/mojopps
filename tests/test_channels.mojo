@@ -61,7 +61,7 @@ def check(proto: Int, same: Bool) raises:
     var b = a.copy()
     var private_a = a.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var private_b = b.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-    var slab = List[Packet](capacity=65536)
+    var slab = List[Packet](capacity=262144)
     var ticks = List[Tick]()
     var saved = UInt32(0)
     var count = Pointer(to=saved).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -73,7 +73,7 @@ def check(proto: Int, same: Bool) raises:
     var base = Int64(0)
     # Part of the capture moves backward. Later visits bridge gaps,
     # repeat a packet, grow new intervals and cross active periods.
-    for n in [1, 8191, 8192, 65536, 11, 16403]:
+    for n in [1, 8191, 8192, 65536, 262144, 11, 16403]:
         slab.clear()
         for i in range(n):
             var j = offset + i
@@ -159,4 +159,4 @@ def main() raises:
     for proto in [6, 134, 17, 1, 186]:
         check(proto, False)
         check(proto, True)
-    print("Ordered split updates agree through 60 batches in 10 streams")
+    print("Ordered split updates agree through 70 batches in 10 streams")

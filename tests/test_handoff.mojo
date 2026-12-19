@@ -87,6 +87,17 @@ def main() raises:
             mask.append(tag)
         for width in [1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 257, 526, 527, 528]:
             check(Span(mask), count, width)
+        if count == 1:
+            var single = List[UInt8](length=262145, fill=UInt8(LONG_TAG))
+            for n in [65535, 65536, 65537, 262143, 262144]:
+                check(Span(single), count, n)
+            single[262143] = UInt8(LONG_TAG + 1)
+            var one = List[UInt32](capacity=262144)
+            var unused = List[UInt8]()
+            assert_equal(
+                _select_tags(Span(single), count, 0, 262144, one, Span(unused)),
+                -1,
+            )
         if count == MAX_LONG:
             var many = List[UInt8](length=65537, fill=255)
             check(Span(many), count, 65536)
