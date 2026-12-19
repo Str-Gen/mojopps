@@ -272,6 +272,50 @@ final buffer after a full group's worth of valid rows must leave the
 sink at its initial magic bytes. The differential tests separately check
 all projections against RustiFlow and three readers.
 
+### Checking the shared writer
+
+Moving the string index into the writer lets CPU shards use the same
+ordered batch interface. The question was how much of the gain would
+survive checking the entire batch before collecting any column. A second
+pair of prototypes differed only in `device.mojo`, `table.mojo` and
+`parquet.mojo`. Both used the same experimental routing and compact flow
+state. The shared writer here predates the final optional row count,
+worker guard and range arithmetic checks.
+
+On one H200, the resident publication probe used one million rows from
+100M header records, a null sink and nine trials after warmup. These
+are milliseconds per export, median ± sample SD. The worker-only index
+is the earlier prototype measured again in the same session.
+
+| Projection | Workers | Matrix | Worker-only index | Shared writer |
+|---|---:|---:|---:|---:|
+| Full Parquet | 64 | 661.54 ± 31.87 | 275.99 ± 18.78 | 270.06 ± 19.47 |
+| Clean Parquet | 64 | 616.33 ± 35.62 | 259.98 ± 14.22 | 254.33 ± 17.78 |
+| Full Parquet | 16 | 716.25 ± 7.64 | 414.13 ± 9.06 | 456.62 ± 4.81 |
+| Full CSV | 64 | 101.10 ± 10.02 | 129.93 ± 16.62 | 112.89 ± 20.61 |
+
+For fresh processes use the command above with 3,072 MiB tiles and
+600,000 keys per owner on the pair. Keep one million keys on one card.
+The CPU case uses a single 10M-header file with 100,000 keys, automatic
+I/O (mapped here) and the same 64 workers. The sorted full CSV matched
+the CPU before the timed runs. Both peer and staged transport passed
+82 typed comparisons apiece. The table gives wall seconds over seven
+rotations after warmup, including startup, input and writing to the
+null sink.
+
+| Device | Full Parquet, matrix | Full Parquet, shared | Full CSV, matrix | Full CSV, shared |
+|---|---:|---:|---:|---:|
+| CPU | 0.3809 ± 0.0140 | 0.3345 ± 0.0121 | 0.2959 ± 0.0107 | 0.3048 ± 0.0112 |
+| One H200 | 3.7466 ± 0.0934 | 2.6664 ± 0.1214 | 2.1977 ± 0.0578 | 2.3300 ± 0.1146 |
+| Two H200s | 3.9449 ± 0.1259 | 3.0451 ± 0.1281 | 2.4664 ± 0.0722 | 2.5317 ± 0.0853 |
+
+The writer helped all three Parquet cases. The CSV medians moved in the
+opposite direction. For one H200 the CSV pipeline processed 227.2 and
+231.7 Mpps respectively. Keep the process cost in comparisons even when
+the difference originates outside the timed pipeline. At 16 workers
+the shared writer gave up 42.5 ms to the earlier index. The common checks
+and CPU reuse justify keeping a single implementation.
+
 ### Check a large typed export by column
 
 For a synthetic full RustiFlow workload with exactly one output per key,
