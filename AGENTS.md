@@ -52,7 +52,9 @@ the checked-out dependencies match the pinned commits.
   collisions and host spill on both peer-capable and staged paths.
 
 - Run `pixi run --locked test-framing` after changes to segment inspection
-  or rank calculation. Every lane participates in block scans. Reject
+  or rank calculation. Its chain test covers adjacent false starts across
+  a block boundary, a short destination and reuse after refusal.
+  Every lane participates in block scans. Reject
   the whole segment chain before any packet write on a bad link or
   insufficient room. The host may read ranks or reuse the scratch only
   after the stream has completed.

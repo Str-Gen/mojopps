@@ -115,8 +115,14 @@ description = "Check bytewise ownership comparisons and bounded routing readback
 cmd = "mojo run -D ASSERT=all -I bench -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_routing.mojo"
 depends-on = ["deps"]
 
+[tasks.test-chain]
+description = "Check rejection, repair, clock events and destination guards across blocks"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_chain.mojo"
+depends-on = ["deps"]
+
 [tasks.test-framing]
 cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_framing.mojo"
+depends-on = ["test-chain"]
 
 [tasks.test-planner]
 description = "Check GPU index and memory planning without an accelerator"
