@@ -3,13 +3,15 @@
 Use the [traffic workload guide](traffic.md) for reproducible mixed-size
 traffic, truncated captures, key skew and connection churn.
 
-
 For one small capture, start with the CPU. The 5090 won the larger tests,
 especially when the same context served multiple inputs. Payload size, key
 count, output volume and physical I/O all affect the result.
 
 See [practical ceilings](hardware.md) for native device, host and transfer
 probes, peer validation and independent capture scaling.
+
+[Independent requests](results/requests.md) measures four fresh processes,
+a combined CLI export and four separate exports with a shared GPU backend.
 
 ## Diagnosing the resident pipeline
 
