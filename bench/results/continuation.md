@@ -139,7 +139,7 @@ the legacy accessor. These numbers cannot measure hardware utilization.
 
 ```sh
 pixi run --locked mojo run -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
-    -I packages/flywheel/src bench/resources.mojo
+    -I deps/flywheel/src bench/resources.mojo
 ```
 
 ### Integrated comparison

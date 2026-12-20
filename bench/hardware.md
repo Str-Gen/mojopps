@@ -7,7 +7,7 @@ measurements. These are native Mojo kernels and MAX transfers.
 ```sh
 mkdir -p build
 pixi run --locked mojo build bench/ceilings.mojo -o build/ceilings
-pixi run --locked mojo build -I packages/flywheel/src bench/duplex.mojo -o build/duplex
+pixi run --locked mojo build -I deps/flywheel/src bench/duplex.mojo -o build/duplex
 build/ceilings host 16
 build/ceilings gpu 0
 build/ceilings gpu 1
@@ -117,7 +117,7 @@ headers in the [window study](results/windows.md).
 
 ```sh
 pixi run --locked mojo build -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
-  -I packages/flywheel/src bench/ordinal.mojo -o build/ordinal
+  -I deps/flywheel/src bench/ordinal.mojo -o build/ordinal
 python bench/independent.py build/headers.pcap --worker build/ordinal \
   --threads 32 --window-mib 24 --io pread --gpu-memory-mib 120000 \
   --gpu-stream-keys 1000000 --routed-keys 600000 --gpu-tile-mib 3072 \
@@ -285,7 +285,7 @@ range as well as the writable packet stores.
 pixi run --locked test-routing
 pixi run --locked test-clock
 pixi run --locked mojo build -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
-    -I packages/flywheel/src bench/routing.mojo -o build/routing
+    -I deps/flywheel/src bench/routing.mojo -o build/routing
 build/traffic build/backbone.bin 10000000 100000 -1 interleaved sampled 42 32 >build/ten.pcap
 build/routing build/ten.pcap 10000000 peer 13 10
 build/routing build/ten.pcap 10000000 staged 9 100

@@ -99,7 +99,7 @@ Read applicable `AGENTS.md`, README files, tests, benchmark documentation,
 manifests, locks, CI and relevant Git history before redesigning anything.
 Begin with [mojopps](README.md), [engineering invariants](AGENTS.md),
 [benchmark instructions](bench/README.md), [historical samples](bench/samples.csv),
-[Flywheel](packages/flywheel/README.md), [hardware probes](bench/hardware.md),
+[Flywheel](deps/flywheel/README.md), [hardware probes](bench/hardware.md),
 [measured ceilings](bench/machine.md), [traffic](bench/traffic.md) and
 [network scale](bench/results/network-scale.md). Review the seven other
 reports in `bench/results`. Check each sibling project's own conventions.
@@ -232,7 +232,7 @@ existing public fixture set and reference executable for differential tests.
 cd /work/resume-01
 mkdir -p build
 /usr/bin/time -f '%e sec %M KiB' mojo build -I deps/pyroquet/src \
-    -I deps/mojo-snappy/src -I packages/flywheel/src src/main.mojo -o build/control
+    -I deps/mojo-snappy/src -I deps/flywheel/src src/main.mojo -o build/control
 stat -c %s build/control
 sha256sum build/control
 REMOTE
@@ -435,11 +435,11 @@ an end-to-end benefit.
 
 ### Flywheel and io_uring
 
-Flywheel lives at `$M/packages/flywheel`. `dfb2d21` introduced a typed
+Flywheel is pinned at `$M/deps/flywheel`. `dfb2d21` introduced a typed
 two-context `DeviceLink`, `aeb3d0b` integrated transport into mojopps and
 `e002c7a` added registered `HostWindow` storage. Packet routing and micromojo
 both consume the transport. Its verified duplex probe reached about 737 GB/s
-peer and 50 GB/s staged. See the [package guide](packages/flywheel/README.md)
+peer and 50 GB/s staged. See the [package guide](deps/flywheel/README.md)
 and [probes](bench/hardware.md). Test smaller messages, dependency events,
 backpressure, slot reuse, concurrent readers, double/triple buffering,
 NUMA-local first touch, async cleanup and failure injection. Compare mmap,

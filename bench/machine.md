@@ -110,7 +110,7 @@ the application can execute independent work during those copies.
 
 ### Cost of the reusable transport
 
-[Flywheel's DeviceLink](../packages/flywheel/README.md#moving-buffers-between-two-gpus)
+[Flywheel's DeviceLink](../deps/flywheel/README.md#moving-buffers-between-two-gpus)
 at `dfb2d21` adds context and range checks, a producer fence and completion
 on each call. The low-level peer control batches independent copies of a
 fixed source and fences once at the end. The pinned control synchronizes

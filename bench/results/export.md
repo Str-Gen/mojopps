@@ -162,7 +162,7 @@ measures grouping and reduction.
 
 ```sh
 pixi run --locked mojo build -I src -I deps/pyroquet/src \
-  -I deps/mojo-snappy/src -I packages/flywheel/src bench/persistent.mojo \
+  -I deps/mojo-snappy/src -I deps/flywheel/src bench/persistent.mojo \
   -o build/persistent
 build/persistent build/headers.pcap 100000000 1000000 100000000 64 9 wire csv
 ```

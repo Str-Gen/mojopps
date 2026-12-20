@@ -4,3 +4,6 @@
 [submodule "deps/pyroquet"]
 	path = deps/pyroquet
 	url = https://github.com/idlab-discover/pyroquet.git
+[submodule "deps/flywheel"]
+	path = deps/flywheel
+	url = https://github.com/Str-Gen/flywheel.git

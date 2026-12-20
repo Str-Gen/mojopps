@@ -36,7 +36,7 @@ jobs:
           version: "0.13.12"
           enable-cache: false
       - name: Test Flywheel from source and as a package
-        working-directory: packages/flywheel
+        working-directory: deps/flywheel
         run: |
           pixi run --locked test
           pixi run --locked test-package

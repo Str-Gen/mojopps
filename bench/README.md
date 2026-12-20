@@ -217,7 +217,7 @@ LC_ALL=C sort build/reference.csv | sha256sum
 # 381011d3ee067353b62f6548de06fd597a9aa9e35abb71842dd902c37d85c364
 ```
 
-[Flywheel](../packages/flywheel/README.md#reproduce-the-throughput-test)
+[Flywheel](../deps/flywheel/README.md#reproduce-the-throughput-test)
 has a separate full-byte read and checksum benchmark for measuring the
 storage and transfer path.
 
@@ -273,7 +273,7 @@ The complete initial packet store must fit on device zero. With the
 
 ```sh
 pixi run --locked mojo build -I src -I deps/pyroquet/src \
-  -I deps/mojo-snappy/src -I packages/flywheel/src \
+  -I deps/mojo-snappy/src -I deps/flywheel/src \
   bench/resident.mojo -o build/resident
 build/resident build/outsize.pcap 117440512 262144 16 1 9 captured rustiflow none
 build/resident build/outsize.pcap 117440512 262144 64 2 9 captured rustiflow csv

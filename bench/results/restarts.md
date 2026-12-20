@@ -289,7 +289,7 @@ set -Ceuo pipefail
 pixi run --locked build-traffic
 pixi run --locked build
 pixi run --locked mojo build -O3 -I src -I deps/pyroquet/src \
-    -I deps/mojo-snappy/src -I packages/flywheel/src bench/index.mojo -o build/index
+    -I deps/mojo-snappy/src -I deps/flywheel/src bench/index.mojo -o build/index
 work=$(mktemp -d /dev/shm/restarts.XXXXXXXX)
 p="$work/random.pcap"
 build/traffic build/backbone.bin 10000000 100000 0 interleaved sampled 42 16 random >"$p"

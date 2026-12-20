@@ -22,8 +22,8 @@ the checked-out dependencies match the pinned commits.
   Keep the `Metrics` choice in sync with exported fields. If a new schema
   needs TCP intervals, check storage in both `Entry` and the GPU workspace,
   plus the CPU/GPU update paths and Float64 capability guard.
-- `packages/flywheel` builds independently. Its small transport API is
-  documented in [the package guide](packages/flywheel/README.md).
+- `deps/flywheel` builds independently. Its small transport API is
+  documented in [the package guide](deps/flywheel/README.md).
 - `rf-offline-processing` is the [upstream reference snapshot](rf-offline-processing/README.md).
   Its revision and original fixtures make differential tests reproducible.
 
@@ -126,7 +126,7 @@ the checked-out dependencies match the pinned commits.
 pixi run --locked test-io                 # CPU, no Rust toolchain required
 pixi run --locked check                   # CPU plus Rust and three Parquet readers
 pixi run --locked check-gpu               # requires an accelerator
-pixi run --manifest-path packages/flywheel/pixi.toml --locked test
+pixi run --manifest-path deps/flywheel/pixi.toml --locked test
 ```
 
 Use `mojo format` in the locked environment on changed Mojo files.

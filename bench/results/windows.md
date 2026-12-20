@@ -9,7 +9,7 @@ mixes. The normal Flywheel reader stays unchanged.
 
 ## Measure bytes once
 
-The [feed example](../../packages/flywheel/examples/feed.mojo) divides
+The [feed example](../../deps/flywheel/examples/feed.mojo) divides
 the file at whole windows. Each consumer owns two slots, checksums
 only its range and joins before timing stops. The numerator is logical
 file bytes. Lookahead bytes can cross the worker boundary. Reads and
@@ -26,11 +26,11 @@ pixi run --locked build-traffic
 set -C
 build/traffic build/backbone.bin 100000000 1000000 -1 interleaved sampled 42 32 >build/headers.pcap
 build/traffic build/backbone.bin 10000000 100000 0 interleaved sampled 42 32 random >build/bodies.pcap
-pixi run --manifest-path packages/flywheel/pixi.toml --locked build-feed
+pixi run --manifest-path deps/flywheel/pixi.toml --locked build-feed
 for first in 0 1; do
-    packages/flywheel/build/feed build/headers.pcap pread 24 64 1 3 262168 pinned "$first"
+    deps/flywheel/build/feed build/headers.pcap pread 24 64 1 3 262168 pinned "$first"
 done
-packages/flywheel/build/feed build/headers.pcap pread 24 32 2 3 262168 pinned 0
+deps/flywheel/build/feed build/headers.pcap pread 24 32 2 3 262168 pinned 0
 ```
 
 These measurements used tmpfs on the [two-H200 server](../machine.md),
@@ -119,7 +119,7 @@ these short fresh processes establish a sustained storage rate.
 ## Keeping a link through the last tile
 
 Each completed exchange drains every stream that can still touch its
-buffers. Keeping one [DeviceLink](../../packages/flywheel/README.md)
+buffers. Keeping one [DeviceLink](../../deps/flywheel/README.md)
 per file therefore allows the same registered addresses to serve the
 next tile. The two directions can grow independently up to 16 MiB each.
 A larger allocation replaces the old one only after completion. The
@@ -212,7 +212,7 @@ size there was no end-to-end win. The tiled CLI keeps positioned reads.
 
 ## Short duplex transfers
 
-The [Flywheel probe](../../packages/flywheel/README.md#short-transfers)
+The [Flywheel probe](../../deps/flywheel/README.md#short-transfers)
 checked 1,890 blocks from six implementations, 15 payload sizes and
 three directions. Every block checked destination values. All 12
 counter pairs collected at 1.5 and 2 MiB recorded zero additional

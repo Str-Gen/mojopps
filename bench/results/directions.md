@@ -127,7 +127,7 @@ must fit in device memory. Trial zero is warmup. Keep the corresponding
 
 ```bash
 pixi run --locked mojo build -O3 -I src -I deps/pyroquet/src \
-    -I deps/mojo-snappy/src -I packages/flywheel/src bench/persistent.mojo \
+    -I deps/mojo-snappy/src -I deps/flywheel/src bench/persistent.mojo \
     -o build/persistent
 build/persistent "$RAM/mixed.pcap" 100000000 1000000 25000000 16 11 wire
 build/persistent build/original.pcap 117440512 262144 29360128 16 11 captured

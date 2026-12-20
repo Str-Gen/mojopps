@@ -64,7 +64,7 @@ using the locked environment.
 ```sh
 pixi run --locked test-group
 pixi run --locked mojo build -I src -I deps/pyroquet/src \
-  -I deps/mojo-snappy/src -I packages/flywheel/src bench/persistent.mojo \
+  -I deps/mojo-snappy/src -I deps/flywheel/src bench/persistent.mojo \
   -o build/persistent
 build/persistent "$RAM/ten.pcap" 10000000 100000 10000000 32 11 wire
 build/persistent "$RAM/hundred.pcap" 100000000 1000000 25000000 32 11 wire

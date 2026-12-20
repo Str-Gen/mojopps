@@ -7,16 +7,16 @@ version = "0.1.0"
 
 [tasks.deps]
 description = "Fetch the pinned Mojo source dependencies if missing"
-cmd = "test -f deps/pyroquet/src/pyroquet/format/flat_writer.mojo && test -f deps/mojo-snappy/src/mojo_snappy/codec.mojo || git submodule update --init"
+cmd = "test -f deps/flywheel/src/flywheel/__init__.mojo && test -f deps/pyroquet/src/pyroquet/format/flat_writer.mojo && test -f deps/mojo-snappy/src/mojo_snappy/codec.mojo || git submodule update --init"
 
 [tasks.build]
 description = "Build the CLI for the visible host and accelerator"
-cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src src/main.mojo -o build/mojopps"
+cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src src/main.mojo -o build/mojopps"
 depends-on = ["deps"]
 
 [tasks.build-cpu]
 description = "Build the CPU-only CLI"
-cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src --target-accelerator=none src/main.mojo -o build/mojopps-cpu"
+cmd = "mkdir -p build && mojo build -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src --target-accelerator=none src/main.mojo -o build/mojopps-cpu"
 depends-on = ["deps"]
 
 [tasks.build-traffic]
@@ -64,12 +64,12 @@ depends-on = ["build", "reference"]
 
 [tasks.test-decimal]
 description = "Compare CSV numbers byte for byte with standard formatting"
-cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_decimal.mojo"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_decimal.mojo"
 depends-on = ["deps"]
 
 [tasks.test-text]
 description = "Check exact UTC, address and flag bytes and CSV fast paths"
-cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_text.mojo"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_text.mojo"
 depends-on = ["deps"]
 
 [tasks.test-long]
@@ -79,59 +79,59 @@ depends-on = ["build", "reference"]
 
 [tasks.test-handoff]
 description = "Check bounded gathers, stable key tags and paired worker failures"
-cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_handoff.mojo"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_handoff.mojo"
 depends-on = ["deps"]
 
 [tasks.test-channels]
 description = "Compare ordered feature and history updates across a single large run"
-cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_channels.mojo"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_channels.mojo"
 depends-on = ["deps"]
 
 [tasks.test-history]
 description = "Compare rotating TCP history with the ordered host list"
-cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I packages/flywheel/src tests/test_history.mojo"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/flywheel/src tests/test_history.mojo"
 
 [tasks.test-group]
 description = "Check GPU ranks, spill and capture order with both rank allocators"
-cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_group.mojo"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_group.mojo"
 depends-on = ["test-group-scalar"]
 
 [tasks.test-group-scalar]
-cmd = "mojo run -D ASSERT=all -D MOJOPPS_SCALAR_RANKS -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_group.mojo"
+cmd = "mojo run -D ASSERT=all -D MOJOPPS_SCALAR_RANKS -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_group.mojo"
 depends-on = ["deps"]
 
 [tasks.test-close]
 description = "Compare scalar and cooperative final copies, bounds and clock handling"
-cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_close.mojo"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_close.mojo"
 depends-on = ["deps"]
 
 [tasks.test-publication]
 description = "Verify result copy ownership and immediate reuse after an output failure"
-cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_publication.mojo"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_publication.mojo"
 depends-on = ["deps"]
 
 [tasks.test-routing]
 description = "Check bytewise ownership comparisons and bounded routing readback"
-cmd = "mojo run -D ASSERT=all -I bench -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_routing.mojo"
+cmd = "mojo run -D ASSERT=all -I bench -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_routing.mojo"
 depends-on = ["deps"]
 
 [tasks.test-clock]
 description = "Replay split scan events and check scratch limits at every boundary"
-cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_clock.mojo"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_clock.mojo"
 depends-on = ["deps"]
 
 [tasks.test-chain]
 description = "Check rejection, repair, clock events and destination guards across blocks"
-cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_chain.mojo"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_chain.mojo"
 depends-on = ["deps"]
 
 [tasks.test-framing]
-cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_framing.mojo"
+cmd = "mojo run -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_framing.mojo"
 depends-on = ["test-chain"]
 
 [tasks.test-planner]
 description = "Check GPU index and memory planning without an accelerator"
-cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I packages/flywheel/src tests/test_planner.mojo"
+cmd = "mojo run --target-accelerator=none -D ASSERT=all -I src -I deps/pyroquet/src -I deps/mojo-snappy/src -I deps/flywheel/src tests/test_planner.mojo"
 depends-on = ["deps"]
 
 [tasks.test-report]

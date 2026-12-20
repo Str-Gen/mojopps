@@ -3,14 +3,14 @@
 Extract bidirectional flows from offline pcap and pcapng captures in Mojo 1.3
 and MAX 26.8. The CPU and GPU backends share one packet decoder, TCP session
 model and set of output projections. The executable runs without Python or
-Rust. [Flywheel](packages/flywheel) provides the reusable file-to-accelerator
+Rust. [Flywheel](https://github.com/Str-Gen/flywheel) provides the reusable file-to-accelerator
 path. The [RustiFlow snapshot](rf-offline-processing/README.md) supplies a
 reference executable for differential tests.
 
 ## Start here
 
 Build with Pixi on Linux x86-64, Linux AArch64 or macOS on Apple silicon.
-The locked build fetches the two Git submodules when missing. A GPU build
+The locked build fetches the three Git submodules when missing. A GPU build
 needs a supported accelerator visible to the compiler. To deploy without
 an accelerator, run `pixi run --locked build-cpu` and use `build/mojopps-cpu`.
 
@@ -398,7 +398,7 @@ on a shared filesystem. Explicit `mmap`, `pread`, `uring` and `direct` modes are
 requests Linux `O_DIRECT` and requires filesystem support. The discrete
 path stages through registered host pages where available and transfers
 once per raw window. It does not perform storage-to-VRAM peer DMA.
-See [Flywheel's API and measurements](packages/flywheel/README.md).
+See [Flywheel's API and measurements](deps/flywheel/README.md).
 
 ## Verification and performance
 

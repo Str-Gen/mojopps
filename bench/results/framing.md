@@ -61,7 +61,7 @@ variability. The best mixed rate rose by 2%. A single local build took
 The first prototype used a MAX HostBuffer for the block summaries. It
 raised the 16 MiB mixed median from 1.3524 to 2.0748 s. An Nsight
 Systems trace showed 523 ms in the first pinned allocation. An isolated
-[allocation test](../../packages/flywheel/README.md#fresh-process-allocation-measurements)
+[allocation test](../../deps/flywheel/README.md#fresh-process-allocation-measurements)
 reproduced that delay. Ordinary pageable lists avoided the large
 allocation but left the transfer on the critical path. A manually
 registered list had to reserve excess storage and retain its original

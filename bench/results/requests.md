@@ -93,7 +93,7 @@ The first line gives the cold timings in seconds. The next two lines
 show how much initialization persists after releasing both contexts.
 
 ```sh
-pixi run --locked mojo build -I src -I packages/flywheel/src bench/context.mojo -o build/context
+pixi run --locked mojo build -I src -I deps/flywheel/src bench/context.mojo -o build/context
 for i in $(seq 0 11); do
     modes="serial parallel"
     if [ $((i % 2)) -eq 1 ]; then modes="parallel serial"; fi
@@ -109,7 +109,7 @@ Use an accelerator build and a new checkpoint file per invocation.
 ```sh
 pixi run --locked build
 pixi run --locked mojo build -I src -I deps/pyroquet/src -I deps/mojo-snappy/src \
-  -I packages/flywheel/src bench/requests.mojo -o build/requests
+  -I deps/flywheel/src bench/requests.mojo -o build/requests
 python tests/compare_requests.py
 python bench/bursts.py --threads 64 --window-mib 24 --gpu-tile-mib 384 \
   --gpu-memory-mib 120000 --gpu-stream-keys 100000 --runs 7 --copies 2 \
