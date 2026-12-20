@@ -402,6 +402,11 @@ See [Flywheel's API and measurements](packages/flywheel/README.md).
 
 ## Verification and performance
 
+[CI](.github/workflows/ci.yml) runs the Flywheel source and package tests
+and the full CPU `check` task on Linux x86-64. The `mojopps-linux-64` artifact
+contains the CPU executable in a tarball, its SHA256 checksum and the source
+commit. Accelerator checks require separate hardware.
+
 ```sh
 pixi task list
 pixi run --locked check
