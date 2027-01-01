@@ -73,7 +73,7 @@ stat -c '%s %n' /work/data/above.pcap
 sha256sum build/fp8 /work/base/build/c844427 /work/base/build/backbone.bin
 REMOTE
 cd "$M"
-for repo in "$M" "$P/rustiflow" "$D"/{balsa,pyre,io_uring,pyroquet,micromojo,kindling} "$E"/{io_uring,io-perf}; do
+for repo in "$M" "$P/rustiflow" "$D"/{balsa,io_uring,pyroquet,micromojo,kindling} "$E"/{io_uring,io-perf}; do
     printf '\n%s\n' "$repo"
     git -C "$repo" status --short --branch
     git -C "$repo" log -1 --oneline
@@ -114,7 +114,7 @@ Modular checkout at `$M/build/modular`, tag `max/v26.8.0` revision
 `Mojo/stdlib/std` and the MAX GPU host and driver sources. Confirm API
 behavior with small programs.
 
-* Leave **Moxie completely untouched**. Leave SLICES and shared drivers alone.
+* Leave SLICES and shared drivers alone.
   Do not disrupt other workloads, modify profiling permissions or bypass
   scheduling or container restrictions. Use sudo only inside the authorized
   allocation when genuinely needed.
@@ -460,28 +460,16 @@ and lifetime coverage. Look for an optional Flywheel adapter with one ABI
 definition. Test real io_uring on authorized local Linux when available.
 The GPULab container can verify fallback only.
 
-### Balsa and Pyre
+### Balsa
 
 Balsa `c29192a → b3aa16b → c030a59 → 1bd7aa5` has the migration,
 origin-tracked packed Treelite views and bulk span copies. Review
 `docs/benchmarks/packed-views.md`. Locked checks, docs, source and packaged
 consumers, Treelite 4.6.1 and 4.8.1 interoperability, eight framework imports
 and conda builds passed. Benchmark validation, loading, editing, writer
-round trips, full numerical type coverage and memory. Test a direct Pyre
+round trips, full numerical type coverage and memory. Test a direct
 consumer of checked borrowed views with explicit storage lifetime and
 compare with owned materialization.
-
-Pyre `a2f29a6 → ccf0680 → 1de0c80` includes reproducible Balsa/NuMojo
-preparation, Kindling generation, two-device row sharding, CPU FP64
-interleaving and cached output slots. Read `tools/prepare_balsa.py`,
-`docs/first-prediction.md` and `docs/gpu-benchmarking.md`. The pinned Balsa
-base plus patch and NuMojo 0.12.0 build `mojo130_cc7517d_2` make builds
-reproducible. Test newer Balsa in isolation before changing either pin.
-Locked `check-all`, GPU and packaged workers and conda builds passed.
-The 1,024-tree, 131,072-row case reached about 95.5% strong and 99.3%
-weak efficiency. Review `$E/replicas.py` with `$E/results/replicas-h200`
-and `replicas-h200-large`, `$E/pyFirstSummary.py` and `$E/genperf.py`.
-Remote trees include `/work/pyre-pair`, `/work/pfirst` and `/work/integrated`.
 
 Sweep balanced, irregular and deep ensembles across tree count, width,
 precision, batch and features. Test layout, divergence, cooperative traversal,
@@ -541,10 +529,10 @@ Kindling `26c2d5f → e4ca762 → 929b9e2 → c9133a5` now supports deterministi
 caller-owned ranges, joined CPU generation and optional MAX device fills.
 Check `test`, `test-package`, `test-parallel`, `test-gpu` and `test-max-package`
 in the locked environment. Review `$E/kgreport.py`, `$E/kg7-dev-*`,
-`$E/results/kg-h*` and the Pyre `gen-integrated-*.details.json` checks.
+`$E/results/kg-h*`.
 Test bitwise agreement across offset, odd tail, worker count, seed, device
 and shard boundaries. Benchmark direct device batches with real consumers.
-Explore shared generation for Pyre, micromojo, Pyroquet and network tests
+Explore shared generation for micromojo, Pyroquet and network tests
 where it fits. Keep unrelated traffic semantics independent.
 
 ### RustiFlow and GPULab
