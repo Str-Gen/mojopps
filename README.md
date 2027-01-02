@@ -6,14 +6,14 @@ The CLI runs on the CPU by default. A supported GPU can speed up large captures.
 
 ## Install the Linux CPU package
 
-On Linux x86-64 with glibc 2.34 or newer, download and unzip the
-`mojopps-linux-64` artifact from a [CI run](https://github.com/Str-Gen/mojopps/actions/workflows/ci.yml)
-that contains a `.conda` package. In the extracted directory, run the following
-with [Pixi](https://pixi.sh/) installed.
+On Linux x86-64 with glibc 2.34 or newer, download the
+[0.1.0 CPU package](https://github.com/Str-Gen/mojopps/releases/download/v0.1.0/mojopps-0.1.0-h15fe421_0.conda)
+and [SHA256SUMS](https://github.com/Str-Gen/mojopps/releases/download/v0.1.0/SHA256SUMS)
+to the same directory. With [Pixi](https://pixi.sh/) installed, run
 
 ```sh
 sha256sum -c SHA256SUMS
-pixi global install --path ./mojopps-*.conda -c conda-forge -c https://conda.modular.com/max
+pixi global install --path ./mojopps-0.1.0-h15fe421_0.conda -c conda-forge -c https://conda.modular.com/max
 mojopps --version
 mojopps --help
 mojopps capture.pcap > flows.csv

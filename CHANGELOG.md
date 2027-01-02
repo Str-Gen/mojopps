@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## [0.1.0](https://github.com/Str-Gen/mojopps/releases/tag/v0.1.0) (2027-01-02)
 
 First release of mojopps, a command-line tool for extracting bidirectional
 flows from offline pcap and pcapng captures.
