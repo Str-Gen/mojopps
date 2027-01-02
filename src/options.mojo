@@ -10,16 +10,45 @@ from export import Projection
 from device import DeviceStats
 from ingest import Fragment
 
-comptime HELP = """mojopps [options] [pcap] FILE...
-  Multiple captures share one output header and close flows at each file boundary.
-  --backend cpu|gpu              Default cpu
-  -f, --features NAME            rustiflow (default), basic, cidds, cic, nfstream, custom, unsw-nb15
-  -o, --output csv|parquet|print|none    Default print to stdout
-  --export-path PATH             Write output to PATH (overwrites it)
-  --no-header                    Suppress column names
+comptime VERSION = "mojopps 0.1.0"
+comptime HELP = """Extract bidirectional flows from pcap and pcapng captures.
+
+Usage: mojopps [options] [pcap] FILE...
+Each file closes its own flows. Multiple files share one output header.
+Use -- before filenames that start with a dash.
+
+Examples:
+  mojopps -f basic capture.pcap > flows.csv
+  mojopps -o parquet --export-path flows.parquet a.pcap b.pcapng
+  mojopps -o none --stats capture.pcap
+
+Output:
+  -f, --features NAME            rustiflow (default), basic, cidds, cic,
+                                 nfstream, custom, unsw-nb15
+  -o, --output FORMAT            csv (default), parquet, none or print (CSV)
+  --export-path PATH             Overwrite PATH (default: stdout)
+  --no-header                    Omit CSV column names
   --drop-contaminant-features    Use RustiFlow's clean projection
-  --io auto|mmap|uring|direct|pread      File transport (default auto)
+  --stats                        Write timings and counts to stderr
+
+Capture and sessions:
   --length-source captured|wire  Infer missing byte counts only with wire
+  --active-timeout S             Default 3600 seconds
+  --idle-timeout S               Default 120 seconds
+  --expiration-check-interval S  Default 60 seconds
+  --early-export S               Emit cumulative snapshots
+
+Execution:
+  --io MODE                      auto (default), mmap, uring, direct or pread
+  --window-mib N                 Staging window size, default 8 MiB
+  --threads N                    Host workers (default physical cores)
+  --batch N                      Maximum records per window
+  -h, --help                     Show this help
+  -V, --version                  Show the version"""
+
+comptime GPU_HELP = """  --backend cpu|gpu              Default cpu
+
+GPU options:
   --gpus 1|2                     Devices for resident GPU reduction (default 1)
   --gpu-decode auto|host|device   Decoder for the resident GPU path
   --gpu-routing mirror|compact|split   Owner routing policy for two devices
@@ -29,15 +58,33 @@ comptime HELP = """mojopps [options] [pcap] FILE...
   --gpu-stream-keys N            Keep state for N distinct keys per GPU across tiles
   --gpu-tile-mib N               Target per-reader tile, a multiple of --window-mib
   --gpu-partitions N             Minimum key partitions (power of two, default auto)
-  --window-mib N                 Staging window size, default 8 MiB
-  --threads N                    Host workers (default physical cores)
-  --batch N                      Maximum records per window
-  --active-timeout S             Default 3600 seconds
-  --idle-timeout S               Default 120 seconds
-  --expiration-check-interval S   Default 60 seconds
-  --early-export S               Emit cumulative snapshots
-  --profile                      Serialize resident GPU stages and time them
-  --stats                        Write timings and counts to stderr"""
+  --profile                      Serialize resident GPU stages and time them"""
+
+
+def _value(
+    args: Span[StaticString, ImmStaticOrigin], i: Int
+) raises -> StaticString:
+    if (
+        i == len(args)
+        or args[i] == ""
+        or args[i].startswith("--")
+        or args[i] == "-f"
+        or args[i] == "-o"
+    ):
+        raise Error(String("Missing value for ", args[i - 1]))
+    return args[i]
+
+
+def _integer(args: Span[StaticString, ImmStaticOrigin], i: Int) raises -> Int:
+    var value = _value(args, i)
+    try:
+        return Int(value)
+    except:
+        raise Error(
+            String(
+                "Expected an integer for ", args[i - 1], ", got '", value, "'"
+            )
+        )
 
 
 struct Options(Movable):
@@ -115,26 +162,35 @@ struct Options(Movable):
             elif not arg.startswith("-"):
                 self.inputs.append(String(arg))
             else:
-                if i == len(args):
-                    raise Error(String("Missing value for ", arg))
-                ref v = args[i]
-                i += 1
                 match arg:
                     case "--backend":
+                        var v = _value(args, i)
+                        if v != "cpu" and v != "gpu":
+                            raise Error(
+                                String(
+                                    "Unknown backend '",
+                                    v,
+                                    "'. Choose cpu or gpu",
+                                )
+                            )
                         self.backend = String(v)
                     case "--io":
+                        var v = _value(args, i)
                         self.io = String(v)
                     case "--length-source":
+                        var v = _value(args, i)
                         if v != "captured" and v != "wire":
                             raise Error("Choose captured or wire for lengths")
                         self.use_wire = v == "wire"
                     case "--gpu-decode":
+                        var v = _value(args, i)
                         self.decoder = DecodePolicy(v)
                     case "--gpus":
-                        self.gpus = Int(v)
+                        self.gpus = _integer(args, i)
                         if self.gpus != 1 and self.gpus != 2:
                             raise Error("Choose one or two devices")
                     case "--gpu-routing":
+                        var v = _value(args, i)
                         routing = True
                         if v != "mirror" and v != "compact" and v != "split":
                             raise Error(
@@ -143,32 +199,33 @@ struct Options(Movable):
                         self.compact = v != "mirror"
                         self.split = v == "split"
                     case "--gpu-exchange":
+                        var v = _value(args, i)
                         if v != "auto" and v != "staged" and v != "peer":
                             raise Error(
                                 "Choose auto, peer or staged for exchange"
                             )
                         self.exchange = String(v)
                     case "--gpu-memory-mib":
-                        var mib = Int(v)
+                        var mib = _integer(args, i)
                         if mib < 1 or mib > (Int.max >> 20):
                             raise Error("Invalid GPU memory budget")
                         self.budget = mib << 20
                     case "--gpu-stripes":
-                        self.stripes = Int(v)
+                        self.stripes = _integer(args, i)
                         if self.stripes < 1 or self.stripes > 128:
                             raise Error("Use 1 to 128 GPU stripes")
                     case "--gpu-stream-keys":
-                        self.stream_keys = Int(v)
+                        self.stream_keys = _integer(args, i)
                         if self.stream_keys < 1 or self.stream_keys > 1 << 26:
                             raise Error(
                                 "Use 1 to 67108864 stream keys per owner"
                             )
                     case "--gpu-tile-mib":
-                        self.tile = Int(v)
+                        self.tile = _integer(args, i)
                         if self.tile < 1 or self.tile > 65536:
                             raise Error("Use a tile of 1 to 65536 MiB")
                     case "--gpu-partitions":
-                        self.partitions = Int(v)
+                        self.partitions = _integer(args, i)
                         if (
                             self.partitions < 1
                             or self.partitions > 128
@@ -179,16 +236,17 @@ struct Options(Movable):
                                 " partitions"
                             )
                     case "--window-mib":
-                        self.window = Int(v)
+                        self.window = _integer(args, i)
                         if self.window < 1 or self.window > 1024:
                             raise Error("Window size must be 1 to 1024 MiB")
                     case "--threads":
-                        self.workers = Int(v)
+                        self.workers = _integer(args, i)
                     case "--batch":
-                        self.batch = Int(v)
+                        self.batch = _integer(args, i)
                         if self.batch < 1 or self.batch > 16777216:
                             raise Error("Batch must be between 1 and 16777216")
                     case "-f" | "--features":
+                        var v = _value(args, i)
                         self.projection.schema = -1
                         for j in range(comptime (len(NAMES))):
                             if v == global_constant[NAMES]()[j]:
@@ -196,6 +254,7 @@ struct Options(Movable):
                         if self.projection.schema < 0:
                             raise Error(String("Unknown feature set ", v))
                     case "-o" | "--output":
+                        var v = _value(args, i)
                         if (
                             v != "csv"
                             and v != "print"
@@ -206,9 +265,10 @@ struct Options(Movable):
                         self.projection.discard = v == "none"
                         self.projection.binary = v == "parquet"
                     case "--export-path":
+                        var v = _value(args, i)
                         self.path = String(v)
                     case "--active-timeout" | "--idle-timeout" | "--expiration-check-interval" | "--early-export":
-                        var seconds = Int64(Int(v))
+                        var seconds = Int64(_integer(args, i))
                         if seconds < 0 or seconds > 4294967295:
                             raise Error("Seconds out of range")
                         var us = seconds * 1_000_000
@@ -224,6 +284,7 @@ struct Options(Movable):
                             self.scan = us
                     case _:
                         raise Error(String("Unknown option ", arg))
+                i += 1
         if not len(self.inputs):
             raise Error("Missing input capture")
         if (self.decoder.host or self.decoder.device) and self.backend != "gpu":
@@ -270,7 +331,7 @@ struct Options(Movable):
         if self.exchange != "auto" and self.gpus != 2:
             raise Error("--gpu-exchange requires --gpus 2")
         if self.workers < 1 or self.workers > 256:
-            raise Error("Use 1 to 256 workers")
+            raise Error("Use 1 to 256 workers for --threads")
         if (
             self.policy.early
             and self.policy.early >= self.policy.active - 1_000_000

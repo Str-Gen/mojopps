@@ -2,8 +2,8 @@
 
 from parquet import Output, RowBuffer
 
-from options import HELP, Options, Report
-from std.sys import argv, stderr, size_of
+from options import GPU_HELP, HELP, VERSION, Options, Report
+from std.sys import argv, exit, stderr, size_of
 from std.time import perf_counter
 from backend import (
     CPU,
@@ -752,11 +752,7 @@ def run[D: Decoder, //](opt: Options, decoder: D) raises:
         process[Detailed, D](opt, decoder)
 
 
-def main() raises:
-    var args = argv()
-    if len(args) == 1 or args[1] == "--help" or args[1] == "-h":
-        print(HELP)
-        return
+def _execute(args: Span[StaticString, ImmStaticOrigin]) raises:
     var opt = Options(args)
     if opt.backend == "cpu":
         run(opt, CPU())
@@ -768,6 +764,37 @@ def main() raises:
                 print("device_init_s", perf_counter() - start, file=stderr)
             run(opt, gpu)
         else:
-            raise Error("GPU unavailable in this build")
+            raise Error(
+                "GPU unavailable in this build. Run 'pixi run --locked build'"
+                " from source with a visible GPU and use build/mojopps."
+            )
+
+
+def _help():
+    print(HELP)
+    comptime if GPU_ENABLED:
+        print(GPU_HELP)
     else:
-        raise Error("Choose --backend cpu or gpu")
+        print("  --backend cpu                  CPU-only build")
+
+
+def main():
+    var args = argv()
+    if len(args) == 1:
+        _help()
+        return
+    for i in range(1, len(args)):
+        if args[i] == "--":
+            break
+        if args[i] == "--help" or args[i] == "-h":
+            _help()
+            return
+        if args[i] == "--version" or args[i] == "-V":
+            print(VERSION)
+            return
+    try:
+        _execute(args)
+    except e:
+        print("mojopps:", e, file=stderr)
+        print("Run 'mojopps --help' for usage.", file=stderr)
+        exit(1)

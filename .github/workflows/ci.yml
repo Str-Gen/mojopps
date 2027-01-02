@@ -42,21 +42,32 @@ jobs:
           pixi run --locked test-package
       - name: Run CPU checks against RustiFlow and three Parquet readers
         run: pixi run --locked check
-      - name: Build and smoke-test the CPU CLI
-        run: |
-          pixi run --locked build-cpu
-          build/mojopps-cpu -f basic --stats rf-offline-processing/rustiflow/tests/data/nmap_tcp_syn_version_two_if.pcapng > build/smoke.csv
-          test -s build/smoke.csv
-      - name: Record build outputs, checksums and source revision
+      - name: Build the Linux CPU package and run its installation tests
+        run: pixi run --locked -e packaging conda-build
+      - name: Verify the downloadable package outside the checkout
         shell: bash
         run: |
-          mkdir -p dist
-          tar -czf dist/mojopps-cpu.tar.gz -C build mojopps-cpu
-          cd dist
-          sha256sum ./* > SHA256SUMS
+          export PIXI_HOME="$(mktemp -d "$RUNNER_TEMP/mojopps.XXXXXX")"
+          export PIXI_CACHE_DIR="$PIXI_HOME/cache"
+          unset LD_LIBRARY_PATH
+          package=("$PWD"/build/conda/linux-64/mojopps-*.conda)
+          test "${#package[@]}" -eq 1
+          pixi global install --path "${package[0]}" -c conda-forge -c https://conda.modular.com/max
+          python3 tests/check_cli.py --exe "$PIXI_HOME/bin/mojopps"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$("$PIXI_HOME/bin/mojopps" --version)" = "mojopps ${GITHUB_REF#refs/tags/v}"
+          fi
+      - name: Record package checksum and source revision
+        shell: bash
+        run: |
+          cd build/conda/linux-64
+          sha256sum ./*.conda > SHA256SUMS
           git rev-parse HEAD > SOURCE_COMMIT
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: mojopps-linux-64
-          path: dist/
+          path: |
+            build/conda/linux-64/*.conda
+            build/conda/linux-64/SHA256SUMS
+            build/conda/linux-64/SOURCE_COMMIT
           if-no-files-found: error
